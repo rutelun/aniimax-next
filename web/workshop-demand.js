@@ -288,6 +288,29 @@ function findWorkshopSourcePace(pkg,highs,input,base,catalog){
         if(current && DAY/objective>=current.seconds*(1-1e-8))return null;
         const missing=unguardedRecipes(problem,values,scope);
         if(missing.length){
+            // The relaxed optimum `objective` is a rigorous global upper bound.
+            // If a small fully-guarded restricted solve over the currently active
+            // recipes already hits `objective`, it is proven globally optimal in
+            // one step without chasing arbitrary tied zero-objective recipes.
+            if(round<=1 && highs?.createModel){
+                const candScope=[...new Set([...(scope??[]),...missing,...Object.keys(sourceInput.season_crop_minimums??{})])];
+                const candInput={...sourceInput,compact_dispatch:true,relax_pair_coverage:relaxPairs,
+                    always_running_recipes:candScope,restrict_to_checked_recipes:true};
+                const candPayload=JSON.stringify(candInput);
+                const candProblem=productionObjective(JSON.parse(pkg.exact_priority_problem(candPayload,JSON.stringify(stage),'level_up')));
+                if(candProblem.lp){
+                    const cand=solveBoundedMax(highs,candProblem,objective*(1-1e-9),{stopOnFeasible:true});
+                    if(cand && !cand.provedBelow && cand.objective>=objective*(1-1e-9)){
+                        if(relaxPairs && candProblem.variable_keys.some((key,v)=>key.startsWith('pair_relax:') && cand.values[v]>0.5)){
+                            relaxPairs=false;
+                            continue;
+                        }
+                        return {sourceInput,priorities,rv,currency,floorSlack,stage,
+                            objective:cand.objective,problem:candProblem,values:cand.values,payload:candPayload,
+                            scope:candScope,relaxPairs};
+                    }
+                }
+            }
             const suggested=suggestEconomicScope(problem,values,[...scope,...missing]);
             scope=round<6 ? [...new Set([...scope,...missing,...suggested])] : null;
             continue;
@@ -301,8 +324,8 @@ function findWorkshopSourcePace(pkg,highs,input,base,catalog){
     return null;
 }
 
-export function optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound=true}={}){
-    const paceState=findWorkshopSourcePace(pkg,highs,input,base,catalog);
+export function optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound=true,paceState=null}={}){
+    paceState ??= findWorkshopSourcePace(pkg,highs,input,base,catalog);
     if(!paceState)return null;
     let {sourceInput,priorities,rv,currency,floorSlack,stage,objective,problem,values,payload,scope,relaxPairs}=paceState;
     {
@@ -565,13 +588,22 @@ export function optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound
                         return {witness,earned};
                     };
                     for(let pairPass=0;pairPass<2;pairPass++){
-                        const rawInput={...sourceInput,compact_dispatch:true,relax_pair_coverage:postRelaxPairs,
-                            always_running_recipes:[],restrict_to_checked_recipes:false};
-                        const rawProblem=productionObjective(JSON.parse(pkg.exact_priority_problem(
-                            JSON.stringify(rawInput),JSON.stringify(currencyPostStage),target)));
-                        if(!rawProblem.lp)break;
-                        const lpUpper=priorityCeiling(highs,rawProblem,target);
-                        if(Number.isFinite(lpUpper))currencyUpper=Math.min(currencyUpper,lpUpper);
+                        let rawProblem=null;
+                        const ensureRawProblem=()=>{
+                            if(rawProblem)return rawProblem;
+                            const rawInput={...sourceInput,compact_dispatch:true,relax_pair_coverage:postRelaxPairs,
+                                always_running_recipes:[],restrict_to_checked_recipes:false};
+                            rawProblem=productionObjective(JSON.parse(pkg.exact_priority_problem(
+                                JSON.stringify(rawInput),JSON.stringify(currencyPostStage),target)));
+                            if(rawProblem.lp){
+                                const lpUpper=priorityCeiling(highs,rawProblem,target);
+                                if(Number.isFinite(lpUpper))currencyUpper=Math.min(currencyUpper,lpUpper);
+                            }
+                            return rawProblem;
+                        };
+                        if(proveBound || !sourceInput.roster){
+                            if(!ensureRawProblem().lp)break;
+                        }
                         // Seed the primal witness with baseRecipes + active prior recipes in a
                         // tiny restricted solve, while keeping the dual-bound proofScope minimal
                         // (starting from reserved season crops only) so solveEconomicBound stays small.
@@ -605,6 +637,7 @@ export function optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound
                         const eagerRounds=proveBound ? (pairPass===0 ? 3 : 2)
                             : (!witness || !sourceInput.roster ? 1 : 0);
                         if(eagerRounds>0){
+                            if(!ensureRawProblem().lp)break;
                             const ran=runBoundRounds({rawProblem,proofScope,seedRecipes,initialWitness:witness,
                                 relaxPairsFlag:postRelaxPairs,maxRounds:eagerRounds});
                             witness=ran.witness;
@@ -639,10 +672,11 @@ export function optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound
                             bestProblem=witness.problem;
                             bestPayload=witness.payload;
                             bestObj=witness.obj;
-                            postScope=[...proofScope];
+                            postScope=[...new Set([...proofScope,...(witness.scope??[])])];
                             if(!proveBound && !(Number.isFinite(currencyUpper) && currencyUpper<=earned*CURRENCY_GAP_FACTOR+1e-7)){
                                 const lazyRelax=postRelaxPairs, lazyScope=new Set(proofScope);
                                 proveSourceBound=(floorHint=0)=>{
+                                    if(!ensureRawProblem().lp)return currencyUpper;
                                     runBoundRounds({rawProblem,proofScope:lazyScope,seedRecipes,initialWitness:witness,
                                         relaxPairsFlag:lazyRelax,maxRounds:3,floorOverride:Math.max(earned,floorHint),
                                         updateWitness:false});
@@ -653,7 +687,56 @@ export function optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound
                         break;
                     }
                 }else{
-                for(let pr=0;pr<10;pr++){
+                // Fast restricted solve (and LP ceiling short-circuit for impossible <=0 targets).
+                const fastRosterAccept=!proveBound && Boolean(sourceInput.roster);
+                const extraRecipesFor=opts=>(opts??[]).filter(([,name,fac])=>
+                    (target==='aniimo_exp' && fac==='Dance Pad Polisher')
+                    || (target==='aniipods' && fac==='Aniipod Maker')
+                    || (target==='Wood Blocks' && fac==='Woodland')
+                    || (target==='Mineral Sand' && fac==='Mine')
+                ).map(([,name])=>name);
+                let targetLpCeil=null;
+                let extraRecipes=[];
+                if(!fastRosterAccept){
+                    const rawTargetPayload=JSON.stringify({...sourceInput,compact_dispatch:true,relax_pair_coverage:postRelaxPairs,always_running_recipes:[],restrict_to_checked_recipes:false});
+                    const rawTargetProblem=productionObjective(JSON.parse(pkg.exact_priority_problem(rawTargetPayload,JSON.stringify(postStage),target)));
+                    targetLpCeil=rawTargetProblem.lp ? priorityCeiling(highs,rawTargetProblem,target) : null;
+                    if(targetLpCeil!=null && targetLpCeil<=1e-9)continue;
+                    extraRecipes=extraRecipesFor(rawTargetProblem.recipe_options);
+                }else{
+                    for(const [name,item] of catalog){
+                        const fac=item.facility;
+                        if((target==='aniimo_exp' && fac==='Dance Pad Polisher')
+                            || (target==='aniipods' && fac==='Aniipod Maker')
+                            || (target==='Wood Blocks' && fac==='Woodland')
+                            || (target==='Mineral Sand' && fac==='Mine'))extraRecipes.push(name);
+                    }
+                }
+                if(postScope?.length){
+                    const resScope=[...new Set([...postScope,...extraRecipes])];
+                    const resInput={...sourceInput,compact_dispatch:true,relax_pair_coverage:postRelaxPairs,
+                        always_running_recipes:resScope,restrict_to_checked_recipes:true};
+                    const resPayload=JSON.stringify(resInput);
+                    const resProblem=productionObjective(JSON.parse(pkg.exact_priority_problem(resPayload,JSON.stringify(postStage),target)));
+                    if(resProblem.lp){
+                        const resCeil=priorityCeiling(highs,resProblem,target);
+                        if(fastRosterAccept && resCeil!=null && resCeil<=1e-9)continue;
+                        const resWarm=buildWarm(resProblem,currentKeys,currentValues);
+                        const resSolved=solvePost(resProblem,resWarm,{nodes:32,iters:8000,relGap:0});
+                        const resPaceCol=resProblem.variable_keys.indexOf('pace#0');
+                        const hitsCeil=targetLpCeil!=null && resSolved.obj>=targetLpCeil-1e-6*Math.max(1,targetLpCeil);
+                        if(resSolved.values && (resPaceCol<0 || resSolved.values[resPaceCol]>=objective*(1-1e-5))
+                            && (hitsCeil || fastRosterAccept)
+                            && !(postRelaxPairs && usesRelaxPair(resProblem,resSolved.values))){
+                            bestValues=resSolved.values;
+                            bestProblem=resProblem;
+                            bestPayload=resPayload;
+                            bestObj=resSolved.obj;
+                            postScope=resScope;
+                        }
+                    }
+                }
+                if(!bestValues)for(let pr=0;pr<10;pr++){
                     const pInput=postScope==null
                         ? {...sourceInput,compact_dispatch:true,relax_pair_coverage:postRelaxPairs,always_running_recipes:undefined,restrict_to_checked_recipes:false}
                         : {...sourceInput,compact_dispatch:true,relax_pair_coverage:postRelaxPairs,always_running_recipes:postScope,restrict_to_checked_recipes:false};
@@ -759,14 +842,19 @@ export function optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound
 export async function optimizeWorkshopSourcesAsync(pkg,highs,input,base,catalog,
     {proveBound=true,evaluateSolve}={}) {
     if(!evaluateSolve)return optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound});
-    const paceState=findWorkshopSourcePace(pkg,highs,input,base,catalog);
-    if(!paceState)return null;
-    let {sourceInput,priorities,rv,currency,floorSlack,stage,objective,problem,values,payload,scope,relaxPairs}=paceState;
+    const priorities=input.priorities??[],rv=priorities.indexOf('level_up');
+    const currency=base.currency??input.currency??'coins';
     const postPriorities=rv>=0 ? [...priorities.slice(rv+1)] : [];
     if(rv>=0 && !priorities.includes(currency))postPriorities.push(currency);
-    if(!postPriorities.length || !highs?.createModel || !sourceInput.always_running
-        || !sourceInput.roster || !relaxPairs || postPriorities.length!==1 || postPriorities[0]!==currency){
+    if(!postPriorities.length || !highs?.createModel || !input.always_running
+        || !input.roster || postPriorities.length!==1 || postPriorities[0]!==currency){
         return optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound});
+    }
+    const paceState=findWorkshopSourcePace(pkg,highs,input,base,catalog);
+    if(!paceState)return null;
+    let {sourceInput,floorSlack,stage,objective,problem,values,payload,scope,relaxPairs}=paceState;
+    if(!relaxPairs){
+        return optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound,paceState});
     }
     const target=currency;
     const postStage={...stage,floors:[...stage.floors],pace:objective*(1-1e-6)/(1-1e-4)};
@@ -1013,8 +1101,8 @@ export async function optimizeWorkshopSourcesAsync(pkg,highs,input,base,catalog,
         const seedRecipes=new Set([...activePrior,...baseRecipes,...initialProofScope]);
         const sortedSeed=[...seedRecipes].sort();
         // Speculatively start pairPass=1 (relax_pair_coverage=false) on Worker 1
-        // while pairPass=0 runs on Main worker.
-        if(postRelaxPairs && evaluateSolve && sourceInput.roster){
+        // while pairPass=0 runs on Main worker when a full dual bound is requested.
+        if(proveBound && postRelaxPairs && evaluateSolve && sourceInput.roster){
             const exactInput={...sourceInput,compact_dispatch:true,relax_pair_coverage:false,
                 always_running_recipes:sortedSeed,restrict_to_checked_recipes:true};
             const exactPayload=JSON.stringify(exactInput);
@@ -1030,13 +1118,22 @@ export async function optimizeWorkshopSourcesAsync(pkg,highs,input,base,catalog,
             }
         }
         for(let pairPass=0;pairPass<2;pairPass++){
-            const rawInput={...sourceInput,compact_dispatch:true,relax_pair_coverage:postRelaxPairs,
-                always_running_recipes:[],restrict_to_checked_recipes:false};
-            const rawProblem=productionObjective(JSON.parse(pkg.exact_priority_problem(
-                JSON.stringify(rawInput),JSON.stringify(currencyPostStage),target)));
-            if(!rawProblem.lp)break;
-            const lpUpper=priorityCeiling(highs,rawProblem,target);
-            if(Number.isFinite(lpUpper))currencyUpper=Math.min(currencyUpper,lpUpper);
+            let rawProblem=null;
+            const ensureRawProblem=()=>{
+                if(rawProblem)return rawProblem;
+                const rawInput={...sourceInput,compact_dispatch:true,relax_pair_coverage:postRelaxPairs,
+                    always_running_recipes:[],restrict_to_checked_recipes:false};
+                rawProblem=productionObjective(JSON.parse(pkg.exact_priority_problem(
+                    JSON.stringify(rawInput),JSON.stringify(currencyPostStage),target)));
+                if(rawProblem.lp){
+                    const lpUpper=priorityCeiling(highs,rawProblem,target);
+                    if(Number.isFinite(lpUpper))currencyUpper=Math.min(currencyUpper,lpUpper);
+                }
+                return rawProblem;
+            };
+            if(proveBound || !sourceInput.roster){
+                if(!ensureRawProblem().lp)break;
+            }
             const proofScope=new Set(Object.keys(sourceInput.season_crop_minimums??{}));
             const solveRestricted=(recipes,warmKeys,warmVals)=>{
                 const rScope=[...recipes].sort();
@@ -1077,6 +1174,7 @@ export async function optimizeWorkshopSourcesAsync(pkg,highs,input,base,catalog,
             let earned=witness ? witness.obj : -Infinity;
             const eagerRounds=proveBound ? (pairPass===0 ? 3 : 2) : (!witness || !sourceInput.roster ? 1 : 0);
             if(eagerRounds>0){
+                if(!ensureRawProblem().lp)break;
                 const ran=await runBoundRounds({rawProblem,proofScope,seedRecipes,initialWitness:witness,
                     relaxPairsFlag:postRelaxPairs,maxRounds:eagerRounds});
                 witness=ran.witness;
@@ -1111,7 +1209,7 @@ export async function optimizeWorkshopSourcesAsync(pkg,highs,input,base,catalog,
                 bestObj=witness.obj;
                 if(!proveBound && !(Number.isFinite(currencyUpper) && currencyUpper<=earned*CURRENCY_GAP_FACTOR+1e-7)){
                     proveSourceBound=(floorHint=0)=>{
-                        const syncRes=optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound:true});
+                        const syncRes=optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound:true,paceState});
                         if(Number.isFinite(syncRes?.plan?.source_upper_bound))
                             currencyUpper=Math.min(currencyUpper,syncRes.plan.source_upper_bound);
                         return currencyUpper;

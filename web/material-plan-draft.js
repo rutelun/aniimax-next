@@ -149,7 +149,24 @@ export function draftMaterialPlans(pkg,highs,input,base,check,modes=[false],cata
         }
         if(!physical)continue;
         const goal={...stage,pace:DAY/seconds*(1-1e-8)};
-        const trial={...settings,recipe_switching_normal_only:!choice[0].powered,recipe_switching_facilities:switched};
+        const activeSet=new Set();
+        for(const r of base.active_continuous_recipes||[])activeSet.add(r);
+        for(const s of base.coin_items||[])if(s.status==='producing'&&s.item_name)activeSet.add(s.item_name);
+        for(const f of switched)for(const r of materialChains[f]||[])activeSet.add(r);
+        for(const name of Object.keys(settings.season_crop_minimums||{}))activeSet.add(name);
+        for(const [k,val] of original){
+            if(!(Math.abs(val)>1e-12))continue;
+            if(k.startsWith('rate:')||k.startsWith('units:')||/^site:\d+:/.test(k)){
+                const prefix=k.startsWith('rate:')?5:k.startsWith('units:')?6:k.indexOf(':',5)+1;
+                const rest=k.slice(prefix);
+                const end=rest.indexOf('__by');
+                activeSet.add((end>=0?rest.slice(0,end):rest).replace(/#\d+$/,''));
+            }
+        }
+        const trial={...settings,
+            always_running_recipes:activeSet.size?[...activeSet]:settings.always_running_recipes,
+            ...(activeSet.size?{restrict_to_checked_recipes:true}:{}),
+            recipe_switching_normal_only:!choice[0].powered,recipe_switching_facilities:switched};
         const payload=JSON.stringify(trial),stageJson=JSON.stringify(goal);
         const model=JSON.parse(pkg.exact_problem(payload,stageJson));
         const available=new Set(model.recipe_options.map(([v])=>model.variable_keys[v]));
@@ -170,7 +187,7 @@ export function draftMaterialPlans(pkg,highs,input,base,check,modes=[false],cata
             const fixedSites=new Set(model.recipe_variables.filter(([v,name])=>!moving.has(name)
                 && /^(units:|continuous_site:)/.test(model.variable_keys[v])).map(([v])=>v));
             for(const [v,key] of model.variable_keys.entries()){
-                if(fixedSites.has(v)||/^(staff:|environment:|pair:|generators#)/.test(key))rows.push(' draft_post_'+v+': x'+v+' = '+(original.get(key)??0));
+                if(fixedSites.has(v)||/^(staff:|environment:|pair:|pair_relax:|generators#)/.test(key))rows.push(' draft_post_'+v+': x'+v+' = '+(original.get(key)??0));
             }
         }
         const lp=model.lp.replace('\nBounds\n','\n'+rows.join('\n')+'\nBounds\n');

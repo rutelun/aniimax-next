@@ -1,8 +1,10 @@
-import {recommendBestTeam, placeBestJobs, protectedShift, cropWorkshopDistractions} from './best-team.js';
+import {recommendBestTeam, placeBestJobs, protectedShift, cropWorkshopDistractions, pickCatalogEntry, redistributeTeamHauling} from './best-team.js';
 import {buildDispatch} from './task-switching.js';
 import {haulingScheduleProfile} from './recipe-schedule-plan.js';
 import {FACILITIES} from './facility-config.js';
 import {withCropSupport} from './crop-support.js';
+import {evaluateDeliveryPeaks} from './delivery-peaks.js';
+import catalog from './aniimo-catalog.json' with { type: 'json' };
 
 const residents = new Set(FACILITIES.filter(f => f.category === 'Aniimo Materials').map(f => f.name));
 
@@ -19,13 +21,66 @@ export function packMappedTeam(plan, jobs, layout, hauling, haulingBusy, recipes
         });
 }
 
+export function addDeliveryHelpers(team, plan, layout, hauling, recipes, limit, options = {}) {
+    if (!layout || !hauling || !(hauling.busy > 1e-8) || !(hauling.trips > 1e-8)) return team;
+    const isFixed = s => Boolean(s.allocations?.some(a => a.fixed));
+    const isGrowing = s => Boolean(s.allocations?.some(a => a.growing));
+    const dedicated = team.shifts.filter(s => !isFixed(s) && !isGrowing(s)
+        && s.allocations?.some(a => a.ability === 'Hauling' && a.busy > 1e-8));
+    const effectiveCouriers = dedicated.reduce((sum, s) => {
+        const haulBusy = s.allocations.filter(a => a.ability === 'Hauling').reduce((t, a) => t + a.busy, 0);
+        const otherBusy = Math.max(0, (s.busy || 0) - haulBusy);
+        return sum + Math.max(0, 1 - otherBusy);
+    }, 0);
+    const dedicatedCouriers = Math.max(1, Math.round(effectiveCouriers));
+    const peak = evaluateDeliveryPeaks({
+        layout, hauling, recipes, dedicatedCouriers, totalTeam: team.shifts.length, limit,
+    });
+    team.deliveryPeaks = peak;
+    if (!peak?.additions) return team;
+    const level = hauling.courierLevel ?? (options.preferMinimum ? 1 : 4);
+    const template = dedicated.find(s => s.entry && s.allocations.every(a => a.ability === 'Hauling'))?.entry
+        ?? pickCatalogEntry(catalog.entries, 'Hauling', level)
+        ?? dedicated.find(s => s.entry)?.entry;
+    if (!template) return team;
+    const haulProfile = haulingScheduleProfile(plan, hauling, level);
+    for (let i = 0; i < peak.additions; i++) {
+        team.shifts.push({
+            busy: 0,
+            tasks: new Map(),
+            allocations: [],
+            personalities: new Set(),
+            entry: template,
+            abilities: template.abilities,
+            distractions: 0,
+            family: template.family ?? null,
+            deliverySupport: true,
+        });
+    }
+    const dispatch = buildDispatch(layout, recipes, hauling, residents);
+    redistributeTeamHauling(team.shifts, dispatch?.opportunities ?? [], {
+        ability: 'Hauling', level, label: 'Hauling to Storage Units', profile: haulProfile,
+    }, plan.recipe_schedule?.phases?.length || 0);
+    return team;
+}
+
 export function addHarvestHelpers(team, layout, recipes, limit, recommend=true) {
-    const pools = team.shifts.map(shift => ({...shift, busy:Math.max(shift.busy,...(shift.phaseBusy ?? [])), count:1}));
+    const pools = team.shifts.map(shift => ({...shift, meanBusy: shift.busy, busy:Math.max(shift.busy,...(shift.phaseBusy ?? [])), count:1}));
     const {pools:choices, peak} = withCropSupport({layout, recipes, pools, limit, recommend});
     team.cropPeaks = peak;
     for (const {member,count} of peak.additions) for (let i=0; i<count; i++) {
         const helper=choices[member];
-        team.shifts.push({...helper, distractions:helper.helperDistractions ?? helper.distractions, busy:0, tasks:new Map(), allocations:[], peakSupport:true});
+        team.shifts.push({
+            entry: helper.entry,
+            abilities: helper.abilities,
+            family: helper.family ?? helper.entry?.family ?? null,
+            personalities: new Set(),
+            distractions: helper.helperDistractions ?? helper.distractions ?? 0,
+            busy: 0,
+            tasks: new Map(),
+            allocations: [],
+            peakSupport: true,
+        });
     }
     return team;
 }

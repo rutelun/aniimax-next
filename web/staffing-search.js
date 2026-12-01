@@ -384,6 +384,11 @@ export async function refineClimate(problem, incumbent, solve) {
         }
         const locks = new Set();
         const minUpdates = [];
+        for (const f of raised) {
+            if (activeProductMin.has(f) && (original[f] ?? 1) < 1 - 1e-6) {
+                for (const d of (originOf.get(f) ?? [])) locks.add(d);
+            }
+        }
         for (const row of envelopeRows) {
             if (!row.negExtras.some(v => raised.has(v))) continue;
             const nonExtra = row.terms.filter(([v]) => !extraSet.has(v));
@@ -639,8 +644,12 @@ async function refineShift(problem, incumbent, solve, context) {
     if (keys?.length === problem.variables) {
         const byKey = new Map(keys.map((k, v) => [k, v]));
         for (let v = 0; v < keys.length; v++) {
-            if (fixed.has(v) || (original[v] ?? 0) > 1e-12) continue;
             const key = keys[v];
+            if (key.startsWith('pair_relax:') && !fixed.has(v)) {
+                fixed.set(v, 0);
+                continue;
+            }
+            if (fixed.has(v) || (original[v] ?? 0) > 1e-12) continue;
             if (!key.startsWith('route:') && !key.startsWith('post:') && !key.startsWith('haul:')) continue;
             const m = /^(?:route|post|haul):(.+?):(?:owned|reserve):/.exec(key);
             if (!m) continue;

@@ -71,7 +71,7 @@ export function createPowerTeamValidator(pkg, highs, plan, input) {
         if (u >= 0) unitByRate.set(v, u);
     }
     const fixed = (v, value) => ' hold_' + v + ': x' + v + ' = ' + value;
-    const retainedEntries = keys.flatMap((key, v) => /^(environment:|pair:|crop_variety#|lower_level_plots#|sold:)/.test(key)
+    const retainedEntries = keys.flatMap((key, v) => /^(environment:|pair:|pair_relax:|crop_variety#|lower_level_plots#|sold:)/.test(key)
         ? [[v, prior.get(key) ?? 0]] : []);
     // Preserve exact solved pace so the LP's 1e-4 floor slack cannot slow level-up.
     const paceEntries = keys.flatMap((key, v) => /^(pace#|material_pace#)/.test(key) && (prior.get(key) ?? 0) > 0
@@ -285,7 +285,7 @@ export function cropProtectionPlans(pkg,highs,{plan,input,targets,referenceIncom
     const prior=new Map(plan.comparison_seed.keys.map((key,i)=>[key,plan.comparison_seed.values[i]]));
     const changes=new Map();
     const fixed=keys.flatMap((key,v)=>{
-        if (/^(environment:|pair:)/.test(key)) return ['x'+v+' = '+(prior.get(key)??0)];
+        if (/^(environment:|pair:|pair_relax:)/.test(key)) return ['x'+v+' = '+(prior.get(key)??0)];
         if (/^(pace#|material_pace#)/.test(key) && (prior.get(key)??0)>0) return ['x'+v+' >= '+prior.get(key)];
         return [];
     });

@@ -332,3 +332,21 @@ fn water_workers_below_the_recipe_recommendation_use_their_own_rate() {
         assert!((best[0].production_time - seconds / 1.2).abs() < 1e-6);
     }
 }
+
+#[test]
+fn best_apply_keeps_open_processors_available_at_level_one_while_gating_gathering() {
+    use aniimax::models::{AniimoLevels, AniimoSetup};
+    let data = std::path::Path::new("data");
+    let reqs = aniimax::data::load_aniimo_requirements(data).unwrap();
+    let recipes = aniimax::data::load_all_data(data).unwrap();
+    let processor = recipes.iter().find(|r| r.name == "candied_strawberries").unwrap();
+    let gathering = recipes.iter().find(|r| r.name == "clay").unwrap();
+    assert!(processor.raw_materials.is_some());
+    assert!(gathering.raw_materials.is_none());
+
+    let mut best = vec![processor.clone(), gathering.clone()];
+    reqs.apply(&AniimoSetup::Best(AniimoLevels::all(1)), &mut best);
+    assert_eq!(best[0].facility_level, processor.facility_level, "open processor stays enabled at Dark 1");
+    assert!(best[0].production_time > 0.0 && best[0].production_time.is_finite());
+    assert_eq!(best[1].facility_level, u32::MAX, "gathering recipe below minimum_worker_level stays gated");
+}

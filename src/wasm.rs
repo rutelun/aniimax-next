@@ -773,6 +773,9 @@ pub struct JsPlanInput {
     /// [`crate::models::max_level_for`]).
     #[serde(default)]
     pub aniimo_levels: std::collections::HashMap<String, u32>,
+    /// With `"best"`, whether to assume each facility's preferred personality bonus (+20%).
+    #[serde(default = "default_true")]
+    pub best_personalities: bool,
     /// See `crate::optimizer::find_production_plan`'s doc comment on `prioritize_byproducts`;
     /// defaults to `true` (checked by default in the UI) since Wood Blocks/Mineral Sand can be a
     /// real in-game constraint players can't just buy their way around.
@@ -1054,6 +1057,7 @@ fn aniimo_setup_from(
     name: &str,
     levels: &std::collections::HashMap<String, u32>,
     workers: &std::collections::HashMap<String, JsWorker>,
+    best_personalities: bool,
 ) -> Option<crate::models::AniimoSetup> {
     // The web app tacks the abilities it is planning below level 4 onto the name, so each Best
     // gets worked out and kept apart; the levels themselves arrive in `aniimo_levels`.
@@ -1066,6 +1070,7 @@ fn aniimo_setup_from(
         "best" | "best3" => {
             let default = if name == "best3" { 3 } else { crate::models::MAX_ANIIMO_LEVEL };
             let mut wanted = crate::models::AniimoLevels::all(default);
+            wanted.personality_bonus = best_personalities;
             wanted.by_ability = levels.iter().map(|(a, l)| (a.clone(), *l)).collect();
             Some(crate::models::AniimoSetup::Best(wanted))
         }
@@ -2205,7 +2210,7 @@ impl PreparedInput {
         let setup = input
             .aniimo
             .as_deref()
-            .and_then(|name| aniimo_setup_from(name, &input.aniimo_levels, &input.workers));
+            .and_then(|name| aniimo_setup_from(name, &input.aniimo_levels, &input.workers, input.best_personalities));
         let mut requirements = embedded_aniimo_requirements();
         requirements.use_best_catalog();
         let grower_steps = embedded_grower_steps();

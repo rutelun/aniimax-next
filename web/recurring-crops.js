@@ -2,6 +2,7 @@ import {workerTravelSeconds} from './worker-travel.js';
 
 const HOUR=3600, SAMPLES=8;
 export const REGROWTH_TARGET_SECONDS=21;
+export const REGROWTH_P95_TARGET_SECONDS=35;
 export const MAX_GROWER_OUTSIDE=0.10;
 const fraction = value => value-Math.floor(value);
 
@@ -22,16 +23,31 @@ function originDistribution(points,pointIndex) {
     return (points??[]).filter(p=>p.weight>0).map(p=>({point:pointIndex(p.point),end:end+=p.weight}));
 }
 
+const MAX_BURST=6;
+
+function burstDuration(worker,cycle) {
+    if(!worker.burstCdf)return worker.duration;
+    const u=fraction(worker.phase+(cycle+1)*.61803398875+worker.served*.38196601125);
+    const cdf=worker.burstCdf,durs=worker.burstDurs;
+    for(let i=0;i<cdf.length;i++)if(u<cdf[i])return durs[i];
+    return durs[durs.length-1];
+}
+
 // A free worker can pick up another job while the plot grows. Model the measured
 // share and duration as alternating busy/free intervals, staggered per copy.
-// A crop request arriving during a trip waits for the outstanding trip and
+// Both delivery trips and workshop batches can chain into short multi-batch
+// bursts after crop waves while preserving the exact long-run utilization `occupied`.
+// A crop request arriving during a batch/trip waits for the outstanding run and
 // approaches from the worker's last workplace or storage.
 function availability(worker,release) {
     if(release<=worker.ready)return worker.ready;
     if(!worker.occupied || !worker.duration)return release;
     const elapsed=release-worker.ready-worker.freeInterval;
     if(elapsed<0)return release;
-    return release+Math.max(0,worker.duration-(elapsed<worker.period?elapsed:elapsed%worker.period));
+    const cycle=elapsed<worker.period?0:Math.floor(elapsed/worker.period);
+    const offset=elapsed-cycle*worker.period;
+    const busy=burstDuration(worker,cycle);
+    return release+Math.max(0,busy-offset);
 }
 
 function currentPoint(worker,release) {
@@ -43,6 +59,11 @@ function currentPoint(worker,release) {
     return locationAt(delivered?worker.stores:worker.origins,phase,worker.point);
 }
 
+const effectiveHauling = other =>
+    (other?.haulingSurge > (other?.hauling || 0) && (other?.haulingSurgeFraction ?? 0) >= 0.10)
+        ? other.haulingSurge
+        : (other?.hauling || 0);
+
 // Workshop shifts are packed first. If the measured plot work fits on the
 // remaining copies, the grower need never leave for the workshop. Deliveries
 // use residual capacity and can delay a crop request in the simulation.
@@ -51,25 +72,53 @@ export function firstGrowerCopy(mobile,other) {
     const workshop=Math.min(mobile,other.workshop);
     const clean=Math.max(0,mobile-Math.ceil(workshop-1e-9));
     const free=mobile-workshop;
-    const afterHauling=free>0?Math.max(0,1-(other.hauling||0)/free):0;
+    const afterHauling=free>0?Math.max(0,1-effectiveHauling(other)/free):0;
     if(clean && clean*afterHauling >= other.plotWork-1e-9)return mobile-clean;
     return Math.min(mobile-1,Math.floor(workshop+1e-9));
 }
 
 function prepareWorker(id,copy,other,fixed,base,mobile) {
     // Production is packed into the busy copies. Any copy with free capacity
-    // can take this pool's deliveries; preserve the pool's total hauling load.
-    const hauling=other.hauling??0;
-    const otherBusy=Math.max(0,(other.busy||0)-hauling);
+    // can take this pool's deliveries; preserve the pool's total hauling load,
+    // including sustained hauling surges when workshop co-couriers are busy.
+    const baseHauling=other.hauling??0;
+    const otherBusy=Math.max(0,(other.busy||0)-baseHauling);
+    const hauling=effectiveHauling(other);
     const work=Math.min(1,Math.max(0,otherBusy-copy));
     const haulingShare=(1-work)*Math.min(1,hauling/Math.max(1e-12,mobile-otherBusy));
     const occupied=work+haulingShare;
     const duration=occupied ? (work*(other.otherSeconds??other.seconds??0)+haulingShare*(other.tripSeconds??0))/occupied : 0;
+    const deliveryFraction=occupied?haulingShare/occupied:0;
     const origins=other.origins;
     const starting=copy+fixed>=base && other.hasPeakOrigins ? other.peakOrigins:origins;
-    const period=occupied?duration/occupied:Infinity;
-    return {id,copy:copy+fixed,mobileCopy:copy,starting,home:other.point,phase:0,occupied,duration,period,origins,served:0,
-        stores:other.storageOrigins,deliveryFraction:occupied?haulingShare/occupied:0,
+    const wsChain=(other.workshop||0)>0 && work>=0.35 ? Math.min(0.55,work*0.9)*(1-deliveryFraction) : 0;
+    const chainProb=occupied>0 && occupied<1-1e-9 && duration>0 ? Math.min(0.75,haulingShare)*deliveryFraction+wsChain : 0;
+    let burstCdf=null,burstDurs=null,meanRun=duration,period=occupied?duration/occupied:Infinity;
+    if(chainProb>1e-6){
+        const weights=[];
+        let rem=1;
+        for(let n=1;n<=MAX_BURST;n++){
+            const w=n<MAX_BURST?rem*(1-chainProb):rem;
+            weights.push(w);
+            rem-=w;
+        }
+        const meanN=weights.reduce((s,w,i)=>s+w*(i+1),0);
+        period=duration*meanN/occupied;
+        // Solve period so truncated burst runs preserve exact long-run utilization `occupied`.
+        for(let iter=0;iter<6;iter++){
+            const cap=period*0.98;
+            meanRun=weights.reduce((s,w,i)=>s+w*Math.min(cap,(i+1)*duration),0);
+            period=meanRun/occupied;
+        }
+        const cap=period*0.98;
+        burstDurs=weights.map((_,i)=>Math.min(cap,(i+1)*duration));
+        let acc=0;
+        burstCdf=weights.map(w=>(acc+=w));
+        burstCdf[burstCdf.length-1]=1;
+    }
+    return {id,copy:copy+fixed,mobileCopy:copy,starting,home:other.point,phase:0,occupied,duration,meanRun,period,
+        burstCdf,burstDurs,origins,served:0,
+        stores:other.storageOrigins,deliveryFraction,
         ready:0,point:0,freeInterval:0};
 }
 
@@ -77,9 +126,9 @@ function startSample(worker,sample) {
     const phase=((sample+.5)/SAMPLES+worker.mobileCopy*.61803398875+worker.id*.38196601125)%1;
     worker.phase=phase;
     worker.served=0;
-    worker.ready=phase<worker.occupied?worker.duration*(1-phase/worker.occupied):0;
+    worker.ready=phase<worker.occupied?worker.meanRun*(1-phase/worker.occupied):0;
     worker.point=locationAt(worker.starting,phase,worker.home);
-    worker.freeInterval=(worker.period-worker.duration)*(1-phase);
+    worker.freeInterval=(worker.period-worker.meanRun)*(1-phase);
 }
 
 function normalizedShares(tallies,copy) {
@@ -160,6 +209,7 @@ export function prepareRecurringCropWork({jobs,members,counts,permanent,outside}
 function simulateDay(plots,end,counts,permanent,outside,allocation,trackShares) {
     const assigned=new Map(),copies=new Map();
     let total=0,observations=0,totalWait=0,latest=0;
+    const elapsedList=[];
     const workers=allocation.map((n,id)=>{
         const fixed=permanent[id]||0, mobile=Math.max(0,n-fixed);
         const first=firstGrowerCopy(mobile,outside[id]);
@@ -210,7 +260,7 @@ function simulateDay(plots,end,counts,permanent,outside,allocation,trackShares) 
             worker.point=point;
             if (worker.duration && worker.occupied) {
                 worker.served++;
-                worker.freeInterval=(worker.period-worker.duration)*(1-fraction(worker.phase+worker.served*.61803398875));
+                worker.freeInterval=(worker.period-worker.meanRun)*(1-fraction(worker.phase+worker.served*.61803398875));
             }
             if(event.ripe>=HOUR){
                 totalWait+=ready+approach-release;
@@ -230,14 +280,22 @@ function simulateDay(plots,end,counts,permanent,outside,allocation,trackShares) 
                 if(event.ripe>=HOUR){
                     observations++;const elapsed=worker.ready-event.ripe;
                     total+=elapsed;latest=Math.max(latest,elapsed);
+                    elapsedList.push(elapsed);
                 }
                 event.step=0;event.ripe=worker.ready+event.cycle;event.release=event.ripe;
             }
             advance(events,event,event.ripe>=end);
         }
     }
+    let p95=0;
+    if(elapsedList.length){
+        elapsedList.sort((a,b)=>a-b);
+        p95=elapsedList[Math.min(elapsedList.length-1,Math.floor(elapsedList.length*0.95))];
+    }else if(plots.length){
+        p95=Infinity;
+    }
     return {completion:observations?total/observations:(plots.length?Infinity:0),wait:observations?totalWait/observations:0,
-        worstCompletion:latest,observations,shares:normalizedShares(assigned,false),copyShares:normalizedShares(copies,true)};
+        p95,worstCompletion:latest,observations,shares:normalizedShares(assigned,false),copyShares:normalizedShares(copies,true)};
 }
 
 export function recurringCropWork(input,allocation) {

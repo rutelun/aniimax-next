@@ -196,3 +196,124 @@ test('equally focused growers keep their harvest shares when a workshop worker i
         routes:[field(0,.05),field(1,.05),{...routes[0],member:2,jobs:[['',.45]],walking:0}]});
     assert.deepEqual(p['Farmland|crop|Dark'].map(e=>[e.member,e.share]),[[0,.5],[1,.5]]);
 });
+
+test('same-speed free operators share an open processor proportionally instead of pinning it to one worker',()=>{
+    const recipe={name:'rough_lumber',facility:'Woodworking Bench',ingredients:['wood'],aniimo:['Artisanship',2]};
+    const team=[
+        {count:1,abilities:{Artisanship:4}},
+        {count:1,abilities:{Artisanship:4}},
+        {count:1,abilities:{Artisanship:4}},
+    ];
+    const work=[{member:0,facility:recipe.facility,item:recipe.name,job_rate:.02,jobs:[['',.7]]}];
+    const benchLayout={pieces:[{members:[{x:0,y:0,w:2,h:2,facility:recipe.facility,crop:recipe.name,weight:1}]}],storages:[]};
+    const p=buildReactiveDispatch({layout:benchLayout,recipes:[recipe],members:team,routes:work,busy:[.75,.1,.25],permanent:[0,0,0]});
+    const shares=p['Woodworking Bench|rough_lumber|Production'];
+    // All three deployed Artisanship 4 workers are free when batches start (0.95, 0.90, 0.75)
+    assert.equal(shares.length,3);
+    assert.ok(shares.every(e=>e.share>0.25 && e.share<0.40));
+});
+
+test('fresh hauling dispatch shares deliveries proportionally to free capacity across eligible couriers',()=>{
+    const recipe={name:'rough_lumber',facility:'Woodworking Bench',ingredients:['wood'],aniimo:['Artisanship',2]};
+    const team=[
+        {count:1,abilities:{Hauling:4}},
+        {count:1,abilities:{Hauling:4,Fire:4}},
+        {count:1,abilities:{Hauling:3,Earth:3}},
+    ];
+    const benchLayout={pieces:[{members:[{x:0,y:0,w:2,h:2,facility:recipe.facility,crop:recipe.name,weight:1}]}],storages:[{x:4,y:0,w:2,h:2}]};
+    const p=buildReactiveDispatch({layout:benchLayout,recipes:[recipe],members:team,routes:[],busy:[0,.5,.5],permanent:[0,0,0]});
+    const shares=p['Woodworking Bench|rough_lumber|Hauling'];
+    assert.equal(shares.length,3);
+    // Free capacities are 1.0, 0.5, 0.5 => shares 50%, 25%, 25%
+    assert.ok(Math.abs(shares.find(e=>e.member===0).share - 0.5) < 1e-6);
+    assert.ok(Math.abs(shares.find(e=>e.member===1).share - 0.25) < 1e-6);
+    assert.ok(Math.abs(shares.find(e=>e.member===2).share - 0.25) < 1e-6);
+});
+
+test('a multi-copy pool with one full-time Well copy gets zero Well travel and does not spill Well work onto its sibling',()=>{
+    const waterRecipe={name:'water',facility:'Well',aniimo:['Water',3]};
+    const cropRecipe={name:'crop',facility:'Farmland',jobs:[['Watering','Water',1]],yieldAmount:10};
+    const multiLayout={
+        pieces:[{members:[
+            {x:0,y:0,w:2,h:2,facility:'Well',crop:'water',crew:0,load:1,cycle:1500,batchWeight:2.4},
+            {x:30,y:0,w:2,h:2,facility:'Farmland',crop:'crop',load:1,cycle:60,batchWeight:60},
+        ]}],
+        storages:[{x:32,y:0,w:2,h:2}],
+    };
+    const team=[{count:2,abilities:{Water:3}}];
+    const multiRoutes=[
+        {member:0,facility:'Well',item:'water',job_rate:1/1500,jobs:[['',1]],walking:0},
+        {member:0,facility:'Farmland',item:'crop',job_rate:1/60,jobs:[['Watering',0.5]],walking:0.05},
+    ];
+    const p=buildReactiveDispatch({layout:multiLayout,recipes:[waterRecipe,cropRecipe],members:team,busy:[1.55],routes:multiRoutes});
+    assert.equal(p['Well|water|Production'][0].travel_seconds,0);
+    // Copy 2's Watering approach must not be dragged 30 tiles back to Copy 1's dedicated Well.
+    assert.equal(p['Farmland|crop|Water'][0].travel_seconds,0);
+});
+
+test('any level >= 1 of an element participates in open ingredient-fed processor pickup',()=>{
+    const jar={name:'candied_strawberries',facility:'Pickling Jar',ingredients:['strawberry'],aniimo:['Dark',3]};
+    const team=[
+        {count:1,abilities:{Dark:4,Artisanship:4}},
+        {count:1,abilities:{Water:3,Dark:2,Leisure:3}},
+        {count:1,abilities:{Dark:1,Leisure:1}},
+    ];
+    const work=[{member:0,facility:jar.facility,item:jar.name,job_rate:.01,jobs:[['',.5]]}];
+    const jarLayout={pieces:[{members:[{x:0,y:0,w:2,h:2,facility:jar.facility,crop:jar.name,weight:1}]}],storages:[]};
+    const p=buildReactiveDispatch({layout:jarLayout,recipes:[jar],members:team,routes:work,busy:[.6,.3,.2],permanent:[0,0,0]});
+    const shares=p['Pickling Jar|candied_strawberries|Production'];
+    assert.equal(shares.length,3,'Dark 4, Dark 2, and Dark 1 workers all share open Pickling Jar pickup');
+    assert.ok(shares.some(e=>e.member===1 && e.share>0.15),'Dark 2 worker gets a nonzero share');
+    assert.ok(shares.some(e=>e.member===2 && e.share>0.15),'Dark 1 worker gets a nonzero share');
+});
+
+test('buildReactiveDispatch clamps assumed member capacity by member.count outside Hauling',()=>{
+    const jar={name:'candied_strawberries',facility:'Pickling Jar',aniimo:['Dark',4],ingredients:[['strawberry',1]]};
+    const rice={name:'rice',facility:'Farmland',jobs:[['Reaping','Dark',1]]};
+    const team=[
+        {count:1,abilities:{Dark:4},assumed:false},
+        {count:1,abilities:{Dark:4},assumed:true},
+    ];
+    // Member 1 is an assumed template reduced to count=1 (with 1 permanent post) while
+    // its previous busy was 1.4. Capacity must clamp to 1 (0 mobile copies), not jump to ceil(1.4)=2.
+    const layoutBoth={pieces:[{members:[
+        {x:0,y:0,w:2,h:2,facility:jar.facility,crop:jar.name,weight:1},
+        {x:4,y:0,w:2,h:2,facility:rice.facility,crop:rice.name,weight:1},
+    ]}],storages:[]};
+    const p=buildReactiveDispatch({layout:layoutBoth,recipes:[jar,rice],members:team,routes:[],busy:[.5,1.4],permanent:[0,1]});
+    const jarShares=p['Pickling Jar|candied_strawberries|Production'];
+    const cropShares=p['Farmland|rice|Dark'];
+    assert.ok(!jarShares.some(e=>e.member===1 && e.share>0),'clamped assumed template with 1 permanent post gets 0 processor share');
+    assert.ok(!cropShares.some(e=>e.member===1 && e.share>0),'clamped assumed template with 1 permanent post gets 0 crop share');
+});
+
+test('nearly full worker (99.99% busy) does not grab stray micro-shares of open workshops or hauling',()=>{
+    const bench={name:'rough_lumber',facility:'Woodworking Bench',aniimo:['Artisanship',3],ingredients:[['wood',1]]};
+    const team=[
+        {count:1,abilities:{Artisanship:4,Hauling:3},assumed:false}, // 99.99% busy on Aniipod Maker
+        {count:1,abilities:{Artisanship:4,Hauling:4},assumed:false}, // 50% busy
+    ];
+    const layout={pieces:[{members:[{x:0,y:0,w:2,h:2,facility:bench.facility,crop:bench.name,weight:10}]}],storages:[{x:4,y:0,w:2,h:2}]};
+    const p=buildReactiveDispatch({layout,recipes:[bench],members:team,routes:[],busy:[0.9999,0.5],permanent:[0,0]});
+    const prod=p['Woodworking Bench|rough_lumber|Production']||[];
+    const haul=p['Woodworking Bench|rough_lumber|Hauling']||[];
+    assert.ok(!prod.some(e=>e.member===0 && e.share>0),'99.99%-busy worker must not grab stray open-workshop micro-share');
+    assert.ok(!haul.some(e=>e.member===0 && e.share>0),'99.99%-busy worker must not grab stray hauling micro-share');
+    assert.equal(prod[0]?.member,1);
+    assert.equal(haul[0]?.member,1);
+});
+
+test('measureRosterDispatch prefers pure/non-family Hauling template over resident Leisure template for reserve courier',()=>{
+    const recipe={name:'rough_lumber',facility:'Woodworking Bench',aniimo:['Artisanship',3],ingredients:[['wood',1]],yield:1};
+    const members=[
+        {count:1,abilities:{Artisanship:4},assumed:false},
+        {count:6,abilities:{Ice:3,Hauling:3,Leisure:3},family:'1063',assumed:true}, // resident template (e.g. Sugarslime)
+        {count:12,abilities:{Hauling:3},family:null,assumed:true},                 // pure hauling template
+    ];
+    const layout={pieces:[{members:[{x:0,y:0,w:2,h:2,facility:recipe.facility,crop:recipe.name,weight:100,batchWeight:100}]}],storages:[{x:20,y:0,w:2,h:2}]};
+    const plan={coin_items:[{status:'producing',facility:recipe.facility,item_name:recipe.name,facility_count:1,busy_units:1,cycle_time:30}],roster_routes:[]};
+    const measured=measureRosterDispatch({layout,recipes:[recipe],members,busy:[0.8,2,0],permanent:[0,2,0],routes:[]},plan,null,10);
+    const haul=measured.policy['Woodworking Bench|rough_lumber|Hauling']||[];
+    assert.ok(haul.some(e=>e.member===2 && e.share>0),'reserve courier uses pure non-family Hauling template');
+    assert.ok(!haul.some(e=>e.member===1 && e.share>0),'resident Leisure template is not recruited as reserve courier');
+});

@@ -100,7 +100,7 @@ async function solveModel(problem, options = SOLVE_OPTIONS, infeasibleMessage, i
         const {solveWithIncumbent:run,planSearchOptions} = await incumbentSolver;
         if (!timed) options = planSearchOptions(options);
         result = run(highs, problem, options, incumbent);
-        if (result.Status === 'Infeasible') {
+        if (result.Status === 'Infeasible' && options.presolve !== 'off') {
             // Presolve can call a tightly constrained model infeasible when it isn't.
             // Keep 1-node heuristic retries bounded so genuinely infeasible local models
             // cannot stall in unpresolved root cuts without an incumbent.
@@ -203,7 +203,9 @@ async function exactPlanJson(pkg, payload, step = () => {}, first = () => {}, co
     }
     // A measured shift that passed the full audit is a starting solution for
     // the wider search. Its open proof gap is not a reason to discard it.
-    const searchInput=checkedShift ? {...input,always_running_recipes:checkedShift.active_continuous_recipes} : input;
+    const searchInput=checkedShift
+        ? {...input,compact_dispatch:true,always_running_recipes:checkedShift.active_continuous_recipes}
+        : {...input,compact_dispatch:true};
     if(checkedShift)seed={...checkedShift.comparison_seed,goals:checkedShift.comparison_goals,
         currencyTarget:checkedShift.rate_per_second,upperBounds:checkedShift.continuous_upper_bounds};
     let plan = await continuousProduction(searchInput, async (trial, pass) => {
@@ -836,7 +838,7 @@ async function verifiedStaffing(pkg,payload,stage,problem,incumbent) {
     const report=values=>JSON.parse(pkg.exact_plan(payload,stage,JSON.stringify({
         values,proven:false,bound:0,summary_only:true,verify_only:true,
     })));
-    const refined = await refineStaffing(problem,incumbent,solveModel,{pkg,input:JSON.parse(payload),report});
+    const refined = await refineStaffing(problem,incumbent,solveModel,{pkg,input:JSON.parse(payload),report,highs:await newHighs()});
     if (refined === incumbent) return incumbent;
     const validation = report(refined.values);
     return validation.success ? refined : incumbent;
@@ -879,7 +881,7 @@ async function repairProductionPriorities(pkg,input,seed) {
     const infrastructure = [];
     for (const match of (general?.[1] ?? '').matchAll(/\bx(\d+)\b/g)) {
         const v = Number(match[1]), key = local.variable_keys[v];
-        if (!/^(environment:|pair:|generators#)/.test(key) || !previous.has(key)) continue;
+        if (!/^(environment:|pair:|pair_relax:|generators#)/.test(key) || !previous.has(key)) continue;
         infrastructure.push(` shift_${v}: x${v} = ${Math.round(previous.get(key))}`);
     }
     const search = {...SOLVE_OPTIONS,mip_max_nodes:32};
@@ -1139,10 +1141,20 @@ self.onmessage = async (event) => {
         }
         if (type === 'roster_swaps') {
             const {scanAssignments}=await import('./roster-swap-model.js');
-            const {scanSwaps}=await import('./roster-swaps.js');
+            const {scanSwapsAsync}=await import('./roster-swaps.js');
             const highs=await newHighs();
-            const singles=await scanAssignments(pkg,highs,payload.input,payload.draft,payload.final);
-            self.postMessage({id,ok:true,result:scanSwaps(pkg,highs,payload,singles)});
+            const wasmModule=await loadHighsModule();
+            const workers=economicWorkers(load,{wasmModule});
+            try {
+                const singles=await scanAssignments(pkg,highs,payload.input,payload.draft,payload.final,undefined,workers.callbacks);
+                const result=await scanSwapsAsync(pkg,highs,payload,singles,{
+                    ...workers.callbacks,
+                    onProgress:partial=>self.postMessage({id,type:'progress',result:partial}),
+                });
+                self.postMessage({id,ok:true,result});
+            } finally {
+                workers.close();
+            }
             return;
         }
         if (type === 'switch_candidate') {
@@ -1178,8 +1190,21 @@ self.onmessage = async (event) => {
             return;
         }
         if (type === 'compact_team') {
-            const {compactMeasuredTeam} = await import('./measured-team.js');
-            const plan = compactMeasuredTeam(pkg,await newHighs(),payload);
+            const highs = await newHighs();
+            const hasStage2 = Boolean(payload.templates && Object.keys(payload.templates).length && Array.isArray(payload.userRoster));
+            let plan = null;
+            if (!hasStage2) {
+                const {compactMeasuredTeam} = await import('./measured-team.js');
+                plan = compactMeasuredTeam(pkg, highs, payload);
+            }
+            if (hasStage2) {
+                const {substituteOwnedNonPrismanas} = await import('./prismana-roster.js');
+                const substituted = substituteOwnedNonPrismanas(pkg, highs, payload);
+                if (substituted) plan = substituted;
+            }
+            if (plan && !plan.suggested_templates && payload.templates && Object.keys(payload.templates).length) {
+                plan = { ...plan, suggested_templates: payload.templates };
+            }
             self.postMessage({id,ok:true,result:plan});
             return;
         }
@@ -1237,6 +1262,10 @@ self.onmessage = async (event) => {
             }
             if(switchingWorkshops(switchingInput).length){
                 const ordinary=JSON.parse(result);
+                if(!ordinary.success){
+                    self.postMessage({id,ok:true,result});
+                    return;
+                }
                 if(measureFirst && ordinary.success){
                     self.postMessage({id,ok:true,result:JSON.stringify({...ordinary,pending_workshop_routes:true})});
                     return;
@@ -1266,6 +1295,6 @@ self.onmessage = async (event) => {
         const result = payload === undefined ? handler() : handler(payload);
         self.postMessage({ id, ok: true, result });
     } catch (error) {
-        self.postMessage({ id, ok: false, error: error && error.message ? error.message : String(error) });
+        self.postMessage({ id, ok: false, error: error && error.stack ? `${error.message}\n${error.stack}` : (error && error.message ? error.message : String(error)) });
     }
 };

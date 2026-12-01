@@ -6,6 +6,7 @@ const source=fs.readFileSync(new URL('../web/app.js',import.meta.url),'utf8');
 const optionsFunction=source.slice(source.indexOf('function layoutOptionsFor('),source.indexOf('\nfunction rememberLayout('));
 test('both visible map modes build a worker request and distinct cache keys without removed controls',()=>{
     const context=vm.createContext({storageUnitLimit:()=>5,powerPoleLimit:()=>12,numberOrDefault:(v,d)=>v===''?d:Number(v),
+        storageCountCustom:false,
         document:{getElementById:id=>{assert.equal(id,'layout-storage-count');return {value:''};}},
         selectedSetupTab:()=> 'minimum',layoutStyle:()=>context.style,
         homelandPlots:()=>[{number:1,x:0,y:0,w:20,h:15}],style:'delivery'});

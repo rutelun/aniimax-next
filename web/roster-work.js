@@ -3,7 +3,8 @@ const EPSILON = 1e-8;
 // Expand a pool of interchangeable Aniimo into planned shifts. Local work keeps its
 // workplace, and mobile work carries its walking time even when two shifts share it.
 export function scheduleRosterCopies(count, fixed, posts, routes) {
-    const shifts = Array.from({ length: count }, () => ({ busy: 0, tasks: new Map() }));
+    const fixedTotal = fixed.reduce((sum, [, units]) => sum + Math.max(0, units || 0), 0);
+    const shifts = Array.from({ length: Math.max(count || 0, fixedTotal) }, () => ({ busy: 0, tasks: new Map() }));
     const free = shift => Math.max(0, 1 - shift.busy);
     const add = (shift, jobs, fraction) => {
         for (const [label, duration] of jobs) {

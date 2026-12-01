@@ -1,5 +1,5 @@
 import catalog from './aniimo-catalog.json' with { type: 'json' };
-import { opposedPersonality } from './facility-config.js?v=leisure-families';
+import { FACILITIES, opposedPersonality } from './facility-config.js?v=leisure-families';
 import { workerTravelSeconds } from './worker-travel.js?v=logic-audit';
 import { dispatchLocations, estimateJobSwitching, TASK_SWITCHING } from './task-switching.js?v=base-travel';
 import {canElectrify} from './physical-power.js';
@@ -65,7 +65,15 @@ export function cropWorkshopDistractions(team) {
     return count;
 }
 
+const LEGENDARY_IDS = new Set(['irisalis', 'somniwing']);
 export const isPrismanaEntry = entry => Boolean(entry?.id?.includes('prismana') || /prismana/i.test(entry?.form || ''));
+export const isLegendaryEntry = entry => Boolean(
+    entry?.legendary
+    || LEGENDARY_IDS.has(entry?.id)
+    || LEGENDARY_IDS.has(entry?.catalogId)
+    || /^(irisalis|somniwing)\b/i.test(entry?.name ?? '')
+);
+const rareRank = entry => isPrismanaEntry(entry) ? 2 : isLegendaryEntry(entry) ? 1 : 0;
 
 export function pickCatalogEntry(entries, ability, level, family = null) {
     let best = null, bestScore = null;
@@ -74,7 +82,7 @@ export function pickCatalogEntry(entries, ability, level, family = null) {
         const lv = entry.abilities?.[ability] ?? 0;
         if (lv < level) continue;
         const score = [
-            isPrismanaEntry(entry) ? 1 : 0,
+            rareRank(entry),
             lv - level,
             Object.keys(entry.abilities || {}).length,
         ];
@@ -90,28 +98,28 @@ export function pickCatalogEntry(entries, ability, level, family = null) {
 
 function bestForm(candidates, roles, growing, otherJobs, options = {}) {
     let entry, distractions = 0, bestPrimary = Infinity, bestSecondary = Infinity;
-    let bestPrismana = Infinity, bestExtraSkills = Infinity;
+    let bestRare = Infinity, bestExtraSkills = Infinity;
     for (const candidate of candidates) {
         let excess = 0;
         for (const role of roles) excess += candidate.abilities[role.ability] - role.level;
         const risk = distractionCount(candidate, otherJobs);
         // Match production speed first (and minimize over-leveling in minimum mode).
         // For fields in Best mode, prefer fewer diversions and then stronger coverage
-        // of the assigned crop stages. Break ties against rare Prismana forms and
-        // unnecessary extra abilities.
+        // of the assigned crop stages. Break ties against rare Prismana/Legendary forms
+        // and unnecessary extra abilities.
         const primary = (growing && !options.preferMinimum) ? risk : excess;
         const secondary = (growing && !options.preferMinimum) ? -excess : risk;
-        const prismana = isPrismanaEntry(candidate) ? 1 : 0;
+        const rare = rareRank(candidate);
         const extraSkills = Object.keys(candidate.abilities).length - roles.length;
         if (primary < bestPrimary
             || (primary === bestPrimary && (secondary < bestSecondary
-                || (secondary === bestSecondary && (prismana < bestPrismana
-                    || (prismana === bestPrismana && extraSkills < bestExtraSkills)))))) {
+                || (secondary === bestSecondary && (rare < bestRare
+                    || (rare === bestRare && extraSkills < bestExtraSkills)))))) {
             entry = candidate;
             distractions = risk;
             bestPrimary = primary;
             bestSecondary = secondary;
-            bestPrismana = prismana;
+            bestRare = rare;
             bestExtraSkills = extraSkills;
         }
     }
@@ -212,7 +220,7 @@ export function recommendBestTeam(jobs, haulingBusy = 0, dispatch = [], options 
             shift.busy += share + walking;
             if(phases){shift.phaseBusy ||= Array(phases).fill(0);profile(job).forEach((factor,i)=>shift.phaseBusy[i]+=(share+walking)*factor);}
             shift.walking = (shift.walking || 0) + walking;
-            shift.allocations.push({ ...job, busy: share + walking });
+            shift.allocations.push({ ...job, busy: share + walking, walking });
             if (job.personality) shift.personalities.add(job.personality);
             const key = roleKey(job);
             if (!shift.roles.has(key)) shift.roles.set(key, job);
@@ -385,33 +393,52 @@ export function recommendBestTeam(jobs, haulingBusy = 0, dispatch = [], options 
                 {shift,eligible:compatible(shift,sharedHaul,sharedForms),delivery:sharedHaul};
         })
             .filter(({ shift, eligible }) => !shift.growing && eligible?.size && shift.busy < 1 - EPSILON);
+        // Only force a non-courier workshop shift onto a Hauling form when its
+        // spare capacity actually eliminates at least one dedicated courier.
+        const baseCouriers = remainingHauling > EPSILON ? Math.ceil(remainingHauling - EPSILON) : 0;
+        const totalCourierSpare = couriers.reduce((sum, { shift }) => sum + spareFor(shift, haul), 0);
+        const minCouriers = remainingHauling > EPSILON
+            ? Math.ceil(Math.max(0, remainingHauling - totalCourierSpare) - EPSILON) : 0;
+        const borrowTarget = minCouriers < baseCouriers ? Math.max(0, remainingHauling - minCouriers) : 0;
+        const activeCouriers = [];
+        if (borrowTarget > EPSILON) {
+            let need = borrowTarget;
+            for (const c of couriers) {
+                if (need <= EPSILON) break;
+                activeCouriers.push(c);
+                need -= spareFor(c.shift, haul);
+            }
+        }
         if (dispatch.length) {
             let remaining = remainingHauling;
-            for (const { shift, eligible } of couriers) {
+            for (const { shift, eligible } of activeCouriers) {
                 if (remaining <= EPSILON) break;
                 shift.candidates = eligible;
                 remaining -= spareFor(shift,haul);
             }
             const additionalCouriers = Math.max(0, Math.ceil(remaining - EPSILON));
+            const switchRoom = shift => Math.max(0, Math.min(1 - shift.busy,
+                ...(phases && shift.phaseBusy ? shift.phaseBusy.map(v => 1 - v) : [])));
             const workers = available.map(shift => {
                 const {entry} = candidateFor(shift);
                 const abilities = entry?.abilities ?? Object.fromEntries([...shift.roles.values()].map(role => [role.ability, role.level]));
-                const spare = spareFor(shift,haul);
+                const spare = switchRoom(shift);
                 const family = entry?.family ?? [...shift.roles.values()].find(role => role.family)?.family;
                 return { abilities, family, free: spare, spare, homes: shift.homes };
             });
             if (additionalCouriers) workers.push({ abilities: { Hauling: haul.level }, free: additionalCouriers - remaining, spare: 0 });
             estimateJobSwitching(dispatch, workers).slice(0, available.length).forEach((extra, i) => {
-                if (extra <= EPSILON) return;
-                available[i].busy += extra;
-                if(phases){available[i].phaseBusy ||= Array(phases).fill(0);available[i].phaseBusy=available[i].phaseBusy.map(v=>v+extra);}
-                available[i].tasks.set(TASK_SWITCHING, extra);
+                const capped = Math.min(switchRoom(available[i]), extra);
+                if (capped <= EPSILON) return;
+                available[i].busy += capped;
+                if(phases){available[i].phaseBusy ||= Array(phases).fill(0);available[i].phaseBusy=available[i].phaseBusy.map(v=>v+capped);}
+                available[i].tasks.set(TASK_SWITCHING, capped);
             });
         }
-        for (const { shift, eligible, delivery } of couriers) {
+        for (const { shift } of couriers) haulingSpare += spareFor(shift, haul);
+        for (const { shift, eligible, delivery } of activeCouriers) {
             if (dispatch.length && (candidateFor(shift).entry?.abilities.Hauling ?? 0) < delivery.level) continue;
             const spare = spareFor(shift,haul);
-            haulingSpare += spare;
             const load = Math.min(spare, remainingHauling);
             if (load <= EPSILON) continue;
             shift.candidates = eligible;
@@ -419,6 +446,104 @@ export function recommendBestTeam(jobs, haulingBusy = 0, dispatch = [], options 
             remainingHauling -= load;
         }
         place(haul, remainingHauling, false);
+
+        // On a mapped layout, any free mobile Aniimo with Hauling >= 1 (including
+        // crop growers like Grizbo) competes for incoming deliveries when dedicated
+        // couriers are busy or free. Redistribute assigned hauling load across those
+        // shifts in free-capacity equilibrium and recompute remaining switching
+        // detours so Grizbo's card explicitly shows Hauling to Storage Units.
+        if (dispatch.length && haulingBusy > EPSILON && dispatch.some(d => d.ability === 'Hauling')) {
+            const mobileHaulers = [];
+            let assignedHauling = 0;
+            for (const shift of shifts) {
+                if (shift.fixed) continue;
+                const {entry} = candidateFor(shift);
+                const abilities = entry?.abilities ?? Object.fromEntries([...shift.roles.values()].map(role => [role.ability, role.level]));
+                const haulLoad = shift.tasks.get(haul.label) || 0;
+                assignedHauling += haulLoad;
+                if ((abilities.Hauling || 0) >= 1) mobileHaulers.push({shift, entry, abilities, haulLoad});
+            }
+            const hasSharingCandidate = mobileHaulers.some(h => h.haulLoad <= EPSILON && (h.shift.busy - (h.shift.tasks.get(TASK_SWITCHING) || 0)) < 1 - EPSILON);
+            if (assignedHauling > EPSILON && mobileHaulers.length > 1 && hasSharingCandidate) {
+                // Strip previous switching & hauling from all non-fixed shifts before
+                // computing the equilibrium hauling split + updated switching detours.
+                const nonFixed = shifts.filter(s => !s.fixed);
+                for (const shift of nonFixed) {
+                    const prevSwitch = shift.tasks.get(TASK_SWITCHING) || 0;
+                    if (prevSwitch > EPSILON) {
+                        shift.busy = Math.max(0, shift.busy - prevSwitch);
+                        if (phases && shift.phaseBusy) shift.phaseBusy = shift.phaseBusy.map(v => Math.max(0, v - prevSwitch));
+                        shift.tasks.delete(TASK_SWITCHING);
+                    }
+                    const prevHaul = shift.tasks.get(haul.label) || 0;
+                    if (prevHaul > EPSILON) {
+                        shift.busy = Math.max(0, shift.busy - prevHaul);
+                        if (phases && shift.phaseBusy) {
+                            const prof = profile(haul);
+                            shift.phaseBusy = shift.phaseBusy.map((v, p) => Math.max(0, v - prevHaul * prof[p]));
+                        }
+                        shift.tasks.delete(haul.label);
+                        shift.allocations = shift.allocations.filter(a => a.ability !== 'Hauling');
+                    }
+                }
+                const cap = mobileHaulers.map(({shift}) => spareFor(shift, haul));
+                const shares = mobileHaulers.map(() => 0);
+                for (let iter = 0; iter < 16; iter++) {
+                    let sumFree = 0;
+                    for (let k = 0; k < mobileHaulers.length; k++) sumFree += Math.max(0, cap[k] - shares[k]);
+                    if (!(sumFree > EPSILON)) break;
+                    let maxDiff = 0;
+                    for (let k = 0; k < mobileHaulers.length; k++) {
+                        const f = Math.max(0, cap[k] - shares[k]);
+                        const target = Math.min(cap[k], assignedHauling * (f / sumFree));
+                        const next = 0.5 * shares[k] + 0.5 * target;
+                        maxDiff = Math.max(maxDiff, Math.abs(next - shares[k]));
+                        shares[k] = next;
+                    }
+                    if (maxDiff < 1e-6) break;
+                }
+                // Conserve total assigned hauling if rounding left any residual.
+                let placedTotal = shares.reduce((s, v) => s + v, 0);
+                let deficit = assignedHauling - placedTotal;
+                for (let k = 0; k < mobileHaulers.length && deficit > EPSILON; k++) {
+                    const room = Math.max(0, cap[k] - shares[k]);
+                    const addAmt = Math.min(room, deficit);
+                    shares[k] += addAmt;
+                    deficit -= addAmt;
+                }
+                for (let k = 0; k < mobileHaulers.length; k++) {
+                    const load = shares[k];
+                    if (load <= EPSILON) continue;
+                    const {shift} = mobileHaulers[k];
+                    shift.busy += load;
+                    if (phases) {
+                        shift.phaseBusy ||= Array(phases).fill(0);
+                        profile(haul).forEach((factor, i) => shift.phaseBusy[i] += load * factor);
+                    }
+                    shift.allocations.push({ ...haul, busy: load });
+                    shift.tasks.set(haul.label, load);
+                }
+                const switchRoom = shift => Math.max(0, Math.min(1 - shift.busy,
+                    ...(phases && shift.phaseBusy ? shift.phaseBusy.map(v => 1 - v) : [])));
+                const updatedWorkers = nonFixed.map(shift => {
+                    const {entry} = candidateFor(shift);
+                    const abilities = entry?.abilities ?? Object.fromEntries([...shift.roles.values()].map(role => [role.ability, role.level]));
+                    const spare = switchRoom(shift);
+                    const family = entry?.family ?? [...shift.roles.values()].find(role => role.family)?.family;
+                    return { abilities, family, free: spare, spare, homes: shift.homes };
+                });
+                estimateJobSwitching(dispatch, updatedWorkers).forEach((extra, i) => {
+                    if (extra <= EPSILON) return;
+                    const shift = nonFixed[i];
+                    const room = switchRoom(shift);
+                    const capped = Math.min(room, extra);
+                    if (capped <= EPSILON) return;
+                    shift.busy += capped;
+                    if (phases) { shift.phaseBusy ||= Array(phases).fill(0); shift.phaseBusy = shift.phaseBusy.map(v => v + capped); }
+                    shift.tasks.set(TASK_SWITCHING, capped);
+                });
+            }
+        }
 
         return {
             haulingSpare,
@@ -460,9 +585,9 @@ export function recommendBestTeam(jobs, haulingBusy = 0, dispatch = [], options 
         const cropWorkshops = cropWorkshopDistractions(team);
         const protectedDist = team.shifts.filter(protectedShift).reduce((s, sh) => s + (sh.distractions ?? 0), 0);
         const totalDist = team.shifts.reduce((s, sh) => s + (sh.distractions ?? 0), 0);
-        const prismana = team.shifts.reduce((s, sh) => s + (isPrismanaEntry(sh.entry) ? 1 : 0), 0);
+        const rare = team.shifts.reduce((s, sh) => s + rareRank(sh.entry), 0);
         const totalBusy = team.shifts.reduce((s, sh) => s + (sh.busy ?? 0), 0);
-        return [team.shifts.length, cropWorkshops, protectedDist, totalDist, prismana, totalBusy, -team.haulingSpare];
+        return [team.shifts.length, cropWorkshops, protectedDist, totalDist, rare, totalBusy, -team.haulingSpare];
     };
     const isBetter = (a, b) => {
         for (let i = 0; i < a.length; i++) {
@@ -482,4 +607,192 @@ export function recommendBestTeam(jobs, haulingBusy = 0, dispatch = [], options 
         }
     }
     return bestTeam;
+}
+
+// Re-balance assigned Hauling to Storage Units and Switching detours across
+// finished Best/Minimum shifts (e.g. after adding Delivery support couriers).
+export function redistributeTeamHauling(shifts, dispatch, haul, phases = 0) {
+    if (!dispatch?.length || !shifts?.length) return;
+    const isFixed = s => Boolean(s.fixed || s.allocations?.some(a => a.fixed));
+    const prof = haul.profile || Array(phases).fill(1);
+    const spareFor = shift => Math.max(0, Math.min(1 - shift.busy,
+        ...prof.map((factor, i) => factor > 0 ? (1 - (shift.phaseBusy?.[i] || 0)) / factor : Infinity)));
+    const nonFixed = shifts.filter(s => !isFixed(s) && !s.peakSupport);
+    let assignedHauling = 0;
+    const mobileHaulers = [];
+    for (const shift of nonFixed) {
+        const haulLoad = shift.tasks?.get(haul.label) || 0;
+        assignedHauling += haulLoad;
+        if ((shift.abilities?.Hauling || 0) >= 1) mobileHaulers.push(shift);
+    }
+    if (!(assignedHauling > EPSILON) || mobileHaulers.length < 2) return;
+    for (const shift of nonFixed) {
+        const prevSwitch = shift.tasks?.get(TASK_SWITCHING) || 0;
+        if (prevSwitch > EPSILON) {
+            shift.busy = Math.max(0, shift.busy - prevSwitch);
+            if (phases && shift.phaseBusy) shift.phaseBusy = shift.phaseBusy.map(v => Math.max(0, v - prevSwitch));
+            shift.tasks.delete(TASK_SWITCHING);
+        }
+        const prevHaul = shift.tasks?.get(haul.label) || 0;
+        if (prevHaul > EPSILON) {
+            shift.busy = Math.max(0, shift.busy - prevHaul);
+            if (phases && shift.phaseBusy) shift.phaseBusy = shift.phaseBusy.map((v, p) => Math.max(0, v - prevHaul * prof[p]));
+            shift.tasks.delete(haul.label);
+            shift.allocations = (shift.allocations || []).filter(a => a.ability !== 'Hauling');
+        }
+    }
+    const cap = mobileHaulers.map(shift => spareFor(shift));
+    const shares = mobileHaulers.map(() => 0);
+    for (let iter = 0; iter < 16; iter++) {
+        let sumFree = 0;
+        for (let k = 0; k < mobileHaulers.length; k++) sumFree += Math.max(0, cap[k] - shares[k]);
+        if (!(sumFree > EPSILON)) break;
+        let maxDiff = 0;
+        for (let k = 0; k < mobileHaulers.length; k++) {
+            const f = Math.max(0, cap[k] - shares[k]);
+            const target = Math.min(cap[k], assignedHauling * (f / sumFree));
+            const next = 0.5 * shares[k] + 0.5 * target;
+            maxDiff = Math.max(maxDiff, Math.abs(next - shares[k]));
+            shares[k] = next;
+        }
+        if (maxDiff < 1e-6) break;
+    }
+    let deficit = assignedHauling - shares.reduce((s, v) => s + v, 0);
+    for (let k = 0; k < mobileHaulers.length && deficit > EPSILON; k++) {
+        const room = Math.max(0, cap[k] - shares[k]);
+        const addAmt = Math.min(room, deficit);
+        shares[k] += addAmt;
+        deficit -= addAmt;
+    }
+    for (let k = 0; k < mobileHaulers.length; k++) {
+        const load = shares[k];
+        if (load <= EPSILON) continue;
+        const shift = mobileHaulers[k];
+        shift.busy += load;
+        if (phases) {
+            shift.phaseBusy ||= Array(phases).fill(0);
+            prof.forEach((factor, i) => shift.phaseBusy[i] += load * factor);
+        }
+        shift.allocations.push({ ...haul, busy: load });
+        shift.tasks.set(haul.label, load);
+    }
+    const switchRoom = shift => Math.max(0, Math.min(1 - shift.busy,
+        ...(phases && shift.phaseBusy ? shift.phaseBusy.map(v => 1 - v) : [])));
+    const workers = nonFixed.map(shift => {
+        const homes = [];
+        for (const a of shift.allocations || []) {
+            if (!a.point || !(a.visitsPerShare > 0) || !(a.busy > 0)) continue;
+            homes.push({ point: a.point, rate: a.busy * a.visitsPerShare });
+        }
+        const spare = switchRoom(shift);
+        return { abilities: shift.abilities || {}, family: shift.family, free: spare, spare, homes };
+    });
+    estimateJobSwitching(dispatch, workers).forEach((extra, i) => {
+        if (extra <= EPSILON) return;
+        const shift = nonFixed[i];
+        const capped = Math.min(switchRoom(shift), extra);
+        if (capped <= EPSILON) return;
+        shift.busy += capped;
+        if (phases) { shift.phaseBusy ||= Array(phases).fill(0); shift.phaseBusy = shift.phaseBusy.map(v => v + capped); }
+        shift.tasks.set(TASK_SWITCHING, capped);
+    });
+}
+
+const FACILITY_BY_NAME = new Map(FACILITIES.map(f => [f.name, f]));
+const RESIDENT_FACILITY_NAMES = new Set(FACILITIES.filter(f => f.category === 'Aniimo Materials').map(f => f.name));
+const NON_OPEN_TRAIT_FACILITIES = new Set([
+    ...RESIDENT_FACILITY_NAMES,
+    'Mine', 'Well', 'Farmland', 'Woodland',
+    'Heat Furnace', 'Cooling Unit', 'Sunlamp', 'Crackle Generator',
+]);
+
+function isFixedTraitShift(shift) {
+    if (shift?.fixed) return true;
+    return (shift?.allocations || []).some(a =>
+        a.fixed
+        || RESIDENT_FACILITY_NAMES.has(a.facility)
+        || a.facility === 'Heat Furnace'
+        || a.facility === 'Cooling Unit'
+        || a.facility === 'Sunlamp'
+        || a.facility === 'Crackle Generator'
+        || ((a.facility === 'Mine' || a.facility === 'Well') && (a.busy || 0) >= 0.999)
+    );
+}
+
+// Compute each shift's genuinely required personality traits, then propagate
+// required traits of open manual workstations to any other active mobile shift
+// that can pick up those batches in-game (unless opposed by an already-required trait).
+export function shiftImportantTraits(shifts, plan, options = {}) {
+    const checkAllocPersonality = options.checkAllocPersonality ?? true;
+    const manualFacilityLoad = new Map();
+    for (const step of plan?.coin_items || []) {
+        if (step.status !== 'producing' || step.electric_level != null || !(step.facility_count > 0)) continue;
+        const load = (step.busy_units ?? step.facility_count) / step.facility_count;
+        manualFacilityLoad.set(step.facility, Math.max(manualFacilityLoad.get(step.facility) || 0, load));
+    }
+
+    const perShift = shifts.map(shift => {
+        if (!shift) return [];
+        const allocs = (shift.allocations || []).filter(a => a.busy > 1e-8 && a.facility);
+        const candidates = [...(shift.personalities || [])].filter(Boolean);
+        return candidates.filter(tr => {
+            const matching = allocs.filter(a =>
+                (!checkAllocPersonality || a.personality === tr)
+                && FACILITY_BY_NAME.get(a.facility)?.personality === tr
+            );
+            if (!matching.length) return false;
+            if (matching.some(a => RESIDENT_FACILITY_NAMES.has(a.facility) || a.facility === 'Mine' || a.facility === 'Well')) {
+                return true;
+            }
+            const traitBusy = matching.reduce((s, a) => s + Math.max(0, a.busy - (a.walking || 0)), 0);
+            if (!(traitBusy > 1e-8)) return false;
+            if ((shift.busy || 0) + 0.2 * traitBusy >= 0.99) return true;
+            return matching.some(a => (manualFacilityLoad.get(a.facility) || 0) * 1.2 >= 0.99);
+        });
+    });
+
+    // Collect open manual workstations whose personality is relied on by at least
+    // one shift, ordered by heaviest facility/allocation load first so tighter
+    // bottlenecks win if two open workstations have opposing personalities.
+    const openRequired = new Map();
+    shifts.forEach((shift, idx) => {
+        if (!shift || !perShift[idx].length) return;
+        const reqSet = new Set(perShift[idx]);
+        for (const a of shift.allocations || []) {
+            if (!(a.busy > 1e-8) || !a.facility || a.fixed || a.growing) continue;
+            if (NON_OPEN_TRAIT_FACILITIES.has(a.facility)) continue;
+            const fac = FACILITY_BY_NAME.get(a.facility);
+            const tr = fac?.personality;
+            if (!tr || !reqSet.has(tr)) continue;
+            if (checkAllocPersonality && a.personality !== tr) continue;
+            const ability = a.ability || fac?.ability;
+            if (!ability) continue;
+            const key = `${a.facility}|${ability}|${a.family || ''}|${tr}`;
+            const weight = Math.max(manualFacilityLoad.get(a.facility) || 0, a.busy || 0);
+            const prev = openRequired.get(key);
+            if (!prev || weight > prev.weight) {
+                openRequired.set(key, { facility: a.facility, ability, family: a.family || null, trait: tr, weight });
+            }
+        }
+    });
+
+    if (openRequired.size) {
+        const sortedOpen = [...openRequired.values()].sort((a, b) => b.weight - a.weight);
+        shifts.forEach((shift, idx) => {
+            if (!shift || isFixedTraitShift(shift)) return;
+            const traits = perShift[idx];
+            for (const req of sortedOpen) {
+                if (!((shift.abilities?.[req.ability] || 0) >= 1)) continue;
+                if (req.family && shift.family !== req.family) continue;
+                if (checkAllocPersonality && (shift.allocations || []).some(a =>
+                    a.facility === req.facility && a.personality === null && a.busy > 1e-8)) continue;
+                if (traits.includes(req.trait)) continue;
+                const opp = opposedPersonality(req.trait);
+                if (opp && traits.includes(opp)) continue;
+                traits.push(req.trait);
+            }
+        });
+    }
+
+    return perShift;
 }

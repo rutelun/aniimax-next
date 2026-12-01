@@ -14,25 +14,23 @@ const productionTraits=new Map(FACILITIES.map(f=>[f.name,f.personality]));
 // Other work (including hauling) still occupies the worker. Weight only copies
 // actually in the team; the rest of an owned or assumed pool is not on site.
 function productionPickup(recipe,eligible,ownRoutes,members,busy,permanent){
-    const ownWork=new Map(),trait=productionTraits.get(recipe.facility);
+    const ownWork=new Map();
     for(const r of ownRoutes){
         const load=r.jobs.reduce((sum,[,work])=>sum+work,0);
         ownWork.set(r.member,(ownWork.get(r.member)||0)+load);
     }
-    const available=[],onShift=[],speeds=new Set();
+    const available=[],onShift=[];
     for(const {member} of eligible){
         const m=members[member],load=busy[member]||0;
-        speeds.add(m.abilities[recipe.aniimo[0]]+'|'+Boolean(trait&&m.personalities?.includes(trait)));
         const copies=Math.min(m.count,Math.ceil(load-1e-6));
         const fixed=permanent[member]||0;
         if(copies<=fixed)continue;
         onShift.push({member,share:copies-fixed});
         const away=Math.max(fixed,load-(ownWork.get(member)||0));
         const free=copies-away;
-        if(free<=1e-9)continue;
+        if(free<=1e-3)continue;
         available.push({member,share:free});
     }
-    if(speeds.size<2)return null;
     return available.length ? available : onShift;
 }
 
@@ -128,6 +126,29 @@ function activeOutputs(sites){
                 ...(['Farmland','Woodland'].includes(s.facility)?[`${prefix}|Crop`]:[])];
         })));
 }
+function dedicatedProduction(locations,routes){
+    const byKey=new Map();
+    for(const route of routes){
+        if(!(route.job_rate>0)||isPlot(route.facility)||route.jobs?.some(([name])=>name))continue;
+        const work=(route.jobs||[]).reduce((sum,[,load])=>sum+load,0);
+        if(!(work>0))continue;
+        const key=`${route.facility}|${route.item}|${route.member}`;
+        byKey.set(key,(byKey.get(key)||0)+work);
+    }
+    const dedicated=new Set();
+    for(const [key,work] of byKey){
+        const n=Math.round(work);
+        if(n<1||Math.abs(work-n)>1e-6)continue;
+        const [facility,item,memberStr]=key.split('|');
+        const member=Number(memberStr);
+        const sites=locations.get(`${facility}|${item}`)||[];
+        const own=sites.filter(s=>s.occupied&&s.crew===member);
+        if(own.length===n||(!sites.some(s=>s.crew!=null)&&sites.length>=n&&sites.every(s=>s.occupied))){
+            dedicated.add(key);
+        }
+    }
+    return dedicated;
+}
 function focusedWorkers(sites,members,routes,policy){
     const active=activeOutputs(sites), workers=new Map(), mobile=new Set();
     for(const route of routes){
@@ -212,7 +233,7 @@ function priceDispatch({layout,recipes,members,busy=[],permanent=[],routes=[],pr
         if(r.job_rate>0 && !isPlot(r.facility))
             outside[r.member]+=(r.jobs??[]).reduce((sum,[,load])=>sum+load,0)+(r.walking||0);
     }
-    const available=members.map((m,i)=>(m.assumed?Math.ceil((busy[i]||0)-1e-6):m.count)-(busy[i]||0));
+    const available=members.map((m,i)=>(m.assumed?Math.min(m.count??Infinity,Math.ceil((busy[i]||0)-1e-6)):m.count)-(busy[i]||0));
     for(const recipe of recipes){
         const physical=byFacility.get(recipe.facility);
         if(!physical?.length)continue;
@@ -224,15 +245,17 @@ function priceDispatch({layout,recipes,members,busy=[],permanent=[],routes=[],pr
             const eligible=members.flatMap((member,i)=>{
                 let capacity=member.count;
                 if(member.assumed){
-                    capacity=Math.ceil((busy[i]||0)-1e-6);
+                    capacity=Math.min(member.count??Infinity,Math.ceil((busy[i]||0)-1e-6));
                     if(keyAbility==='Hauling'){
                         const retained=previous?.[key]?.some(entry=>entry.member===i && entry.share>0);
-                        capacity=Math.min(member.count,Math.max(capacity,deliveryCopies[i]||0,Number(!!retained)));
+                        capacity=Math.min(member.count??Infinity,Math.max(capacity,deliveryCopies[i]||0,Number(!!retained)));
                     }
                 }
                 const mobile=Math.max(0,capacity-(permanent[i]||0));
-                if(!mobile||!(member.abilities?.[ability]>=level)||ability==='Leisure'&&recipe.family&&member.family!==recipe.family)return [];
-                return [{member:i,weight:Math.max(0,capacity-(busy[i]||0)),mobile}];
+                const minLevel=keyAbility==='Production'&&recipe.ingredients?.length?1:level;
+                if(!mobile||!(member.abilities?.[ability]>=minLevel)||ability==='Leisure'&&recipe.family&&member.family!==recipe.family)return [];
+                const spare=Math.max(0,capacity-(busy[i]||0));
+                return [{member:i,weight:spare>1e-3?spare:0,mobile}];
             });
             if(!eligible.length)continue;
             let total=eligible.reduce((s,m)=>s+m.weight,0);
@@ -292,7 +315,8 @@ function priceDispatch({layout,recipes,members,busy=[],permanent=[],routes=[],pr
     }
     const routed={storages:layout.storages,pieces:layout.pieces.map(p=>({...p,members:p.members.map(m=>({...m}))}))};
     const focused=focusedWorkers(sites,members,routes,policy);
-    attachDeliveryFlows(routed,policy,recipes,members,routes,focused);
+    const dedicated=dedicatedProduction(locations,routes);
+    attachDeliveryFlows(routed,policy,recipes,members,routes,focused,dedicated);
     const flow=deliveryOrigins(routed);
     // A worker approaches a physical site from the same distribution of
     // origins for every recipe. Its loaded trip also ends at the same depot.
@@ -336,6 +360,10 @@ function priceDispatch({layout,recipes,members,busy=[],permanent=[],routes=[],pr
         const abilities=recipe.aniimo?['Production']:[...new Set((recipe.jobs||[]).map(([,ability])=>ability))];
         for(const ability of abilities)for(const e of policy[dispatchKey(recipe.facility,recipe.name,ability)]||[]){
             if(measuredPlan && !workRoutes.get(dispatchKey(recipe.facility,recipe.name,ability))?.has(e.member))continue;
+            if(ability==='Production'&&dedicated.has(`${recipe.facility}|${recipe.name}|${e.member}`)){
+                e.travel_seconds=0;
+                continue;
+            }
             const workerTargets=workTargets.length&&ability==='Production'?taskSites(workTargets,e.member,recipe.facility,recipe.name,focused):workTargets;
             const values=workerTargets.map(s=>walkTo(e.member,s));
             e.travel_seconds=values.length&&values.every(v=>v!=null)
@@ -364,10 +392,11 @@ function priceDispatch({layout,recipes,members,busy=[],permanent=[],routes=[],pr
 
 // Rates are completed trips/jobs per hour. Coordinates can be assigned later by
 // the layout worker; worker identities travel with each physical building.
-export function attachDeliveryFlows(layout,policy,recipes,members,routes=[],focused){
+export function attachDeliveryFlows(layout,policy,recipes,members,routes=[],focused,dedicated){
     const recipeOf=new Map(recipes.map(r=>[r.name,r]));
     const sites=layout.pieces.flatMap(p=>p.members);
     focused??=focusedWorkers(sites,members,routes,policy);
+    dedicated??=dedicatedProduction(dispatchLocations(layout),routes);
     for(const s of sites){
         s.deliveryWorkers=[];s.deliveryOrigins=[];
         const weights=new Map();
@@ -383,9 +412,11 @@ export function attachDeliveryFlows(layout,policy,recipes,members,routes=[],focu
     }
     for(const route of routes){
         if(!(route.job_rate>0))continue;
+        const isProd=routeDispatchKey(route,recipes)===dispatchKey(route.facility,route.item,'Production');
+        if(isProd&&dedicated.has(`${route.facility}|${route.item}|${route.member}`))continue;
         let targets=sites.filter(s=>s.facility===route.facility&&(s.jobs
             ?s.jobs.some(j=>j.item===route.item&&j.electric_level==null):s.crop===route.item&&s.electric_level==null));
-        if(routeDispatchKey(route,recipes)===dispatchKey(route.facility,route.item,'Production')){
+        if(isProd){
             targets=taskSites(targets,route.member,route.facility,route.item,focused);
         }
         const rates=targets.map(s=>s.jobs?s.jobs.filter(j=>j.item===route.item&&j.electric_level==null)
@@ -455,7 +486,9 @@ export function measureRosterDispatch(context,plan,previous,reserveLimit){
         (step.busy_units??step.facility_count)>0 && !initial.policy[dispatchKey(step.facility,step.item_name,'Hauling')]?.length);
     const needed=Math.min(free,Math.max(Number(!!unassigned),Math.ceil(excess-1e-7)));
     if(needed<=0)return initial;
-    let id=members.findIndex(member=>member?.assumed && member.abilities?.Hauling);
+    let id=members.findIndex(member=>member?.assumed && member.abilities?.Hauling && !member.family && Object.keys(member.abilities).length===1);
+    if(id<0)id=members.findIndex(member=>member?.assumed && member.abilities?.Hauling && !member.family);
+    if(id<0)id=members.findIndex(member=>member?.assumed && member.abilities?.Hauling);
     let candidate=context;
     if(id<0){
         id=members.length;

@@ -11,7 +11,8 @@ import './math-translation.js?v=ux-refresh-3';
 import { autoMaximizeSeasonPoints } from './season-planning.js?v=optional-season-points';
 import { normalizeMapStyle } from './map-style.js?v=production-groups';
 import { productionGroupOutline } from './group-outline.js?v=compact-groups';
-import {packMappedTeam,addHarvestHelpers,mappedTeamScore} from './mapped-power-team.js';
+import {packMappedTeam,addDeliveryHelpers,addHarvestHelpers,mappedTeamScore} from './mapped-power-team.js';
+import {evaluateDeliveryPeaks} from './delivery-peaks.js';
 import {productionTeamJobs} from './production-team-jobs.js';
 import { analyzePowerNetworks, powerJobDetails } from './power-islands.js?v=independent-grids';
 import { questIncome } from './quest-income.js';
@@ -32,7 +33,9 @@ import { assignFacilityStock, bufferedBatches, haulingLevelFor, haulingWorkload,
     haulingTravelSeconds, haulingWorkSeconds, siteHaulingTrips, pickupStockLimit } from './hauling.js?v=base-travel';
 import { personalityInput, replacementCandidates, compareRecommendations, usefulUpgrade, keepBetterComparison, workerUsage } from './opportunity-comparison.js?v=logic-audit';
 import { comparisonConcurrency, startComparisonQueue } from './comparison-queue.js?v=parallel-comparisons';
-import { renderRosterSwaps } from './roster-swap-cards.js?v=ux-refresh-3';
+import { renderRosterSwaps, renderRosterSwapDialog, applyRosterSwapToList } from './roster-swap-cards.js?v=catalog-swaps-apply';
+import { buildPrismanaSearchRoster } from './prismana-roster.js';
+import { isPrismanaEntry, isRareEntry } from './roster-swaps.js';
 import { prepareOpportunities } from './opportunity-effects.js?v=auto-e-mode';
 import aniimoCatalog from './aniimo-catalog.json' with { type: 'json' };
 import { aniimoPortrait, attachRosterPicker, rosterCatalogId, rosterCatalogFamily, rosterFormName } from './roster-picker.js?v=rv22-families';
@@ -40,7 +43,7 @@ import { placeRosterCopy, ROSTER_ROW_SIZE, rosterSlotsFor, swapRosterSlots } fro
 import { scheduleRosterCopies } from './roster-work.js?v=measured-walking';
 import { buildDispatch, rosterJobSwitching, TASK_SWITCHING } from './task-switching.js?v=base-travel';
 import { measureRosterDispatch, buildReactiveDispatch, permanentWorkers, measuredDispatchWork, routeDispatchKey, attachDeliveryFlows } from './reactive-dispatch.js';
-import { recommendBestTeam, cropWorkshopItems, pickCatalogEntry } from './best-team.js?v=team-support';
+import { recommendBestTeam, cropWorkshopItems, pickCatalogEntry, shiftImportantTraits } from './best-team.js?v=team-support';
 import { groupAniimoAssignments, groupRosterAssignments } from './aniimo-assignment-groups.js?v=roster-assignments';
 import facilityIcons from './facility-icons.json' with { type: 'json' };
 import { abilityGlyph, gameAbilityIcon } from './ability-icons.js?v=game-heads';
@@ -117,7 +120,7 @@ function callWorker(type, payload, onProgress) {
     return new Promise((resolve, reject) => {
         if (!worker) initWorker();
         const id = ++nextRequestId;
-        const timer = type === 'find_plan' || type === 'mapped_material_plan' || type === 'get_version' ? null : setTimeout(() => {
+        const timer = type === 'find_plan' || type === 'mapped_material_plan' || type === 'compact_team' || type === 'get_version' ? null : setTimeout(() => {
             pendingWorkerRequests.delete(id);
             reject(new Error('This setup took too long. Try simplifying the priorities.'));
             if (!pendingWorkerRequests.size) restartWorker();
@@ -188,8 +191,12 @@ function selectedAniimoSetup() {
     return bestAniimoSetup();
 }
 
+function useBestPersonalities() {
+    return document.getElementById('aniimo-best-personalities')?.checked !== false;
+}
+
 function bestAniimoSetup() {
-    return `best:${levelledAbilities().map(a => `${a}${bestAniimoLevel(a)}`).join(',')}`;
+    return `best:${levelledAbilities().map(a => `${a}${bestAniimoLevel(a)}`).join(',')}${useBestPersonalities() ? '' : ':nopers'}`;
 }
 
 // What the last plan was solved from, so switching setup can work out another one without the
@@ -200,18 +207,45 @@ let lastPlanInput = null;
 // what's selected. It runs in a worker of its own, which a newer pick stops, so quick roster
 // edits don't queue a solve each. A run id guards against a newer Find the best plan click.
 let setupSolve = null;
+let warmSetupWorker = null;
 let mainSolve = null;
 let routePreview = null;
+const precomputedStage2 = new WeakMap();
+let activeStage2Controller = null;
 let pendingPreviewLayout = null;
+let planResultsDeferred = false;
+let pendingPlanScroll = false;
 const SETUP_TIMEOUT = 300_000;
 function discardRoutePreview() {
     routePreview?.controller.abort();
+    routePreview?.stage2Controller?.abort();
+    activeStage2Controller?.abort();
+    activeStage2Controller = null;
     routePreview = null;
 }
 
+function ordinaryPlanSignature(plan) {
+    return JSON.stringify([
+        plan?.rate_per_second ?? null,
+        plan?.level_up_preview?.seconds ?? null,
+        plan?.active_continuous_recipes ?? null,
+        plan?.roster_dispatch ?? null,
+    ]);
+}
+
+function hidePlanResults({ scroll = false } = {}) {
+    planResultsDeferred = true;
+    if (scroll) pendingPlanScroll = true;
+    const resultsSection = document.getElementById('results-section');
+    if (resultsSection) resultsSection.style.display = 'none';
+    const nav = document.getElementById('results-nav');
+    if (nav) nav.hidden = true;
+    refreshRosterTileWorkloads();
+}
+
 function ensurePlanFor(setup, refining = false, previousPlan = null) {
-    const finishingWorkshopPlan=refining && previousPlan?.pending_workshop_routes && plansBySetup[setup]===previousPlan;
-    if ((plansBySetup[setup] && !finishingWorkshopPlan) || !lastPlanInput || setupSolve?.setup === setup
+    const refiningCurrent = refining && plansBySetup[setup] === previousPlan;
+    if ((plansBySetup[setup] && !refiningCurrent) || !lastPlanInput || setupSolve?.setup === setup
         || (mainSolve?.runId === planRunId && mainSolve.setup === setup)) return;
     stopSetupSolve();
     const runId = planRunId;
@@ -222,34 +256,59 @@ function ensurePlanFor(setup, refining = false, previousPlan = null) {
     else if (refining) discardRoutePreview();
     const job = {setup, refining, worker: null, preview};
     setupSolve = job;
+    hidePlanResults();
     if (refining && progress?.runId === runId) {
         if (!progress.steps.some(s => s.key === 'refine')) progress.steps.push({key:'refine',label:'Refining deliveries and worker loads',state:'pending'});
         setStep('refine','start');
     } else startProgress({ ...lastPlanInput, ...aniimoInput(setup) }, runId);
     if (!refining) document.getElementById('aniimo-pending').textContent = translate('Updating Aniimo setup...');
-    const done = (plan) => {
-        job.worker?.terminate();
+    const stage1Templates = setup.startsWith('roster') ? { ...lastStage1Templates } : null;
+    const done = (plan, keepWorker = false) => {
+        if (keepWorker && plan?.success && job.worker && setupSolve === job && runId === planRunId) {
+            job.worker.onmessage = job.worker.onerror = job.worker.onmessageerror = null;
+            warmSetupWorker?.terminate();
+            warmSetupWorker = job.worker;
+            job.worker = null;
+        } else {
+            job.worker?.terminate();
+        }
         if (setupSolve !== job || runId !== planRunId) return;
         setupSolve = null;
         if (!plan.success) discardRoutePreview();
+        if (setup.startsWith('roster') && plan.success && stage1Templates && Object.keys(stage1Templates).length) {
+            plan.suggested_templates = stage1Templates;
+            if (plan.workshop_route_fallback && !plan.workshop_route_fallback.suggested_templates) {
+                plan.workshop_route_fallback.suggested_templates = { ...stage1Templates };
+            }
+        }
         if (refining && plan.success && previousPlan && setup.startsWith('roster')) {
             const draft = swapInputs.get(previousPlan)?.draft ?? swapPlanData(previousPlan);
             swapInputs.set(plan, { input: JSON.parse(request.payload), draft });
         }
         plansBySetup[setup] = plan;
         if (selectedAniimoSetup() === setup) {
-            if (!plan.success) resetPlanButton();
+            if (!plan.success) {
+                planResultsDeferred = false;
+                pendingPlanScroll = false;
+                resetPlanButton();
+            }
             if (refining && !plan.success) {
                 setStep('refine','fail');
                 showError(`Delivery refinement failed: ${plan.error || 'No feasible plan found'}`);
                 return;
+            }
+            if (!plan.success && progress) {
+                progress.failed = true;
+                progress.steps.forEach(s => { if (s.state === 'pending' || s.state === 'running') s.state = 'skipped'; });
+                renderProgress();
             }
             finishSolveSteps();
             showSelectedPlan(refining);
         }
     };
     const start = () => {
-        const solver = new Worker(WORKER_URL, { type: 'module' });
+        const solver = warmSetupWorker || new Worker(WORKER_URL, { type: 'module' });
+        warmSetupWorker = null;
         job.worker = solver;
         solver.onmessage = (event) => {
             const { type, ok, result, error, count } = event.data;
@@ -267,7 +326,7 @@ function ensurePlanFor(setup, refining = false, previousPlan = null) {
             } catch (error) {
                 plan = { success: false, error: error.message };
             }
-            done(plan);
+            done(plan, ok && plan.success);
         };
         solver.onerror = (event) => done({ success: false, error: event.message || 'The planner stopped' });
         solver.onmessageerror = () => done({ success: false, error: 'The planner returned an unreadable response.' });
@@ -329,6 +388,7 @@ function showSelectedPlan(keepLayout = false) {
     content.classList.toggle('stale', !plan);
     if (!plan) {
         pending.style.display = lastPlanInput ? 'block' : 'none';
+        if (lastPlanInput) hidePlanResults();
         stopRanking();
         stopLayout();
         ensurePlanFor(setup);
@@ -498,6 +558,7 @@ const STORAGE_KEY = 'aniimax-config-v1';
 // True once the player has picked a rate unit themselves this visit. Until then a fresh plan
 // picks the unit it reads best at; after it, their choice stands.
 let rateUnitChosen = false;
+let storageCountCustom = false;
 
 // Every plain input ID whose value should be persisted (facility tiers are saved separately;
 // see `facilityTiers`/`initFacilityTiers`, since they're a dynamic list rather than one fixed
@@ -505,14 +566,14 @@ let rateUnitChosen = false;
 function getPersistedFieldIds() {
     return [
         'target-amount', 'current-amount',
-        'crop-variety', 'level-up-target',
+        'crop-variety',
         'electricity-on',
         'home-level',
         'ecological-module-level', 'kitchen-module-level',
         'resource-detector-level', 'crafting-module-level',
         'rate-unit', 'season-on', 'season-event', 'layout-sim-on', 'layout-recipes', 'layout-workers', 'layout-storage-count',
         'layout-style', 'layout-icons',
-        'aniimo-best', 'aniimo-minimum', 'aniimo-custom'
+        'aniimo-best', 'aniimo-custom', 'aniimo-best-personalities'
     ];
 }
 
@@ -554,6 +615,13 @@ function migrateSavedConfig(data) {
     if (data.seasonBudgets === undefined && data['season-currency-per-day'] !== undefined) {
         data.seasonBudgets = { [data['season-event'] || 'harvest_moon_festival']: data['season-currency-per-day'] };
     }
+    if (data['aniimo-minimum'] && !data['aniimo-custom']) {
+        data['aniimo-best'] = true;
+    }
+    if (data['aniimo-best-personalities'] === undefined) {
+        data['aniimo-best-personalities'] = true;
+    }
+    delete data['aniimo-minimum'];
     delete data['material-work-on'];
     delete data.materialWorkFor;
     return data;
@@ -579,13 +647,16 @@ function initFacilityTiers(data) {
 }
 
 function currentConfig() {
-    const data = { facilityTiers, customBuildings, questIncomePerDay:questIncome(questIncomePerDay), skippedRecipes: [...skippedRecipes], unlockedSpecial: [...unlockedSpecial], priorities: priorityOrder, aniimoLevels, roster, rosterSlots, seasonBudgets, seasonCropMinimums };
+    const data = { facilityTiers, customBuildings, storageCountCustom, questIncomePerDay:questIncome(questIncomePerDay), skippedRecipes: [...skippedRecipes], unlockedSpecial: [...unlockedSpecial], priorities: priorityOrder, aniimoLevels, roster, rosterSlots, seasonBudgets, seasonCropMinimums };
     getPersistedFieldIds().forEach(id => {
         const el = document.getElementById(id);
         if (!el) return;
         data[id] = (el.type === 'checkbox' || el.type === 'radio') ? el.checked : el.value;
     });
-    if (!customBuildings || !data['level-up-target']) delete data['level-up-target'];
+    if (!storageCountCustom) data['layout-storage-count'] = '';
+    if (!customBuildings && !String(data['home-level'] ?? '').trim()) {
+        data['home-level'] = String(selectedHomeLevel());
+    }
     return data;
 }
 
@@ -596,7 +667,16 @@ function clearShareHash() {
     return true;
 }
 
-function saveInputsToStorage() {
+const DISPLAY_ONLY_FIELD_IDS = new Set([
+    'rate-unit', 'layout-sim-on', 'layout-recipes', 'layout-workers', 'layout-icons',
+]);
+
+function hasShareHash() {
+    return /(?:^|[#&])(?:config|roster)=/.test(window.location.hash || '');
+}
+
+function saveInputsToStorage({ displayOnly = false } = {}) {
+    if (displayOnly && hasShareHash()) return false;
     try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(currentConfig()));
         const imported = clearShareHash();
@@ -605,7 +685,7 @@ function saveInputsToStorage() {
         document.getElementById('share-config-result').hidden = true;
         const rosterSave = document.querySelector('[data-roster="save-import"]');
         if (rosterSave) rosterSave.hidden = true;
-        markResultsStale();
+        if (!displayOnly) markResultsStale();
         return true;
     } catch (e) {
         console.warn('Could not save inputs to localStorage:', e);
@@ -696,14 +776,26 @@ function loadInputsFromStorage(data) {
         if (!el) return;
         if (el.type === 'checkbox' || el.type === 'radio') {
             el.checked = !!data[id];
-        } else if (id === 'level-up-target' && !customBuildings) {
-            return;
+        } else if (id === 'home-level') {
+            const raw = String(data[id] ?? '').trim();
+            el.value = (!raw && customBuildings) ? '' : String(clampHomeLevel(raw));
         } else if (id === 'layout-style') {
             el.value = normalizeMapStyle(data[id]);
         } else if (el.tagName !== 'SELECT' || [...el.options].some(option => option.value === String(data[id]))) {
             el.value = data[id];
         }
     });
+    const storageLim = storageUnitLimit(layoutHomeLevel());
+    const rawStorage = String(data['layout-storage-count'] ?? '').trim();
+    storageCountCustom = typeof data.storageCountCustom === 'boolean'
+        ? data.storageCountCustom
+        : (rawStorage !== '' && Number(rawStorage) < storageLim);
+    const storageEl = document.getElementById('layout-storage-count');
+    if (storageEl) {
+        storageEl.max = storageLim;
+        storageEl.placeholder = String(storageLim);
+        if (!storageCountCustom) storageEl.value = String(storageLim);
+    }
 }
 
 // Auto-save on every change to a persisted static field (facility tier inputs save themselves;
@@ -713,7 +805,8 @@ function attachAutoSave() {
         const el = document.getElementById(id);
         if (!el) return;
         const eventName = (el.type === 'checkbox' || el.type === 'radio' || el.tagName === 'SELECT') ? 'change' : 'input';
-        el.addEventListener(eventName, saveInputsToStorage);
+        const displayOnly = DISPLAY_ONLY_FIELD_IDS.has(id);
+        el.addEventListener(eventName, () => saveInputsToStorage({ displayOnly }));
     });
 }
 
@@ -812,12 +905,15 @@ function scrollSmoothly(el) {
 function cancelActiveSolve() {
     planRunId++;
     mainSolve = null;
+    planResultsDeferred = false;
+    pendingPlanScroll = false;
     discardRoutePreview();
     restartWorker();
     stopSetupSolve();
     stopLayout();
     stopRanking();
     if (progress) {
+        progress.cancelled = true;
         progress.steps.forEach(s => { if (s.state === 'running' || s.state === 'pending') s.state = 'skipped'; });
         renderProgress();
     }
@@ -861,26 +957,56 @@ function isSimpleMode() {
     return !customBuildings;
 }
 
+function clampHomeLevel(value) {
+    return Math.min(MAX_HOME_LEVEL, Math.max(1, numberOrDefault(value, MAX_HOME_LEVEL)));
+}
+
 function selectedHomeLevel() {
-    return numberOrDefault(document.getElementById('home-level').value, MAX_HOME_LEVEL);
+    return clampHomeLevel(document.getElementById('home-level').value);
 }
 
 function populateHomeLevels() {
-    const options = ['<option value="">Auto</option>'];
-    for (let level = 1; level <= MAX_HOME_LEVEL; level++) {
-        options.push(`<option value="${level}">${level}${level === MAX_HOME_LEVEL ? ' (everything unlocked)' : ''}</option>`);
+    const input = document.getElementById('home-level');
+    const slider = document.getElementById('home-level-slider');
+    input.min = '1';
+    input.max = String(MAX_HOME_LEVEL);
+    input.value = String(MAX_HOME_LEVEL);
+    if (slider) {
+        slider.min = '1';
+        slider.max = String(MAX_HOME_LEVEL);
+        slider.value = String(MAX_HOME_LEVEL);
     }
-    const select = document.getElementById('home-level');
-    select.innerHTML = options.join('');
-    select.value = String(MAX_HOME_LEVEL);
+    syncHomeLevelControls();
+}
+
+function syncHomeLevelControls() {
+    const input = document.getElementById('home-level');
+    const slider = document.getElementById('home-level-slider');
+    const dec = document.getElementById('home-level-dec');
+    const inc = document.getElementById('home-level-inc');
+    if (!input) return;
+    const raw = String(input.value).trim();
+    const current = raw ? clampHomeLevel(raw) : layoutHomeLevel(enteredInventory());
+    input.placeholder = customBuildings ? translate('Auto') : '';
+    if (slider) slider.value = String(current);
+    if (dec) dec.disabled = current <= 1;
+    if (inc) inc.disabled = current >= MAX_HOME_LEVEL;
+    const storageEl = document.getElementById('layout-storage-count');
+    if (storageEl) {
+        const storageLim = storageUnitLimit(current);
+        storageEl.max = storageLim;
+        storageEl.placeholder = String(storageLim);
+        if (!storageCountCustom) storageEl.value = String(storageLim);
+    }
 }
 
 function renderBuildingSettings() {
-    document.getElementById('home-level').options[0].hidden = !customBuildings;
     document.getElementById('reset-buildings').hidden = !customBuildings;
     document.getElementById('building-setup-note').textContent = customBuildings
         ? 'Uses your building counts at the maximum level available for your RV.'
         : 'Uses all buildings and upgrades available at your RV level.';
+    syncHomeLevelControls();
+    renderRecipeCount();
 }
 
 function fillBuildingInputs(homeLevel) {
@@ -895,13 +1021,101 @@ function fillBuildingInputs(homeLevel) {
     document.getElementById('crafting-module-level').value = modules.crafting_module;
 }
 
+function resetBuildingsToRvDefaults({ focusSummary = false } = {}) {
+    const rv = document.getElementById('home-level');
+    if (!rv.value) rv.value = String(layoutHomeLevel(null));
+    customBuildings = false;
+    fillBuildingInputs(selectedHomeLevel());
+    refreshFacilityLevels();
+    renderBuildingSettings();
+    if (lastPlanInput) clearPlanResults();
+    renderStrategy();
+    saveInputsToStorage();
+    if (focusSummary) document.getElementById('custom-buildings').querySelector('summary').focus();
+}
+
+function customBuildingDifferences(rv) {
+    const entered = enteredInventory();
+    const defaults = simpleSetup(rv);
+    const rvLabel = translate(`RV ${rv}`);
+    const diffs = [];
+    FACILITIES.forEach(f => {
+        const owned = (entered.facilities[f.name] ?? []).reduce((sum, tier) => sum + tier.count, 0);
+        const expected = defaults.facilities[f.name]?.[0]?.count ?? 0;
+        if (owned !== expected) {
+            diffs.push(`${translate(f.name)}: ${owned} (${rvLabel}: ${expected})`);
+        }
+    });
+    Object.entries(RECIPE_MODULE_LABELS).forEach(([key, label]) => {
+        const owned = entered.modules[key] ?? 0;
+        const expected = defaults.modules[key] ?? 0;
+        if (owned !== expected) {
+            diffs.push(`${translate(label)}: Lv.${owned} (${rvLabel}: Lv.${expected})`);
+        }
+    });
+    return diffs;
+}
+
+function requestFindPlan() {
+    if (!customBuildings) {
+        runFindPlan();
+        return;
+    }
+    const rv = layoutHomeLevel(enteredInventory());
+    const note = translate('Your plan uses custom building counts or modules instead of the RV {level} defaults.')
+        .replace('{level}', rv);
+    const dialog = document.getElementById('confirm-custom-buildings-dialog');
+    if (dialog && typeof dialog.showModal === 'function') {
+        document.getElementById('confirm-custom-buildings-note').textContent = note;
+        const diffEl = document.getElementById('confirm-custom-buildings-diff');
+        const diffs = customBuildingDifferences(rv);
+        diffEl.innerHTML = diffs.map(line => `<li>${escapeText(line)}</li>`).join('');
+        diffEl.hidden = diffs.length === 0;
+        if (!dialog.open) dialog.showModal();
+        return;
+    }
+    if (window.confirm(note)) runFindPlan();
+}
+
 function attachModeHandlers() {
     const rv = document.getElementById('home-level');
-    rv.addEventListener('change', () => {
+    const slider = document.getElementById('home-level-slider');
+    const applyRvChange = (value) => {
+        if (value !== undefined) rv.value = String(clampHomeLevel(value));
+        syncHomeLevelControls();
         if (isSimpleMode()) fillBuildingInputs(selectedHomeLevel());
         refreshFacilityLevels();
         if (lastPlanInput) clearPlanResults();
         renderStrategy();
+        saveInputsToStorage();
+    };
+    rv.addEventListener('input', () => {
+        const raw = rv.value.trim();
+        if (!raw) {
+            if (customBuildings) applyRvChange();
+            return;
+        }
+        const parsed = parseInt(raw, 10);
+        if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= MAX_HOME_LEVEL) {
+            applyRvChange();
+        }
+    });
+    rv.addEventListener('change', () => {
+        const raw = rv.value.trim();
+        if (!raw && customBuildings) {
+            applyRvChange();
+            return;
+        }
+        applyRvChange(clampHomeLevel(raw));
+    });
+    slider?.addEventListener('input', () => applyRvChange(slider.value));
+    document.getElementById('home-level-dec')?.addEventListener('click', () => {
+        const current = rv.value.trim() ? selectedHomeLevel() : layoutHomeLevel(enteredInventory());
+        applyRvChange(current - 1);
+    });
+    document.getElementById('home-level-inc')?.addEventListener('click', () => {
+        const current = rv.value.trim() ? selectedHomeLevel() : layoutHomeLevel(enteredInventory());
+        applyRvChange(current + 1);
     });
     const markCustom = () => {
         if (customBuildings) return;
@@ -916,23 +1130,16 @@ function attachModeHandlers() {
         if (event.target.id.endsWith('-level')) refreshFacilityLevels();
     });
     document.getElementById('reset-buildings').addEventListener('click', () => {
-        if (!rv.value) rv.value = String(layoutHomeLevel(null));
-        customBuildings = false;
-        document.getElementById('level-up-target').value = '';
-        fillBuildingInputs(selectedHomeLevel());
-        refreshFacilityLevels();
-        renderBuildingSettings();
-        if (lastPlanInput) clearPlanResults();
-        renderStrategy();
-        saveInputsToStorage();
-        document.getElementById('custom-buildings').querySelector('summary').focus();
+        resetBuildingsToRvDefaults({ focusSummary: true });
     });
 }
 
 // --- Special recipes -------------------------------------------------------------------
 // Recipes unlocked with a rare currency (see `SPECIAL_RECIPES`): left out of plans unless ticked.
+// Seasonal event Recipe Notes (`SEASONS[*].recipeNotes`) start enabled by default.
 
-let unlockedSpecial = new Set();
+const SEASON_NOTE_NAMES = SEASONS.flatMap(s => s.recipeNotes.map(r => r.name));
+let unlockedSpecial = new Set(SEASON_NOTE_NAMES);
 const SPECIAL_NAMES = new Set(SPECIAL_RECIPES.map(r => r.name));
 
 function renderSpecialRecipes() {
@@ -1643,7 +1850,7 @@ function homelandPieces(plan, input) {
             : member.weight * haulingBatchTrips(recipesByName.get(member.crop), courierLevel, limit, member.facility);
     }
     if(selectedSetupTab()==='custom'&&Object.keys(reactiveDispatch).length){
-        attachDeliveryFlows({pieces:[{members:physical}]},reactiveDispatch,recipeIndex,rosterWorkload(plan).members,plan.roster_routes||[]);
+        attachDeliveryFlows({pieces:[{members:physical}]},reactiveDispatch,recipeIndex,dispatchMembersFor(plan),plan.roster_routes||[]);
     }
     return { pieces, unplaced: [...unplaced] };
 }
@@ -1766,8 +1973,8 @@ const measuredMaterialLayouts = new WeakMap();
 function updateLayoutStaffing(layout,plan) {
     const planned = homelandPieces(plan,lastPlanInput).pieces.flatMap(piece=>
         piece.cluster ? [...piece.buildings,...piece.plots] : piece.members);
-    const signature = site=>JSON.stringify([site.facility, site.crop, site.mode, site.electric_level,
-        site.jobs?.map(job=>[job.item,job.electric_level])]);
+    const signature = site=>JSON.stringify([site.facility, site.crop ?? null, site.mode ?? null, site.electric_level ?? null,
+        site.jobs?.map(job=>[job.item,job.electric_level ?? null]).sort((a,b)=>String(a[0]).localeCompare(String(b[0])) || (a[1]??-1)-(b[1]??-1)) ?? null]);
     const remaining = new Map();
     for(const site of planned){
         const key=signature(site);
@@ -1775,10 +1982,31 @@ function updateLayoutStaffing(layout,plan) {
         remaining.get(key).push(site);
     }
     const updated=structuredClone(layout);
+    const unmatched=[];
     for(const site of updated.pieces.flatMap(piece=>piece.members)){
-        const current=remaining.get(signature(site))?.shift();
-        if(!current)return null;
-        for(const key of ['crew','workers','jobs','cycle','load'])site[key]=current[key];
+        const sig=signature(site);
+        const bucket=remaining.get(sig);
+        const matchIdx=bucket?.length ? (site.crew != null ? bucket.findIndex(c => c.crew === site.crew) : -1) : -1;
+        const current=bucket?.length ? (matchIdx >= 0 ? bucket.splice(matchIdx, 1)[0] : bucket.shift()) : undefined;
+        if(!current){
+            unmatched.push(site);
+            continue;
+        }
+        for(const key of ['crew','workers','jobs','cycle','load','weight','batchWeight','stockLimit','sensitive'])site[key]=current[key];
+    }
+    if(unmatched.length){
+        // Allow same-facility non-climate, non-electric sites to transition between
+        // active and idle (e.g. a workshop freeing a redundant copy) without rejecting the map.
+        const leftovers=[...remaining.values()].flat();
+        for(const site of unmatched){
+            const idx=!site.building && site.electric_level == null
+                ? leftovers.findIndex(c => !c.building && c.electric_level == null
+                    && c.facility === site.facility && (c.mode ?? null) === (site.mode ?? null))
+                : -1;
+            if(idx<0)return null;
+            const [current]=leftovers.splice(idx,1);
+            for(const key of ['crop','crew','workers','jobs','cycle','load','weight','batchWeight','stockLimit','sensitive'])site[key]=current[key];
+        }
     }
     return updated;
 }
@@ -1871,7 +2099,11 @@ function attachLayoutHandlers() {
         haulingRefinements = 0;
         renderHomelandLayout(lastPlan);
     }));
-    document.getElementById('layout-storage-count').addEventListener('input', () => {
+    document.getElementById('layout-storage-count').addEventListener('input', event => {
+        const raw = String(event.target.value ?? '').trim();
+        const lim = storageUnitLimit(layoutHomeLevel());
+        storageCountCustom = raw !== '' && Number(raw) < lim;
+        saveInputsToStorage();
         clearTimeout(layoutStorageTimer);
         layoutStorageTimer = setTimeout(() => {
             stopRanking();
@@ -2039,8 +2271,11 @@ function renderBuildingIndex(layout) {
         const products = member.jobs?.map(job => job.item) ?? [member.crop];
         const workshop = FACILITY_CATEGORY_BY_NAME.get(member.facility) === 'Materials Processing';
         if (!workshop && (!(member.weight > 0) || !products.some(item => processors.has(item)))) return;
-        const storageIndex = layout.groups ? layout.groups.findIndex(({ bounds: { x, y, w, h } }) =>
-            member.x >= x && member.y >= y && member.x + member.w <= x + w && member.y + member.h <= y + h)
+        const storageIndex = layout.groups
+            ? (Number.isInteger(member.productionGroup) && member.productionGroup >= 0 && layout.groups[member.productionGroup]
+                ? member.productionGroup
+                : layout.groups.findIndex(({ bounds: { x, y, w, h } }) =>
+                    member.x >= x && member.y >= y && member.x + member.w <= x + w && member.y + member.h <= y + h))
             : layout.storages.indexOf(nearestStorage(member, layout.storages));
         const names = byDistrict[storageIndex];
         if (!names) return;
@@ -2063,8 +2298,9 @@ function renderBuildingIndex(layout) {
 
 function layoutOptionsFor(plan, homeLevel, setup = selectedSetupTab()) {
     const limit = storageUnitLimit(homeLevel);
-    const storageCount = Math.min(limit, Math.max(0, Math.floor(numberOrDefault(
-        document.getElementById('layout-storage-count').value, limit))));
+    const storageCount = storageCountCustom
+        ? Math.min(limit, Math.max(0, Math.floor(numberOrDefault(document.getElementById('layout-storage-count').value, limit))))
+        : limit;
     const style = layoutStyle();
     const groupGap = 0;
     const saleProducts = null;
@@ -2076,6 +2312,7 @@ function layoutOptionsFor(plan, homeLevel, setup = selectedSetupTab()) {
         const ownedPlan = setup === 'custom';
         const team = ownedPlan ? rosterWorkload({ ...plan, layout_walking: [],
             assumed_aniimo: haulingBaseByPlan.get(plan) ?? plan.assumed_aniimo }) : null;
+        const staffMembers = ownedPlan ? dispatchMembersFor(plan) : null;
         const bestTeam = (setup === 'best'||setup!=='custom'&&plan.recipe_schedule) ? bestPlanTeam(plan, 0, null) : null;
         const accountForTravel = true;
         const rvLimit = ANIIMO_MAX[homeLevel - 1] ?? Infinity;
@@ -2086,8 +2323,8 @@ function layoutOptionsFor(plan, homeLevel, setup = selectedSetupTab()) {
             dispatch:ownedPlan&&Object.keys(reactiveDispatch).length?reactiveDispatch:null,
             routes:ownedPlan?plan.roster_routes:[],
             dispatchRecipes:ownedPlan?recipeIndex.filter(r=>(plan.coin_items||[]).some(s=>s.status==='producing'&&s.item_name===r.name)):[],
-            permanent:ownedPlan?permanentWorkers(plan,team.members,RESIDENT_FACILITIES):[],
-            members: team?.members,
+            permanent:ownedPlan?permanentWorkers(plan,staffMembers,RESIDENT_FACILITIES):[],
+            members: staffMembers ?? team?.members,
             busy: team?.busy,
             anchored: team?.anchored,
             minimumWorkers: ownedPlan ? 0 : bestTeam?.shifts.length ?? aniimoTeam({ ...plan, hauling_busy: 0 }).total,
@@ -2133,7 +2370,7 @@ function measurePowerTeam(plan,layout,input,recipes=recipeIndex) {
     return mappedTeamScore(bestPlanTeam(plan,hauling.busy,layout,hauling,{preferMinimum:minimum}),grid,ANIIMO_MAX[layoutHomeLevel()-1],plan.rate_per_second);
 }
 
-function runMapWorker(url,message,signal) {
+function runMapWorker(url,message,signal,onProgress=null) {
     return new Promise((resolve,reject)=>{
         signal?.throwIfAborted();
         const solver=new Worker(url,{type:'module'});
@@ -2144,13 +2381,61 @@ function runMapWorker(url,message,signal) {
         const cancel=()=>{ close(); reject(signal.reason); };
         signal?.addEventListener('abort',cancel,{once:true});
         solver.onmessage=({data})=>{
-            if (data.type==='progress') return;
+            if (data.type==='progress') {
+                onProgress?.(data);
+                return;
+            }
             close();
             if (data.error) reject(new Error(data.error));
             else resolve(data);
         };
         solver.onerror=solver.onmessageerror=event=>{close();reject(new Error(event.message||'The planner worker stopped'));};
         try {solver.postMessage(message);} catch(error){close();reject(error);}
+    });
+}
+
+function runStage2PreviewWorker(mappedPayload, compactPayload, signal) {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) { reject(signal.reason); return; }
+        const solver = new Worker(WORKER_URL, { type: 'module' });
+        const close = () => {
+            solver.terminate();
+            signal?.removeEventListener('abort', cancel);
+        };
+        const cancel = () => { close(); reject(signal.reason); };
+        signal?.addEventListener('abort', cancel, { once: true });
+        let step = mappedPayload ? 'mapped' : 'compact';
+        solver.onmessage = ({ data }) => {
+            if (data.type === 'progress') return;
+            if (step === 'mapped') {
+                if (data.ok && data.result) {
+                    close();
+                    resolve({ mappedMaterial: data.result, compact: null });
+                    return;
+                }
+                step = 'compact';
+                try {
+                    solver.postMessage({ id: 2, type: 'compact_team', payload: compactPayload });
+                } catch (error) {
+                    close();
+                    reject(error);
+                }
+                return;
+            }
+            close();
+            resolve({ mappedMaterial: null, compact: data.ok ? data.result : null });
+        };
+        solver.onerror = solver.onmessageerror = event => {
+            close();
+            reject(new Error(event.message || 'The planner worker stopped'));
+        };
+        try {
+            if (mappedPayload) solver.postMessage({ id: 1, type: 'mapped_material_plan', payload: mappedPayload });
+            else solver.postMessage({ id: 2, type: 'compact_team', payload: compactPayload });
+        } catch (error) {
+            close();
+            reject(error);
+        }
     });
 }
 
@@ -2164,6 +2449,9 @@ function prepareOrdinaryRoute(planJson, setup, runId, layoutOnly = false) {
     routePreview = preview;
     const prepare = async () => {
         const plan = JSON.parse(planJson);
+        if (selectedSetupTab() === 'custom' && plan.success && Object.keys(lastStage1Templates).length) {
+            plan.suggested_templates = { ...lastStage1Templates };
+        }
         const {key, ...options} = layoutOptionsFor(plan, layoutHomeLevel());
         // showSelectedPlan adopts the returned roster dispatch before rendering.
         // Price this preview against the very same policy while the solver finishes.
@@ -2176,7 +2464,82 @@ function prepareOrdinaryRoute(planJson, setup, runId, layoutOnly = false) {
         preview.layoutInput = JSON.stringify(message);
         preview.layout = runMapWorker(WORKER_URL.replace('worker.js', 'layout-worker.js'), message, preview.controller.signal);
         const layout = await preview.layout;
-        if (layoutOnly || routePreview !== preview || runId !== planRunId || selectedAniimoSetup() !== setup) return;
+        if (routePreview !== preview || runId !== planRunId || selectedAniimoSetup() !== setup) return;
+        if (layoutOnly) {
+            // Overlap Stage 2 (mapped_material_plan + compact_team) with the
+            // ongoing workshop capacity search while the measured ordinary map
+            // is already ready. Discarded automatically if a workshop switch wins.
+            if (selectedSetupTab() === 'custom' && plan.continuous_production_checked && plan.comparison_seed
+                && !plan.recipe_schedule && !plan.pending_workshop_routes) {
+                const existingDispatch = plan.roster_dispatch && Object.keys(plan.roster_dispatch).length
+                    ? plan.roster_dispatch : reactiveDispatch;
+                if (Object.keys(existingDispatch || {}).length > 0) {
+                    const policy = measureRosterRoutes(layout, plan, existingDispatch);
+                    const previewMembers = dispatchMembersFor(plan);
+                    const previewMeasured = measuredDispatchWork(plan, policy, recipeIndex);
+                    const previewOverload = measuredDispatchOverload(plan, previewMeasured, previewMembers);
+                    let drifted = previewOverload.overloaded && dispatchRefinements < 3;
+                    if (!drifted && dispatchRefinements < 2) {
+                        const savedPeaks = plan.crop_peaks;
+                        const fresh = measureRosterRoutes(layout, plan, null);
+                        if (Object.keys(fresh).length && reactiveDispatchDrifted(plan, existingDispatch, fresh)) {
+                            drifted = true;
+                        }
+                        plan.crop_peaks = savedPeaks;
+                    }
+                    if (!drifted && Object.keys(policy).length) {
+                        const measured = previewMeasured;
+                        plan.reactive_dispatch = policy;
+                        plan.layout_walking = measured.walking;
+                        plan.delivery_assignments = measured.delivery;
+                        plan.hauling_busy = measured.delivery.reduce((sum, [, share]) => sum + share, 0);
+                        plan.dedicated_delivery = [];
+                        plan.job_switching = [];
+                        const homeLevel = layoutHomeLevel();
+                        const members = dispatchMembersFor(plan);
+                        const context = {
+                            layout, members, recipes: recipeIndex, busy: plan.roster_workload,
+                            permanent: permanentWorkers(plan, members, RESIDENT_FACILITIES),
+                            routes: plan.roster_routes,
+                        };
+                        const baseTeam = aniimoInput(setup);
+                        if (baseTeam.roster) baseTeam.roster.dispatch = existingDispatch;
+                        const input = { ...lastPlanInput, ...baseTeam };
+                        const limit = ANIIMO_MAX[homeLevel - 1];
+                        const mappedPayload = (lastPlanInput.priorities?.[0] === 'level_up'
+                            && Number.isFinite(plan.crop_peaks?.completion) && lastPlanInput.e_mode_rv >= 12)
+                            ? { plan, context, limit, input } : null;
+                        const userRosterPayload = roster.map(a => ({
+                            count: a.count,
+                            abilities: a.abilities,
+                            personalities: a.personalities.filter(Boolean),
+                            family: a.family,
+                            catalogId: rosterCatalogId(a.catalogId, a.name),
+                            name: a.name,
+                        }));
+                        const compactPayload = {
+                            plan, context, limit, input,
+                            userRoster: userRosterPayload,
+                            templates: plan.suggested_templates || {},
+                        };
+                        const stage2Ctrl = new AbortController();
+                        preview.stage2Controller = stage2Ctrl;
+                        activeStage2Controller?.abort();
+                        activeStage2Controller = stage2Ctrl;
+                        const stage2Promise = runStage2PreviewWorker(mappedPayload, compactPayload, stage2Ctrl.signal)
+                            .catch(() => null)
+                            .finally(() => { if (activeStage2Controller === stage2Ctrl) activeStage2Controller = null; });
+                        precomputedStage2.set(layout, {
+                            runId,
+                            signature: ordinaryPlanSignature(plan),
+                            promise: stage2Promise,
+                            controller: stage2Ctrl,
+                        });
+                    }
+                }
+            }
+            return;
+        }
         const dispatch = measureRosterRoutes(layout, plan, null);
         if (!Object.keys(dispatch).length) return;
         const team = aniimoInput(setup);
@@ -2282,12 +2645,79 @@ async function measureMappedPowerTeams(plan,layout,input,families,seed,signal,on
 const swapInputs=new WeakMap();
 const swapReports=new WeakMap();
 let swapController=null;
+let pendingRosterSwap=null;
+
+function openRosterSwapDialog(row, details) {
+    const dialog = document.getElementById('roster-swap-dialog');
+    const body = document.getElementById('roster-swap-dialog-body');
+    if (!dialog || !body) return;
+    pendingRosterSwap = { row, details, chosenCatalogId: row.target?.catalogId ?? null, chosenName: details.toMember?.name ?? '' };
+    const picked = renderRosterSwapDialog(body, row, details, {
+        translate,
+        portraitOf: aniimoPortrait,
+        onChoose: (catalogId, name) => {
+            if (!pendingRosterSwap) return;
+            pendingRosterSwap.chosenCatalogId = catalogId;
+            pendingRosterSwap.chosenName = name;
+        },
+    });
+    pendingRosterSwap.chosenCatalogId = picked.catalogId;
+    pendingRosterSwap.chosenName = picked.name;
+    if (typeof dialog.showModal === 'function') {
+        if (!dialog.open) dialog.showModal();
+    } else {
+        applyPendingRosterSwap();
+    }
+}
+
+function applyPendingRosterSwap() {
+    const pending = pendingRosterSwap;
+    pendingRosterSwap = null;
+    if (!pending) return;
+    const { row, details, chosenCatalogId, chosenName } = pending;
+    const applied = applyRosterSwapToList(roster, rosterSlots, row, {
+        catalogEntries: aniimoCatalog.entries,
+        chosenCatalogId,
+        personalityPairs: PERSONALITY_PAIRS,
+        formName: rosterFormName,
+        placeCopy: placeRosterCopy,
+    });
+    if (!applied) return;
+    const snapshot = { roster: structuredClone(roster), rosterSlots: [...rosterSlots] };
+    roster = applied.roster;
+    rosterSlots = applied.rosterSlots;
+    rosterFillVersion++;
+    renderRoster();
+    saveInputsToStorage();
+    const targetName = chosenName || translate('Unassign');
+    const swapSummary = `${details.sourceLabel} → ${targetName}`;
+    showUndoToast(translate('Applied swap: {summary}').replace('{summary}', swapSummary), () => {
+        cancelActiveSolve();
+        roster = snapshot.roster;
+        rosterSlots = snapshot.rosterSlots;
+        rosterFillVersion++;
+        renderRoster();
+        saveInputsToStorage();
+        runFindPlan();
+    });
+    runFindPlan();
+}
+
+function renderSwapsView(section, report, members) {
+    const unit = document.getElementById('rate-unit')?.value || 'hour';
+    renderRosterSwaps(section, report, members, translate, formatNumber, unit, {
+        portraitOf: aniimoPortrait,
+        onSelect: openRosterSwapDialog,
+    });
+}
 
 function swapPlanData(plan) {
     const {coin_items,continuous_site_counts,roster_workload,rate_per_second,roster_routes,
-        staffing,assumed_aniimo,comparison_goals}=plan;
+        staffing,assumed_aniimo,comparison_goals,crop_assignments,delivery_assignments,
+        hauling_staffing,dedicated_delivery,generator_watts_by_lightning,crop_peaks,suggested_templates}=plan;
     return {coin_items,continuous_site_counts,roster_workload,rate_per_second,roster_routes,
-        staffing,assumed_aniimo,comparison_goals};
+        staffing,assumed_aniimo,comparison_goals,crop_assignments,delivery_assignments,
+        hauling_staffing,dedicated_delivery,generator_watts_by_lightning,crop_peaks,suggested_templates};
 }
 
 function stopRosterSwaps(){
@@ -2296,55 +2726,99 @@ function stopRosterSwaps(){
     document.getElementById('roster-swaps').hidden=true;
 }
 
-function rosterSwapMembers() {
-    return roster.map((m, i) => {
+function rosterSwapMembers(plan = lastLayout?.plan) {
+    const list = roster.map((m, i) => {
         const id = rosterCatalogId(m.catalogId, m.name);
         return {
             name: m.name?.trim() || ('Aniimo ' + (i + 1)),
             photo: aniimoPortrait(id),
             prismana: Boolean(id?.includes('prismana') || /\bprismana\b/i.test(m.name ?? '')),
+            suggested: false,
         };
     });
+    for (const [idxStr, tpl] of Object.entries(plan?.suggested_templates || {})) {
+        const idx = Number(idxStr);
+        list[idx] = {
+            name: tpl.name || ('Aniimo ' + (idx + 1)),
+            photo: aniimoPortrait(tpl.catalogId),
+            prismana: isPrismanaEntry(tpl),
+            suggested: true,
+        };
+    }
+    for (let i = 0; i < list.length; i++) {
+        if (!list[i]) list[i] = { name: 'Aniimo ' + (i + 1), photo: '', prismana: false, suggested: true };
+    }
+    return list;
 }
+
+const ROSTER_SWAPS_ENABLED = false;
 
 function rerenderRosterSwaps() {
     const section = document.getElementById('roster-swaps');
+    if (!ROSTER_SWAPS_ENABLED) {
+        if (section) section.hidden = true;
+        return;
+    }
     if (!section || !lastLayout?.plan || !selectedAniimoSetup().startsWith('roster')) return;
     const cached = swapReports.get(lastLayout.plan);
-    if (cached?.map === lastLayout.layout) {
-        const unit = document.getElementById('rate-unit')?.value || 'hour';
-        renderRosterSwaps(section, cached.report, rosterSwapMembers(), translate, formatNumber, unit);
-    }
+    const report = cached?.map === lastLayout.layout ? cached.report : null;
+    if (report) renderSwapsView(section, report, rosterSwapMembers(lastLayout.plan));
 }
 
 async function updateRosterSwaps(plan, map, setup) {
     const section = document.getElementById('roster-swaps');
+    if (!ROSTER_SWAPS_ENABLED) {
+        if (section) section.hidden = true;
+        return;
+    }
     if (!setup.startsWith('roster') || plan.recipe_schedule || !plan.continuous_production_checked ||
         !plan.continuous_site_counts || plan.comparison_goals?.currency !== 'coins' ||
-        !plan.roster_workload || !Object.keys(plan.roster_dispatch ?? {}).length) return;
-    const members = rosterSwapMembers();
-    const unit = document.getElementById('rate-unit')?.value || 'hour';
+        !plan.roster_workload || plan.roster_dispatch == null) return;
+    const members = rosterSwapMembers(plan);
     const cached = swapReports.get(plan);
-    if (cached?.map === map) {
-        renderRosterSwaps(section, cached.report, members, translate, formatNumber, unit);
+    const cachedReport = cached?.map === map ? cached.report : null;
+    if (cachedReport) {
+        renderSwapsView(section, cachedReport, members);
         return;
     }
     const controller = new AbortController();
     swapController?.abort();
     swapController = controller;
+    section.classList.toggle('is-loading', !section.hidden);
     try {
         const source = swapInputs.get(plan);
         const base = source?.input ?? { ...lastPlanInput, ...aniimoInput(setup) };
-        const input = { ...base, roster: { ...base.roster, dispatch: plan.roster_dispatch } };
+        const activeMembers = dispatchMembersFor(plan).map((m, i) => ({
+            count: i < roster.length
+                ? (plan.active_owned_counts ? (plan.active_owned_counts[i] ?? 0) : m.count)
+                : (plan.suggested_templates?.[i] ? (plan.crop_peaks?.counts?.[i] ?? plan.suggested_templates[i].count ?? 0) : 0),
+            abilities: m.abilities || {},
+            personalities: (m.personalities || []).filter(Boolean),
+            family: m.family || null,
+        }));
+        const input = { ...base, roster: { ...base.roster, members: activeMembers, dispatch: plan.roster_dispatch } };
         const final = swapPlanData(plan);
-        const payload = { input, final, draft: source?.draft ?? final, map, prismana: members.map(m => m.prismana) };
-        const { result } = await runMapWorker(WORKER_URL, { id: 1, type: 'roster_swaps', payload }, controller.signal);
+        const payload = {
+            input,
+            final,
+            draft: source?.draft ?? final,
+            map,
+            prismana: members.map(m => m.prismana),
+            catalog: aniimoCatalog.entries,
+            includePrismana: true,
+        };
+        const { result } = await runMapWorker(WORKER_URL, { id: 1, type: 'roster_swaps', payload }, controller.signal, data => {
+            if (!data?.result || controller.signal.aborted || lastLayout?.plan !== plan || lastLayout.layout !== map || selectedAniimoSetup() !== setup) return;
+            renderSwapsView(section, data.result, members);
+            section.classList.add('is-loading');
+        });
         if (controller.signal.aborted || lastLayout?.plan !== plan || lastLayout.layout !== map || selectedAniimoSetup() !== setup) return;
         swapReports.set(plan, { map, report: result });
-        renderRosterSwaps(section, result, members, translate, formatNumber, document.getElementById('rate-unit')?.value || 'hour');
+        renderSwapsView(section, result, members);
     } catch (error) {
         if (!controller.signal.aborted) console.warn('Could not calculate roster swaps.', error);
     } finally {
+        section.classList.remove('is-loading');
         if (swapController === controller) swapController = null;
     }
 }
@@ -2362,7 +2836,6 @@ function renderHomelandLayout(plan, keepLayout = false) {
     layoutZoom = null;
     stopLayoutSim();
     const layoutStep = keepLayout ? 'refine' : 'layout';
-    setStep(layoutStep, 'start');
     card.style.display = 'block';
     document.getElementById('layout-summary').textContent = keepLayout ? 'Updating map and worker loads…' : 'Laying out…';
     if (!keepLayout) document.getElementById('layout-diagram').innerHTML = '';
@@ -2377,10 +2850,12 @@ function renderHomelandLayout(plan, keepLayout = false) {
     const homeLevel = layoutHomeLevel();
     const storageLimit = storageUnitLimit(homeLevel);
     const { key: layoutKey, ...layoutOptions } = layoutOptionsFor(plan, homeLevel);
+    const alreadyCompacted = Boolean(keepLayout && compactedLayouts.has(layoutsByPlan.get(plan)?.get(layoutKey)));
+    if (!alreadyCompacted) setStep(layoutStep, 'start');
     const storageInput = document.getElementById('layout-storage-count');
     storageInput.max = storageLimit;
     storageInput.placeholder = String(storageLimit);
-    if (storageInput.value !== '') storageInput.value = layoutOptions.storageCount;
+    storageInput.value = String(layoutOptions.storageCount);
     document.getElementById('layout-storage-limit').textContent = translate('Maximum at RV {level}: {n}')
         .replace('{level}', homeLevel).replace('{n}', storageLimit);
     if (layoutWorker) layoutWorker.terminate();
@@ -2395,11 +2870,18 @@ function renderHomelandLayout(plan, keepLayout = false) {
         ordinaryLayout=layoutsByPlan.get(ordinary)?.get(key);
         if(!ordinaryLayout && routePreview?.layoutOnly && routePreview.runId===planRunId &&
             routePreview.layoutInput===JSON.stringify(ordinaryRequest)){
+            routePreview.stage2Controller?.abort();
             ordinaryLayout=routePreview.layout.catch(()=>null);
             routePreview=null;
         }
     }
     const restoreOrdinary=previous=>{
+        if (selectedSetupTab() === 'custom' && !previous.suggested_templates) {
+            const fallbackTemplates = plan.suggested_templates || lastStage1Templates;
+            if (fallbackTemplates && Object.keys(fallbackTemplates).length) {
+                previous.suggested_templates = { ...fallbackTemplates };
+            }
+        }
         // The roster setup key includes its dispatch. Retire the rejected
         // candidate from both lookup keys when returning to the ordinary map.
         const candidateSetup=selectedAniimoSetup();
@@ -2466,12 +2948,10 @@ function renderHomelandLayout(plan, keepLayout = false) {
             noRoom.length ? `No room found in RV ${homeLevel}'s plots for: ${noRoom.join(', ')}.` : '',
             unplaced.length ? `Not placed, size unknown: ${unplaced.join(', ')}.` : '',
         ].filter(Boolean).join(' ');
-        if(layout.power.networks?.length){
-            const power=document.getElementById('power-used');
-            power.textContent=layout.power.networks.filter(n=>n.generators).map(powerNetworkLabel).join(' · ');
-        }else{
-            document.getElementById('power-used').textContent=plan.power_used==null?'':translate('E-mode load: {draw} W · Generation: {output} W · Supply: 120%')
-                .replace('{draw}',formatNumber(plan.power_used)).replace('{output}',formatNumber(plan.power_generated??0));
+        const power = document.getElementById('power-used');
+        if (power) {
+            power.hidden = true;
+            power.textContent = '';
         }
         const arrangementNotice = [
             layout.groupFallback === 'storage' ? translate('Grouped maps need at least one Storage Unit. Showing the delivery layout.') : '',
@@ -2505,40 +2985,84 @@ function renderHomelandLayout(plan, keepLayout = false) {
         document.getElementById('layout-group-hint').hidden = !layout.groups;
         lastLayout = { layout, homeLevel, plan };
         renderFacilityPlan(plan);
-        drawLayout(lastLayout);
-        setStep(layoutStep, 'done');
+        if (!planResultsDeferred) drawLayout(lastLayout);
+        if (layoutStep !== 'refine') setStep(layoutStep, 'done');
         if (selectedSetupTab() === 'custom') {
-            if (refineReactiveDispatch(layout, plan)) return;
+            if (refineReactiveDispatch(layout, plan)) {
+                const staleStage2 = precomputedStage2.get(layout);
+                if (staleStage2) {
+                    precomputedStage2.delete(layout);
+                    staleStage2.controller?.abort();
+                }
+                return;
+            }
+            if (layoutStep === 'refine' && !alreadyCompacted) setStep('refine', 'done');
             if (plan.continuous_production_checked && plan.comparison_seed && !plan.recipe_schedule
                 && plan.reactive_dispatch && !compactedLayouts.has(layout)) {
                 compactedLayouts.add(layout);
-                const {members} = rosterWorkload(plan);
+                setStep('fit_roster', 'start');
+                const members = dispatchMembersFor(plan);
                 const context = {layout, members, recipes:recipeIndex, busy:plan.roster_workload,
                     permanent:permanentWorkers(plan,members,RESIDENT_FACILITIES), routes:plan.roster_routes};
                 const setup = selectedAniimoSetup();
                 const calculation = planRunId;
-                if(lastPlanInput.priorities?.[0]==='level_up' && Number.isFinite(plan.crop_peaks?.completion) && lastPlanInput.e_mode_rv>=12){
+                const precomputed = precomputedStage2.get(layout);
+                let prefetchedStage2 = null;
+                if (precomputed) {
+                    precomputedStage2.delete(layout);
+                    if (precomputed.runId === calculation && precomputed.signature === ordinaryPlanSignature(plan)) {
+                        prefetchedStage2 = await precomputed.promise;
+                        if (runId !== layoutRunId || calculation !== planRunId || selectedAniimoSetup() !== setup) {
+                            precomputed.controller.abort();
+                            return;
+                        }
+                    } else {
+                        precomputed.controller.abort();
+                    }
+                }
+                const applyMappedSwitch = switched => {
+                    if (plan.suggested_templates) switched.plan.suggested_templates = plan.suggested_templates;
+                    compactedLayouts.add(switched.layout);
+                    measuredMaterialLayouts.set(switched.plan,{layout:switched.layout,ordinary:plan});
+                    rememberLayout(switched.plan,layoutKey,switched.layout);
+                    reactiveDispatch=switched.plan.roster_dispatch;
+                    plansBySetup[selectedAniimoSetup()]=switched.plan;
+                    setStep('fit_roster', 'done');
+                    showSelectedPlan(true);
+                };
+                if (prefetchedStage2?.mappedMaterial) {
+                    applyMappedSwitch(prefetchedStage2.mappedMaterial);
+                    return;
+                }
+                if(!prefetchedStage2 && lastPlanInput.priorities?.[0]==='level_up' && Number.isFinite(plan.crop_peaks?.completion) && lastPlanInput.e_mode_rv>=12){
                     try{
                         const switched=await callWorker('mapped_material_plan',{plan,context,limit:ANIIMO_MAX[homeLevel-1],
                             input:{...lastPlanInput,...aniimoInput(setup)}});
                         if(runId!==layoutRunId || calculation!==planRunId || selectedAniimoSetup()!==setup)return;
                         if(switched){
-                            compactedLayouts.add(switched.layout);
-                            measuredMaterialLayouts.set(switched.plan,{layout:switched.layout,ordinary:plan});
-                            rememberLayout(switched.plan,layoutKey,switched.layout);
-                            reactiveDispatch=switched.plan.roster_dispatch;
-                            plansBySetup[selectedAniimoSetup()]=switched.plan;
-                            showSelectedPlan(true);
+                            applyMappedSwitch(switched);
                             return;
                         }
                     }catch(error){console.warn('Continuing with the measured workshop plan.',error);}
                 }
-                let compact;
-                try {
-                    compact = await callWorker('compact_team',{plan,context,limit:ANIIMO_MAX[homeLevel-1],
-                        input:{...lastPlanInput,...aniimoInput(setup)}});
-                } catch (error) {
-                    console.warn('Keeping the measured team after a staffing check failed.',error);
+                let compact = prefetchedStage2 ? prefetchedStage2.compact : undefined;
+                if (!prefetchedStage2) {
+                    try {
+                        const userRosterPayload = roster.map(a => ({
+                            count: a.count,
+                            abilities: a.abilities,
+                            personalities: a.personalities.filter(Boolean),
+                            family: a.family,
+                            catalogId: rosterCatalogId(a.catalogId, a.name),
+                            name: a.name,
+                        }));
+                        compact = await callWorker('compact_team',{plan,context,limit:ANIIMO_MAX[homeLevel-1],
+                            input:{...lastPlanInput,...aniimoInput(setup)},
+                            userRoster: userRosterPayload,
+                            templates: plan.suggested_templates || {}});
+                    } catch (error) {
+                        console.warn('Keeping the measured team after a staffing check failed.',error);
+                    }
                 }
                 if(runId !== layoutRunId || calculation !== planRunId || selectedAniimoSetup() !== setup)return;
                 if(compact) {
@@ -2546,25 +3070,70 @@ function renderHomelandLayout(plan, keepLayout = false) {
                     // Keep its measured coordinates when updating worker routes.
                     const updated = updateLayoutStaffing(layout,compact);
                     if(updated) {
-                        attachDeliveryFlows(updated,compact.roster_dispatch,recipeIndex,members,compact.roster_routes);
-                        const projected=buildReactiveDispatch({...context,layout:updated,busy:compact.roster_workload,
+                        const finalMembers = dispatchMembersFor(compact);
+                        const finalPermanent = permanentWorkers(compact, finalMembers, RESIDENT_FACILITIES);
+                        attachDeliveryFlows(updated,compact.roster_dispatch,recipeIndex,finalMembers,compact.roster_routes);
+                        const projected=buildReactiveDispatch({...context,members:finalMembers,permanent:finalPermanent,
+                            layout:updated,busy:compact.roster_workload,
                             routes:compact.roster_routes,previous:compact.roster_dispatch});
                         const charged=measuredDispatchWork(compact,projected,recipeIndex);
                         const hauling=new Map(compact.delivery_assignments);
-                        if(charged.walking.every(([,delta])=>Math.abs(delta)<1e-7)
-                            && charged.delivery.every(([id,load])=>Math.abs(load-(hauling.get(id)||0))<1e-7)) {
+                        const walkMap=new Map(charged.walking);
+                        const delivMap=new Map(charged.delivery);
+                        const walkOk = charged.walking.every(([,delta])=>delta<=1e-7);
+                        const walkFits = !walkOk && Boolean(compact.active_owned_counts)
+                            && charged.walking.every(([id,delta])=>{
+                                if (delta <= 1e-7) return true;
+                                const cap = finalMembers[id]?.count ?? 0;
+                                const perm = finalPermanent[id] || 0;
+                                return cap > perm && (compact.roster_workload[id] || 0) + delta + (delivMap.get(id) || 0) <= cap + 1e-6;
+                            });
+                        const deliveryExact = charged.delivery.every(([id,load])=>Math.abs(load-(hauling.get(id)||0))<1e-7);
+                        const deliveryFits = !deliveryExact && Boolean(compact.active_owned_counts)
+                            && charged.delivery.every(([id,load])=>{
+                                const cap = finalMembers[id]?.count ?? 0;
+                                const perm = finalPermanent[id] || 0;
+                                const extraWalk = Math.max(0, walkMap.get(id) || 0);
+                                return cap > perm && (compact.roster_workload[id] || 0) + extraWalk + load <= cap + 1e-6;
+                            });
+                        if((walkOk || walkFits) && (deliveryExact || deliveryFits)) {
+                            if (walkFits || deliveryFits) {
+                                compact = {
+                                    ...compact,
+                                    roster_dispatch: projected,
+                                    reactive_dispatch: projected,
+                                    layout_walking: charged.walking,
+                                    delivery_assignments: charged.delivery,
+                                    hauling_busy: charged.delivery.reduce((s, [, n]) => s + n, 0),
+                                };
+                            }
+                            if (!compact.suggested_templates && plan.suggested_templates) {
+                                compact = { ...compact, suggested_templates: plan.suggested_templates };
+                            }
                             compactedLayouts.add(updated);
                             rememberLayout(compact,layoutKey,updated);
                             reactiveDispatch = compact.roster_dispatch;
                             if(swapInputs.has(plan))swapInputs.set(compact,swapInputs.get(plan));
                             plansBySetup[selectedAniimoSetup()] = compact;
+                            setStep('fit_roster', 'done');
                             showSelectedPlan(true);
                             return;
                         }
+                        console.warn('Rejected compacted roster plan on layout check:', {
+                            walkOk,
+                            deliveryExact,
+                            deliveryFits,
+                            badWalk: charged.walking.filter(([,d])=>d>1e-7),
+                            badDelivery: charged.delivery.filter(([id,l])=>Math.abs(l-(hauling.get(id)||0))>=1e-7),
+                        });
+                    } else {
+                        console.warn('Rejected compacted roster plan: updateLayoutStaffing returned null');
                     }
                 }
+                setStep('fit_roster', 'done');
             }
         } else {
+            if (layoutStep === 'refine' && !alreadyCompacted) setStep('refine', 'done');
             if (refineWorkerMovement(layout, plan)) return;
             plan.layout_walking = layoutWalkingAdjustments(layout.pieces.flatMap(piece => piece.members), plan);
             if (assignLayoutHauling(layout, plan)) return;
@@ -2601,10 +3170,14 @@ function renderHomelandLayout(plan, keepLayout = false) {
         } else {
             cancelPowerTeamPrefetch();
             setStep('power_team',measuredPowerPlans.get(plan)===layoutKey?'done':'skip');
-            renderAniimoSummary(plan);
+            if (!planResultsDeferred) renderAniimoSummary(plan);
         }
         if (!setupSolve && !mainSolve) {
-            resetPlanButton();
+            try {
+                revealPlanResults(plan);
+            } finally {
+                resetPlanButton();
+            }
             if (!HIDE_OPPORTUNITIES) rankImprovementsFor(selectedAniimoSetup());
             void updateRosterSwaps(plan,layout,selectedAniimoSetup());
         }
@@ -2665,7 +3238,10 @@ function renderHomelandLayout(plan, keepLayout = false) {
             ensurePlanFor(selectedAniimoSetup(), true, plan);
             return;
         }
-        if (!setupSolve && !mainSolve) resetPlanButton();
+        if (!setupSolve && !mainSolve) {
+            revealPlanResults(plan);
+            resetPlanButton();
+        }
         if (selectedSetupTab() === 'best') renderBestTeam(plan, translate('Unavailable'));
         if (!setupSolve && !mainSolve && !HIDE_OPPORTUNITIES) rankImprovementsFor(selectedAniimoSetup());
     };
@@ -2725,6 +3301,7 @@ function layoutWorkAtSites(plan, sites, layout) {
         dedicated.set(facility, workers);
     }
     const assumed = new Map((plan.assumed_aniimo || []).map(([id, ability, level]) => [id, { ability, level }]));
+    const suggestedTemplates = plan.suggested_templates || {};
     const owned = selectedSetupTab() === 'custom';
     const rows = new Map();
     for (const step of plan.coin_items || []) {
@@ -2732,8 +3309,11 @@ function layoutWorkAtSites(plan, sites, layout) {
         rows.set(JSON.stringify([step.facility, step.item_name, step.crew, step.electric_level]), step);
     }
     const percent = value => `${formatNumber(Math.min(100, Math.max(0, value * 100)))}%`;
+    const memberAbilityLevel = (id, ability) =>
+        roster[id]?.abilities?.[ability] ?? suggestedTemplates[id]?.abilities?.[ability] ?? assumed.get(id)?.level;
     const iconFor = (id, ability, level) => {
         const member = owned && roster[id];
+        const tpl = owned && !member && id != null ? suggestedTemplates[id] : null;
         const label = ability ? `${translate(ability)}${level ? ` Lv.${level}` : ''}` : '';
         if (member) {
             const form = rosterCatalogId(member.catalogId, member.name);
@@ -2742,7 +3322,18 @@ function layoutWorkAtSites(plan, sites, layout) {
                 portrait: aniimoPortrait(form), prismana: form?.includes('prismana'), ability, level,
             };
         }
-        return { key: label, label: id != null ? `${translate('Assumed Aniimo')} · ${label}` : label, ability, level };
+        if (tpl) {
+            const form = rosterCatalogId(tpl.catalogId, tpl.name);
+            return {
+                key: `member:${id}`,
+                label: `${translate('Suggested Aniimo')} · ${rosterTileLabel(tpl, id)}`,
+                portrait: aniimoPortrait(form),
+                prismana: form?.includes('prismana'),
+                ability,
+                level: level ?? tpl.abilities?.[ability],
+            };
+        }
+        return { key: label, label: id != null ? [translate('Assumed Aniimo'), label].filter(Boolean).join(' · ') : label, ability, level };
     };
     const matchingCropWorkers = (ability, level) => new Set((plan.crop_assignments || [])
         .filter(([job, required]) => ability === job && level === required).map(([, , id]) => id));
@@ -2750,32 +3341,35 @@ function layoutWorkAtSites(plan, sites, layout) {
         if (m.generator || (m.building && m.mode)) {
             const team = dedicated.get(m.facility) ?? [];
             const ability = ENVIRONMENT_BUILDING_ABILITY[m.facility];
-            const matching = m.lightningLevel ? team.findIndex(id => (roster[id]?.abilities[ability] ?? assumed.get(id)?.level) === m.lightningLevel) : -1;
+            const matching = m.lightningLevel ? team.findIndex(id => memberAbilityLevel(id, ability) === m.lightningLevel) : -1;
             const id = team.length ? team.splice(Math.max(0, matching), 1)[0] : undefined;
-            const worker = iconFor(id, ability, m.lightningLevel ?? roster[id]?.abilities[ability] ?? assumed.get(id)?.level);
+            const worker = iconFor(id, ability, m.lightningLevel ?? memberAbilityLevel(id, ability));
             return [{ worker, text: `${worker.label} · 100%` },
                 ...(m.power_networks??[]).map(i=>({text:powerNetworkLabel(layout.power.networks[i])}))];
         }
         const jobs = m.jobs ?? (m.crop ? [{ item: m.crop, cycle: m.cycle, load: m.load, crew: m.crew, electric_level: m.electric_level }] : []);
-        return jobs.flatMap(job => {
+        let hasElectricJob = false;
+        const jobLines = jobs.flatMap(job => {
             const row = rows.get(JSON.stringify([m.facility, job.item, job.crew, job.electric_level]));
             const speedFactor=job.electric_level!=null&&m.power_percent>0?120/m.power_percent:1;
             const load = speedFactor*(job.rate != null ? job.rate * job.cycle : (job.load ?? ((row?.busy_units ?? row?.facility_count ?? 0) / (row?.facility_count || 1))));
             const batch = job.cycle > 0 ? translate('{duration} per batch').replace('{duration}', cycleDuration(job.cycle*speedFactor)) : '';
             const suffix = [percent(load), batch].filter(Boolean).join(' · ');
             const item = translate(prettyItem(job.item));
-            if (job.electric_level != null) return [{ text: `${item} · ${translate('E-mode')} · ${suffix}` },
-                ...(m.power_networks??[]).map(i=>({text:powerNetworkLabel(layout.power.networks[i])}))];
+            if (job.electric_level != null) {
+                hasElectricJob = true;
+                return [{ text: `${item} · ${translate('E-mode')} · ${suffix}` }];
+            }
             const captured = owned && job.crew == null ? (plan.roster_routes || []).filter(route =>
                 route.facility === m.facility && route.item === job.item && route.jobs.some(([name, share]) => !name && share > 1e-9)) : [];
             if (captured.length) return [...new Map(captured.map(route => [route.member,route])).values()].map(route => {
                 const ability = recipeIndex.find(recipe => recipe.name === job.item)?.aniimo?.[0];
-                const worker = iconFor(route.member,ability,roster[route.member]?.abilities[ability]);
+                const worker = iconFor(route.member, ability, memberAbilityLevel(route.member, ability));
                 return {worker,text:`${item} · ${worker.label} · ${suffix}`};
             });
             const task = row?.aniimo ?? assumed.get(job.crew);
             if (task || job.crew != null) {
-                const worker = iconFor(job.crew, task?.ability, task?.level);
+                const worker = iconFor(job.crew, task?.ability, task?.level ?? memberAbilityLevel(job.crew, task?.ability));
                 return [{ worker, text: `${item} · ${worker.label} · ${suffix}` }];
             }
             const crops = (recipeIndex.find(recipe => recipe.name === job.item && recipe.facility === m.facility)?.jobs || []);
@@ -2794,6 +3388,10 @@ function layoutWorkAtSites(plan, sites, layout) {
             }));
             return [{ text: `${item} · ${suffix}` }, ...(pool.length ? [{ text: translate('Shared field crew') }, ...pool] : [])];
         });
+        if (hasElectricJob && m.power_networks?.length) {
+            jobLines.push(...m.power_networks.map(i => ({ text: powerNetworkLabel(layout.power.networks[i]) })));
+        }
+        return jobLines;
     });
 }
 
@@ -2877,14 +3475,14 @@ function homelandSvg(layout, homeLevel, plan) {
         const storage = nearestStorage(m, layout.storages);
         const away = storage ? Math.hypot(m.x + m.w / 2 - storage.x - storage.w / 2, m.y + m.h / 2 - storage.y - storage.h / 2) : 0;
         const electric = m.electric_level != null;
-        const electricDetail = electric ? ` · ${translate('E-mode')} · ${translate(m.power_connected ? 'Connected to power' : 'No power connection')}` : '';
         const tip = tipAttrs(m.power_generator_id?`${m.facility} · G${m.power_generator_id}`:m.scheduleId?`${m.facility} #${m.scheduleId.split(':').at(-1)}`:m.facility, {
             detail: m.generatorTier ? translate('Building Lv.{level}').replace('{level}', m.generatorTier)
                 : m.jobs ? m.jobs.map(j => prettyItem(j.item)).join(', ') : m.crop ? prettyItem(m.crop) : m.building && m.mode ? m.mode : 'Idle',
             stats: [
                 m.weight > 0 && storage ? `${formatRate(m.weight)} trips/hour · ${away.toFixed(1)} tiles from storage` : '',
                 m.stockLimit ? translate('Local output stock: {n} items').replace('{n}', m.stockLimit) : '',
-            ].filter(Boolean).join(' · ') + electricDetail,
+                electric ? `${translate('E-mode')} · ${translate(m.power_connected ? 'Connected to power' : 'No power connection')}` : '',
+            ].filter(Boolean).join(' · '),
             work: [...workAtSites[index].map(line => line.text),...(m.schedulePhases?m.schedulePhases.map((p,i)=>`Period ${i+1}: ${Object.keys(p.rates).map(prettyItem).join(', ')||'Idle'}`):[])].join('\n'),
             color,
         });
@@ -3254,6 +3852,8 @@ function startProgress(input, runId) {
     const seasonFirst = autoMaximizeSeasonPoints(input);
     const planting = input.crop_variety || input.season;
     const season = seasonFirst ? [{ key: 'season', label: `Most ${seasonById(input.season).points}` }] : [];
+    const isCustom = input.aniimo === 'roster';
+    const isPowerTeam = (input.aniimo?.startsWith('best') || input.aniimo === 'minimum') && input.e_mode_rv >= 12 && !input.fixed_homeland;
     const steps = [
         ...(planting ? [{ key: 'crop_variety', label: input.crop_variety ? 'Crop and Tree Variety' : 'Season Crops' }] : []),
         ...priorities.map(target => ({ key: `priority:${target}`, label: target === 'level_up'
@@ -3264,7 +3864,9 @@ function startProgress(input, runId) {
         ...(input.always_running ? [{key:'continuous_production',label:'Continuous resource allocation'}] : []),
         ...(switchingWorkshops(input).length?[{key:'recipe_switching',label:'Daily recipe schedule'}]:[]),
         { key: 'layout', label: 'Homeland Layout' },
-        ...(input.aniimo?.startsWith('best')&&input.e_mode_rv>=12?[{key:'power_team',label:'E-mode and generator teams'}]:[]),
+        ...(isCustom ? [{ key: 'refine', label: 'Refining deliveries and worker loads' }] : []),
+        ...(isCustom && input.always_running ? [{ key: 'fit_roster', label: 'Fitting My Aniimo roster' }] : []),
+        ...(isPowerTeam ? [{ key: 'power_team', label: 'E-mode and generator teams' }] : []),
     ];
     progress = { runId, steps: steps.map(step => ({ ...step, state: 'pending' })) };
     renderProgress();
@@ -3291,10 +3893,16 @@ function setStep(key, state, detail, proven) {
         step = { key, label: 'Backup Planner', state: 'pending' };
         progress.steps.splice(progress.steps.findIndex(s => s.key === 'layout'), 0, step);
     }
+    if (!step && key === 'fit_roster') {
+        step = { key, label: 'Fitting My Aniimo roster', state: 'pending' };
+        progress.steps.push(step);
+    }
     if (!step) return;
     const now = performance.now();
     if (state === 'start') {
-        if (step.state !== 'running' || key === 'layout') step.started = now;
+        if (step.state !== 'running' || key === 'layout') {
+            step.started = key === 'refine' && step.ms != null ? now - step.ms : now;
+        }
         step.state = 'running';
     } else if (state === 'done' || state === 'fail') {
         step.ms = step.started ? now - step.started : null;
@@ -3350,10 +3958,10 @@ function renderProgress() {
         <li class="progress-step ${step.state}">${icon(step.state)}<span class="step-label">${step.label}</span>
             <span class="step-note">${note}</span></li>`;
     }).join('')}</ol>`;
-    const inFlight = progress.steps.some(step => step.state === 'running' || step.state === 'pending');
-    const failed = progress.steps.some(step => step.state === 'fail');
+    const inFlight = planResultsDeferred || progress.steps.some(step => step.state === 'running' || step.state === 'pending');
+    const failed = Boolean(progress.failed || progress.steps.some(step => step.state === 'fail'));
     const wasOpen = card.querySelector('.solve-progress-details')?.open;
-    if (!inFlight && !failed && progress.steps.length) {
+    if (!inFlight && !failed && !progress.cancelled && progress.steps.length) {
         const doneCount = progress.steps.filter(s => s.state === 'done').length;
         const totalMs = progress.steps.reduce((sum, s) => sum + (s.ms || 0), 0);
         const totalNote = totalMs > 0 ? time(totalMs) : '';
@@ -3417,6 +4025,7 @@ let roster = [];
 let rosterSlots = rosterSlotsFor(roster);
 let movementDistances = {};
 let reactiveDispatch = {};
+let dispatchRefinements = 0;
 let movementDefaultDistance = 20;
 let travelRefinements = 0;
 let haulingSeconds = {};
@@ -3425,18 +4034,144 @@ let haulingRefinements = 0;
 const haulingBaseByPlan = new WeakMap();
 const HAULING_ESTIMATE_HINT = 'Deliveries start at 40% output storage, rounded up to a complete batch. Carrying capacity and travel are included; pickup timing is approximate.';
 
-function measureRosterRoutes(layout,plan,previous) {
-    const { members, busy } = rosterWorkload(plan);
+function dispatchMembersFor(plan) {
+    const { members } = rosterWorkload(plan);
+    const hasTemplates = Boolean(plan?.suggested_templates && Object.keys(plan.suggested_templates).length);
+    return members.map((m, i) => {
+        if (i < roster.length) {
+            if (plan?.active_owned_counts) {
+                return { ...m, count: plan.active_owned_counts[i] ?? 0, assumed: false };
+            }
+            if (hasTemplates) {
+                return { ...m, count: isRareEntry(m) ? (m.count || 0) : 0, assumed: false };
+            }
+            return m;
+        }
+        if (plan?.suggested_templates?.[i]) {
+            return { ...plan.suggested_templates[i], assumed: true, catalogTemplate: true };
+        }
+        return m;
+    });
+}
+
+function measureRosterRoutes(layout,plan,previous,{skipPeaks=false}={}) {
+    const { busy } = rosterWorkload(plan);
+    const members = dispatchMembersFor(plan);
     const permanent = permanentWorkers(plan, members, RESIDENT_FACILITIES);
     const context={layout, recipes:recipeIndex, members, busy, permanent, routes:plan.roster_routes || []};
     const limit=ANIIMO_MAX[layoutHomeLevel()-1];
     const measured=measureRosterDispatch(context,plan,previous,lastPlanInput?.fixed_homeland?0:limit);
-    plan.crop_peaks=selectCropPeakTeam(cropPeakInput({...measured.context,delivery:measured.delivery,limit}));
+    if (!skipPeaks) {
+        plan.crop_peaks=selectCropPeakTeam(cropPeakInput({...measured.context,delivery:measured.delivery,limit}));
+        const haulingWork = haulingWorkload(layout, plan.coin_items || [], haulingRouteBound(true), recipeIndex, lastPlanInput?.facilities, true, 3);
+        const growerSet = new Set((plan.roster_routes || []).filter(r => r.facility === 'Farmland' || r.facility === 'Woodland').map(r => r.member));
+        const dedicatedCouriers = measured.delivery.reduce((sum, [id, load]) => {
+            if (!(load > 1e-6) || growerSet.has(id)) return sum;
+            const spare = Math.max(0, (members[id]?.count || 0) - (busy[id] || 0));
+            return sum + Math.max(load, Math.min(spare, Math.ceil(load - 1e-6)));
+        }, 0);
+        const activeTotal = plan.crop_peaks?.counts?.reduce((s, n) => s + n, 0) ?? 0;
+        plan.delivery_peaks = evaluateDeliveryPeaks({
+            layout, hauling: haulingWork, recipes: recipeIndex,
+            dedicatedCouriers: Math.max(1, Math.round(dedicatedCouriers)),
+            totalTeam: activeTotal, limit,
+        });
+    }
     return measured.policy;
+}
+
+function reactiveDispatchDrifted(plan, oldPolicy, freshPolicy, shareTolerance = 0.15, { members = null, ignoreEquivalentShares = false } = {}) {
+    const activeKeys = new Set();
+    for (const step of plan.coin_items || []) {
+        if (step.status !== 'producing' || !((step.busy_units ?? step.facility_count) > 0)) continue;
+        activeKeys.add(`${step.facility}|${step.item_name}|Hauling`);
+        if (step.electric_level != null) continue;
+        const r = recipeIndex.find(x => x.facility === step.facility && x.name === step.item_name);
+        if (r?.ingredients?.length) activeKeys.add(`${step.facility}|${step.item_name}|Production`);
+    }
+    for (const key of activeKeys) {
+        const oldMap = new Map((oldPolicy[key] || []).filter(e => e.share > 1e-6).map(e => [e.member, e.share]));
+        const newMap = new Map((freshPolicy[key] || []).filter(e => e.share > 1e-6).map(e => [e.member, e.share]));
+        const allIds = [...new Set([...oldMap.keys(), ...newMap.keys()])];
+        let setChanged = false, shareShifted = false;
+        for (const id of allIds) {
+            const oldShare = oldMap.get(id) || 0;
+            const newShare = newMap.get(id) || 0;
+            if ((oldShare === 0 && newShare > 0.05) || (newShare === 0 && oldShare > 0.05)) setChanged = true;
+            else if (Math.abs(newShare - oldShare) > shareTolerance) shareShifted = true;
+        }
+        if (setChanged) return true;
+        if (!shareShifted) continue;
+        if (!ignoreEquivalentShares || !members) return true;
+        // When both policies are overload-free and keep the exact same worker set,
+        // ignore share oscillation between workers with identical skill & trait speed.
+        const [fac, item, role] = key.split('|');
+        const activeIds = allIds.filter(id => (oldMap.get(id) || 0) > 1e-6 || (newMap.get(id) || 0) > 1e-6);
+        let ability = role === 'Hauling' ? 'Hauling' : null;
+        let trait = null;
+        if (role !== 'Hauling') {
+            const rec = recipeIndex.find(x => x.facility === fac && x.name === item);
+            ability = rec?.aniimo?.[0] || null;
+            trait = FACILITIES.find(f => f.name === fac)?.personality || null;
+        }
+        const sigs = new Set(activeIds.map(id => {
+            const m = members[id];
+            const lv = ability ? (m?.abilities?.[ability] || 0) : 0;
+            const tr = trait && (m?.personalities || []).includes(trait) ? 1 : 0;
+            return `${lv}:${tr}`;
+        }));
+        if (sigs.size > 1) return true;
+    }
+    return false;
+}
+
+function measuredDispatchOverload(plan, measured, members) {
+    const busy = plan.roster_workload || [];
+    const walkDelta = new Map(measured.walking || []);
+    const delivLoad = new Map(measured.delivery || []);
+    const oldDeliv = new Map(plan.hauling_staffing || []);
+    const overloadedIds = new Set();
+    let maxExcess = 0;
+    for (let i = 0; i < members.length; i++) {
+        const w = busy[i] || 0;
+        const dw = walkDelta.get(i) || 0;
+        const d = delivLoad.get(i) || 0;
+        const od = oldDeliv.get(i) || 0;
+        if (dw <= 1e-6 && d <= od + 1e-6) continue;
+        const actual = w + dw + d;
+        const cap = members[i]?.count ?? 0;
+        if (actual > cap + 1e-6) {
+            overloadedIds.add(i);
+            maxExcess = Math.max(maxExcess, actual - cap);
+        }
+        const base = w + od;
+        if ((dw > 1e-4 || d > od + 1e-4) && Math.ceil(actual - 1e-6) > Math.ceil(base - 1e-6)) {
+            overloadedIds.add(i);
+            maxExcess = Math.max(maxExcess, actual - Math.ceil(base - 1e-6));
+        }
+    }
+    return { overloaded: overloadedIds.size > 0, overloadedIds, maxExcess };
+}
+
+function freshRelievesOverload(oldPolicy, freshPolicy, overloadedIds) {
+    for (const [key, freshEntries] of Object.entries(freshPolicy || {})) {
+        const oldEntries = oldPolicy?.[key];
+        if (!oldEntries?.length) continue;
+        for (const id of overloadedIds) {
+            const oldShare = oldEntries.find(e => e.member === id)?.share || 0;
+            const newShare = freshEntries.find(e => e.member === id)?.share || 0;
+            if (oldShare > 1e-4 && newShare < oldShare - 0.01) return true;
+        }
+    }
+    return false;
 }
 
 function refineReactiveDispatch(layout, plan) {
     if(measuredMaterialLayouts.get(plan)?.layout===layout)return false;
+    // A Stage-2 compacted/substituted plan already has verified measured dispatch,
+    // delivery assignments, and owned non-Prismana member IDs; never restart Stage 1
+    // Refining against its post-fitting dispatch.
+    if(compactedLayouts.has(layout) || plan.active_owned_counts)return false;
     const existing = Object.keys(reactiveDispatch).length > 0;
     const policy=measureRosterRoutes(layout,plan,existing ? reactiveDispatch : null);
     if (plan.pending_workshop_routes || (!existing && Object.keys(policy).length)) {
@@ -3447,6 +4182,36 @@ function refineReactiveDispatch(layout, plan) {
         ensurePlanFor(selectedAniimoSetup(), true, plan);
         return true;
     }
+    const members = dispatchMembersFor(plan);
+    const measured = measuredDispatchWork(plan, policy, recipeIndex);
+    const overload = measuredDispatchOverload(plan, measured, members);
+    if (existing && !plan.recipe_schedule && (dispatchRefinements < 2 || (overload.overloaded && dispatchRefinements < 3))) {
+        const fresh = measureRosterRoutes(layout, plan, null, { skipPeaks: true });
+        const hasFresh = Object.keys(fresh).length > 0;
+        const freshOverload = hasFresh ? measuredDispatchOverload(plan, measuredDispatchWork(plan, fresh, recipeIndex), members) : null;
+        // After the first measured refinement with zero worker overload, ignore
+        // minor share jitter or equivalent-worker oscillation when fresh is also overload-free.
+        const driftTolerance = dispatchRefinements >= 1 && !overload.overloaded ? 0.25 : 0.15;
+        const ignoreEquivalentShares = dispatchRefinements >= 1 && !overload.overloaded && Boolean(freshOverload && !freshOverload.overloaded);
+        const sharesDrifted = hasFresh && reactiveDispatchDrifted(plan, reactiveDispatch, fresh, driftTolerance, { members, ignoreEquivalentShares });
+        if (sharesDrifted || overload.overloaded) {
+            let nextPolicy = policy;
+            if (dispatchRefinements < 2) {
+                if (sharesDrifted) {
+                    nextPolicy = fresh;
+                } else if (hasFresh && freshRelievesOverload(reactiveDispatch, fresh, overload.overloadedIds)) {
+                    nextPolicy = fresh;
+                } else if (freshOverload && freshOverload.maxExcess < overload.maxExcess - 1e-4) {
+                    nextPolicy = fresh;
+                }
+            }
+            dispatchRefinements++;
+            reactiveDispatch = nextPolicy;
+            stopRanking();
+            ensurePlanFor(selectedAniimoSetup(), true, plan);
+            return true;
+        }
+    }
     if (!existing && routePreview) discardRoutePreview();
     if(plan.recipe_schedule){
         // The certificate already allocates both production and hauling by phase.
@@ -3454,7 +4219,6 @@ function refineReactiveDispatch(layout, plan) {
         plan.delivery_assignments=[...(plan.hauling_staffing||[])];
         return false;
     }
-    const measured = measuredDispatchWork(plan, policy, recipeIndex);
     plan.reactive_dispatch = policy;
     plan.layout_walking = measured.walking;
     plan.delivery_assignments = measured.delivery;
@@ -3557,16 +4321,38 @@ const leisureFamilyName = family => LEISURE_FAMILIES.find(f => f.id === family)?
 
 // Facilities whose Aniimo lives there: every Aniimo Materials facility.
 const RESIDENT_FACILITIES = new Set(FACILITIES.filter(f => f.category === 'Aniimo Materials').map(f => f.name));
+const FACILITY_PERSONALITY_BY_NAME = new Map(FACILITIES.filter(f => f.personality).map(f => [f.name, f.personality]));
+
+let lastStage1Templates = {};
 
 // The roster for the solver (see `JsRoster` in wasm.rs).
-function rosterPayload() {
+// In My Aniimo mode, Stage 1 searches with the player's owned Prismanas plus optimal
+// catalog non-Prismanas; Stage 2 (in compact_team) substitutes owned non-Prismanas back
+// wherever income, priorities, and crop regrowth peaks do not degrade.
+function rosterPayload(planInput = lastPlanInput) {
+    const homeLevel = layoutHomeLevel(planInput);
+    const limit = ANIIMO_MAX[homeLevel - 1] ?? 26;
+    const built = buildPrismanaSearchRoster({
+        userRoster: roster.map(a => ({
+            ...a,
+            catalogId: rosterCatalogId(a.catalogId, a.name),
+            personalities: a.personalities.filter(Boolean),
+        })),
+        catalog: aniimoCatalog.entries,
+        facilities: planInput?.facilities ?? null,
+        recipes: recipeIndex,
+        exclude: planInput?.exclude ?? [],
+        limit,
+        season: planInput?.season ?? null,
+    });
+    lastStage1Templates = built.templates;
     return {
         dispatch: reactiveDispatch,
         hauling_seconds: haulingSeconds,
         hauling_default_seconds: haulingDefaultSeconds,
         movement_seconds: workerTravelSeconds(movementDefaultDistance),
         movement_by_member: Object.fromEntries(Object.entries(movementDistances).map(([member, distance]) => [member, workerTravelSeconds(distance)])),
-        members: roster.map(a => ({ count: a.count, abilities: a.abilities, personalities: a.personalities.filter(Boolean), family: a.family })),
+        members: built.members,
         residents: [...RESIDENT_FACILITIES],
         environment: ENVIRONMENT_BUILDING_ABILITY,
         personalities: Object.fromEntries(FACILITIES.filter(f => f.personality).map(f => [f.name, f.personality])),
@@ -3588,14 +4374,15 @@ function tileAbilities(abilities) {
         <img src="${gameAbilityIcon(name)}" alt="" width="24" height="24" loading="lazy" draggable="false"><b aria-hidden="true">${level}</b></span>`).join('');
 }
 
-function portraitTile(member, label, id = rosterCatalogId(member.catalogId, member.name)) {
+function portraitTile(member, label, id = rosterCatalogId(member.catalogId, member.name), showTraitBadge = false) {
     const portrait = aniimoPortrait(id);
-    const traits = member.personalities?.map(personalityLetter).join('');
+    const traits = member.personalities?.map(personalityLetter).filter(Boolean).join('') || '';
     const ability = Object.keys(member.abilities)[0];
     const glyph = abilityGlyph(ability);
     return `<span class="roster-portrait${id?.includes('prismana') ? ' prismana' : ''}${portrait.includes('/UI_PetHead_') ? ' game-head' : ''}">
         <span class="roster-portrait-fill"><span aria-hidden="true">${glyph ? `<svg viewBox="0 0 24 24">${glyph}</svg>` : '◇'}</span>
             ${portrait ? `<img src="${escapeText(portrait)}" alt="" width="96" height="96" loading="lazy" decoding="async" referrerpolicy="no-referrer" draggable="false">` : ''}</span>
+        ${showTraitBadge && traits ? `<span class="roster-trait-badge" aria-hidden="true">${escapeText(traits)}</span>` : ''}
         <span class="roster-card-tags">${tileAbilities(member.abilities)}</span></span>
         <strong class="roster-tile-name">${escapeText(label)}</strong>${traits ? `<small>${traits}</small>` : ''}`;
 }
@@ -3669,15 +4456,8 @@ function renderRoster() {
     editor.querySelector(`[data-roster-position="${rosterMoveFrom}"]`)?.classList.add('is-moving');
     if (openRosterCard != null && roster[openRosterCard]) renderRosterCardFields(openRosterCard);
     document.getElementById('roster-config-count').textContent = String(roster.reduce((total, member) => total + member.count, 0));
-    const tab = selectedSetupTab();
-    const summary = document.getElementById('planner-team-summary');
-    if (tab === 'custom') {
-        const count = document.getElementById('roster-config-count').textContent;
-        summary.textContent = `${translate('My Aniimo')} (${count})`;
-    } else {
-        summary.textContent = tab === 'minimum' ? 'Minimum' : 'Best';
-    }
-    editor.querySelectorAll('[data-roster="from-best"], [data-roster="from-minimum"]').forEach(button => {
+    updateTeamSummary();
+    editor.querySelectorAll('[data-roster="from-best"]').forEach(button => {
         button.disabled = !wasmReady;
     });
     rosterPicker?.filter();
@@ -3801,6 +4581,7 @@ function showSetupOnly() {
 let rosterReplan = null;
 function rosterChanged(rerender = true) {
     reactiveDispatch = {};
+    dispatchRefinements = 0;
     refreshRosterTileWorkloads();
     travelRefinements = 0;
     movementDistances = {};
@@ -3929,8 +4710,7 @@ function attachRosterHandlers() {
             <div class="roster-actions">
                 <button type="button" class="skip-add-btn" data-roster="save-import" hidden>Save this roster</button>
                 <button type="button" class="skip-add-btn" data-roster="add-row">Add row</button>
-                <button type="button" class="skip-add-btn" data-roster="from-best" disabled>Start from the Best team</button>
-                <button type="button" class="skip-add-btn" data-roster="from-minimum" disabled>Start from the Minimum team</button>
+                <button type="button" class="skip-add-btn" data-roster="from-best" disabled>Start from Any Aniimo team</button>
             </div>
             <p class="hint small" id="roster-fill-status" role="status"></p>
             <div class="roster-move-hint" data-roster-move-hint hidden>
@@ -4194,9 +4974,16 @@ function attachRosterHandlers() {
 // facility keeps its Aniimo all day; environment buildings too (see `staffing`).
 function rosterWorkload(plan) {
     const members = [...roster];
+    for (const [idx, tpl] of Object.entries(plan.suggested_templates || {})) {
+        members[Number(idx)] = { ...tpl, assumed: true, catalogTemplate: true };
+    }
     (plan.assumed_aniimo || []).forEach(([index, ability, level, capacity = 1, family = null]) => {
         members[index] = { count: capacity, abilities: { [ability]: level }, personalities: [], assumed: true, family };
     });
+    const totalLen = Math.max(members.length, plan.roster_workload?.length || 0);
+    for (let i = 0; i < totalLen; i++) {
+        if (!members[i]) members[i] = { count: 0, abilities: {}, personalities: [], assumed: true };
+    }
     const busy = members.map(() => 0);
     const walking = members.map(() => 0);
     const anchored = permanentWorkers(plan,members,RESIDENT_FACILITIES);
@@ -4276,7 +5063,7 @@ function rosterCopyShifts(plan, members, assigned, walking) {
                 const entry = plan.reactive_dispatch?.[routeDispatchKey(route, recipeIndex)]?.find(e => e.member === route.member);
                 const duration = entry ? entry.travel_seconds * route.visits : Math.max(0, route.walking + extra);
                 if (duration > 1e-6) jobs.push([
-                    atFacility(`${walkingLabel} → ${translate(route.facility)} (${item})`, route.facility), duration,
+                    `${walkingLabel} → ${translate(route.facility)} (${item})`, duration,
                 ]);
             }
             const key=routeDispatchKey(route,recipeIndex);
@@ -4330,7 +5117,8 @@ function renderRosterSummary(plan) {
     const regular = busy.map((load, member) => {
         const demand=Math.max(0,load,anchored[member],plan.crop_peaks?.counts?.[member]||0,
             ...(plan.recipe_schedule?.workerProfiles?.[member]||[]));
-        return Math.min(members[member].count,Math.max(0,Math.ceil(demand-1e-6)));
+        const cap = Math.max(members[member].count || 0, anchored[member] || 0);
+        return Math.min(cap,Math.max(0,Math.ceil(demand-1e-6)));
     });
     const assigned = [...regular];
     for (const [member, share] of plan.dedicated_delivery || []) {
@@ -4355,24 +5143,133 @@ function renderRosterSummary(plan) {
         const summary = translate('{load} busy').replace('{load}', workload(shift.busy));
         return { active: true, summary, tasks, lines: tasks.map(([job, share]) => `${job} · ${share}`) };
     };
-    refreshRosterTileWorkloads(roster.map((member, i) =>
-        Array.from({ length: member.count }, (_, copy) => copyWork(i, copy))
-    ));
+    if (!planResultsDeferred) {
+        refreshRosterTileWorkloads(roster.map((member, i) =>
+            Array.from({ length: member.count }, (_, copy) => copyWork(i, copy))
+        ));
+    }
     const portraits = members.map(member => {
-        if (!member.assumed) return member;
-        const [ability, level] = Object.entries(member.abilities)[0];
+        if (!member.assumed || member.catalogId) return member;
+        const first = Object.entries(member.abilities || {})[0];
+        if (!first) return member;
+        const [ability, level] = first;
         const entry = pickCatalogEntry(aniimoCatalog.entries, ability, level, member.family);
         return entry ? { ...member, catalogId: entry.id, name: rosterFormName(entry), abilities: entry.abilities } : member;
     });
+    const copyShiftEntries = [];
+    for (let i = 0; i < portraits.length; i++) {
+        const base = portraits[i];
+        const copyList = shifts[i] || [];
+        for (let copy = 0; copy < copyList.length; copy++) {
+            const shift = copyList[copy];
+            if (!shift) continue;
+            copyShiftEntries.push({
+                key: `${i}|${copy}`,
+                shift: {
+                    ...shift,
+                    abilities: base?.abilities || {},
+                    family: base?.family ?? null,
+                    personalities: base?.personalities || [],
+                },
+            });
+        }
+    }
+    const rosterTraitsList = shiftImportantTraits(copyShiftEntries.map(e => e.shift), plan, { checkAllocPersonality: false });
+    const rosterImportantTraits = new Map(copyShiftEntries.map((e, idx) => [e.key, rosterTraitsList[idx]]));
+    const openProcessors = [];
+    const dispatchMap = plan.roster_dispatch || plan.reactive_dispatch || {};
+    for (const step of plan.coin_items || []) {
+        if (step.status !== 'producing' || step.electric_level != null || !((step.busy_units ?? step.facility_count) > 0)) continue;
+        const rec = recipeIndex.find(x => x.facility === step.facility && x.name === step.item_name);
+        if (rec?.ingredients?.length && rec.aniimo) {
+            const ability = rec.aniimo[0];
+            const key = `${step.facility}|${step.item_name}|Production`;
+            let maxActiveLevel = 0;
+            for (const entry of dispatchMap[key] || []) {
+                if (entry.share > 1e-8) {
+                    maxActiveLevel = Math.max(maxActiveLevel, members[entry.member]?.abilities?.[ability] || 0);
+                }
+            }
+            if (!maxActiveLevel) {
+                for (const r of plan.roster_routes || []) {
+                    if (r.facility === step.facility && r.item === step.item_name && r.job_rate > 1e-8) {
+                        maxActiveLevel = Math.max(maxActiveLevel, members[r.member]?.abilities?.[ability] || 0);
+                    }
+                }
+            }
+            openProcessors.push({ ability, level: rec.aniimo[1], family: rec.family ?? null, maxActiveLevel });
+        }
+    }
+    const slowsOpenProcessor = entry => openProcessors.some(p => {
+        const lv = entry?.abilities?.[p.ability] || 0;
+        return lv > 0 && (!p.family || entry.family === p.family) && p.maxActiveLevel > lv;
+    });
+    const cropSuggestionCache = new Map();
+    const resolveCropSuggestion = memberIdx => {
+        if (cropSuggestionCache.has(memberIdx)) return cropSuggestionCache.get(memberIdx);
+        const base = portraits[memberIdx];
+        if (!base) { cropSuggestionCache.set(memberIdx, null); return null; }
+        if (!isRareEntry(base) && !slowsOpenProcessor(base)) {
+            cropSuggestionCache.set(memberIdx, base);
+            return base;
+        }
+        const activeCropAbs = new Set();
+        for (const r of plan.roster_routes || []) {
+            if (r.member !== memberIdx || !(r.job_rate > 1e-8)) continue;
+            if (r.facility !== 'Farmland' && r.facility !== 'Woodland') continue;
+            const rec = recipeIndex.find(x => x.facility === r.facility && x.name === r.item);
+            for (const [jName] of r.jobs || []) {
+                const job = rec?.jobs?.find(j => j[0] === jName);
+                if (job && ['Dark', 'Grass', 'Earth'].includes(job[1])) activeCropAbs.add(job[1]);
+            }
+        }
+        const cropAbs = activeCropAbs.size
+            ? [...activeCropAbs]
+            : ['Dark', 'Grass', 'Earth'].filter(ab => (base.abilities?.[ab] || 0) > 0);
+        if (!cropAbs.length) { cropSuggestionCache.set(memberIdx, null); return null; }
+        const nonRare = (aniimoCatalog?.entries || []).filter(e => !isRareEntry(e));
+        const workshopSet = new Set(['Artisanship', 'Fire', 'Wind', 'Lightning', 'Perfumery']);
+        let best = null, bestScore = null;
+        for (const e of nonRare) {
+            const hits = cropAbs.filter(ab => (e.abilities?.[ab] || 0) > 0);
+            if (!hits.length) continue;
+            // Never suggest a non-Prismana crop helper that would pick up an active
+            // open processor at a lower ability level than its current operators
+            // (e.g. Dark 3 Dreaple slowing Dark 4 Pickling Jar from 300% to 100%).
+            if (slowsOpenProcessor(e)) continue;
+            const lvSum = hits.reduce((s, ab) => s + (e.abilities?.[ab] || 0), 0);
+            const procCount = openProcessors.filter(p => (e.abilities?.[p.ability] || 0) > 0 && (!p.family || e.family === p.family)).length;
+            const wsCount = Object.entries(e.abilities || {}).filter(([ab, lv]) => lv > 0 && workshopSet.has(ab)).length;
+            const hasHauling = (e.abilities?.Hauling || 0) > 0 ? 1 : 0;
+            const extraCount = Object.entries(e.abilities || {}).filter(([ab, lv]) => lv > 0 && !cropAbs.includes(ab)).length;
+            const score = [procCount, wsCount, -hits.length, hasHauling, -lvSum, extraCount, e.form ? 1 : 0];
+            const better = !best || (() => {
+                for (let k = 0; k < score.length; k++) if (score[k] !== bestScore[k]) return score[k] < bestScore[k];
+                return rosterFormName(e).localeCompare(rosterFormName(best)) < 0;
+            })();
+            if (better) { best = e; bestScore = score; }
+        }
+        const resolved = best
+            ? { ...base, catalogId: best.id, name: rosterFormName(best), form: best.form || null, abilities: best.abilities, personalities: [], assumed: true }
+            : null;
+        cropSuggestionCache.set(memberIdx, resolved);
+        return resolved;
+    };
     const renderTile = ({ member: i, copy, suggested, cropSuggestion, beyondLimit }) => {
-        const member = portraits[i];
-        const name = rosterTileLabel(member, i);
+        const rawMember = portraits[i];
+        const baseMember = cropSuggestion ? (resolveCropSuggestion(i) ?? rawMember) : rawMember;
+        const name = rosterTileLabel(baseMember, i);
         const label = suggested ? `${translate('Suggested Aniimo')} · ${name}` : name;
         if (cropSuggestion) {
-            return assignmentTile(member, label, [], translate('Crop support'), true,
+            return assignmentTile({ ...baseMember, personalities: [] }, label, [], translate('Crop support'), true,
                 beyondLimit ? translate('Beyond the RV limit') : '', null, true);
         }
         const work = copyWork(i, copy);
+        let member = baseMember;
+        if (suggested) {
+            const filtered = rosterImportantTraits.get(`${i}|${copy}`) || [];
+            member = { ...baseMember, personalities: filtered };
+        }
         const count = member.assumed ? assigned[i] : member.count;
         let context = count > 1
             ? translate('Copy {copy} of {total} · {assigned} assigned').replace('{copy}', copy + 1)
@@ -4380,49 +5277,91 @@ function renderRosterSummary(plan) {
             : '';
         if(work.active&&copy>=(plan.crop_peaks?.baseCounts?.[i]??Infinity)&&copy<plan.crop_peaks.counts[i]){
             context += `${context?' · ':''}${translate('Crop support')}`;
-            const without=plan.crop_peaks.withoutHelper?.[i];
-            if(Number.isFinite(without))context+=' · '+translate('Average without this copy: {s} s').replace('{s}',formatNumber(without));
         }
         return assignmentTile(member, label, work.tasks, work.summary, work.active, context, i, suggested);
     };
     const summary = document.getElementById('roster-summary');
-    const total = working + reserves;
+    const displayCropPeaks = plan.crop_peaks
+        ? {
+            ...plan.crop_peaks,
+            additions: (plan.crop_peaks.additions || []).filter(a => resolveCropSuggestion(a.member) != null),
+            shortfall: (plan.crop_peaks.shortfall || []).filter(a => resolveCropSuggestion(a.member) != null),
+        }
+        : plan.crop_peaks;
+    const cropExtra = (displayCropPeaks?.additions || []).reduce((s, a) => s + a.count, 0)
+        + (displayCropPeaks?.shortfall || []).reduce((s, a) => s + a.count, 0);
+    const totalReserves = reserves + cropExtra;
+    const total = working + totalReserves;
     const cap = ANIIMO_MAX[layoutHomeLevel() - 1];
     const capNote = cap && total > cap ? `<p class="hint small">${translate('This RV level can host {n} Aniimo.').replace('{n}', cap)}</p>` : '';
-    const groups = groupRosterAssignments(members, assigned, shifts, plan.crop_peaks);
-    summary.innerHTML = capNote + cropPeakNote(plan.crop_peaks, members) + assignmentGroupsHtml(summary, groups, renderTile);
+    const groups = groupRosterAssignments(members, assigned, shifts, displayCropPeaks);
+    summary.innerHTML = capNote + assignmentGroupsHtml(summary, groups, renderTile);
     summary.hidden = false;
     const own = translate('{assigned} of {owned} assigned').replace('{assigned}', formatNumber(working)).replace('{owned}', formatNumber(have));
-    const extra = translate('{n} assumed').replace('{n}', formatNumber(reserves));
-    document.getElementById('aniimo-collapsed-summary').textContent = reserves ? `${own} · ${extra}` : own;
+    const extra = translate('{n} assumed').replace('{n}', formatNumber(totalReserves));
+    document.getElementById('aniimo-collapsed-summary').textContent = totalReserves ? `${own} · ${extra}` : own;
     document.getElementById('aniimo-abilities').innerHTML = '';
     document.getElementById('aniimo-summary').innerHTML = '';
     document.getElementById('aniimo-count').hidden = true;
 }
 
+function deliveryPeakNote(peak, generated = false, idleCouriers = []) {
+    if (!peak) return '';
+    const stats = generated ? peak.after : peak.before;
+    const met = generated ? peak.recommendedTargetMet : peak.targetMet;
+    const peakWait = Number.isFinite(stats.peakWait) ? `${formatNumber(stats.peakWait)} s` : '∞';
+    const util = Number.isFinite(stats.utilization) ? `${formatNumber(stats.utilization * 100)}%` : '∞';
+    const target = translate('Target ≤{seconds} s').replace('{seconds}', formatNumber(peak.targetPeakSeconds));
+    const buf = Number.isFinite(peak.minBufferSeconds) && peak.tightestFacility
+        ? ` · ${escapeText(translate(peak.tightestFacility))} ${translate('buffer')} ${formatNumber(peak.minBufferSeconds)} s`
+        : '';
+    let extra = '';
+    if (!generated && !met && peak.additions > 0) {
+        extra = idleCouriers.length
+            ? ` ${translate('Consider adding Delivery support from Unassigned')}: ${escapeText(idleCouriers.slice(0, peak.additions).join(', '))}.`
+            : ` ${translate('Consider adding {n} courier(s) for delivery peaks.').replace('{n}', peak.additions)}`;
+    } else if (!met && peak.shortfall > 0) {
+        extra = ` ${translate('Beyond the RV limit: +{n} courier(s) needed for delivery peaks.').replace('{n}', peak.shortfall)}`;
+    }
+    return `<p class="hint small">${translate('Delivery peak wait (99%)')} · <strong>${peakWait}</strong> · ${translate('Courier load')} <strong>${util}</strong> (${stats.couriers}) · ${target}${buf}.${extra}</p>`;
+}
+
 function cropPeakNote(peak, members, generated = false) {
     if (!peak) return '';
     const seconds = generated ? peak.recommendedCompletion : peak.completion;
+    const p95 = generated ? peak.recommendedP95 : peak.p95;
     const met = generated ? peak.recommendedTargetMet : peak.targetMet;
     const time = Number.isFinite(seconds) ? `${formatNumber(seconds)} s` : 'not covered';
+    const p95Text = peak.recurring && Number.isFinite(p95) ? ` (${translate('95% < {s} s').replace('{s}', formatNumber(p95))})` : '';
+    const recP95 = peak.recurring && Number.isFinite(peak.recommendedP95) ? ` (${translate('95% < {s} s').replace('{s}', formatNumber(peak.recommendedP95))})` : '';
     const additions = !generated && peak.additions.length ? ` Add ${peak.additions.map(({member,count}) => {
         const m=members[member];
         return `${count} x ${escapeText(m.name || Object.entries(m.abilities).map(([a,l])=>`${a} Lv.${l}`).join(' / '))}`;
-    }).join(', ')}: ${formatNumber(peak.recommendedCompletion)} s with additions.` : '';
+    }).join(', ')}: ${formatNumber(peak.recommendedCompletion)} s${recP95} with additions.` : '';
     const shortfall = peak.shortfall?.length ? ` Beyond the RV limit: ${peak.shortfall.map(a=>`${a.count} x ${Object.entries(a.abilities).map(([name,level])=>`${escapeText(name)} Lv.${level}`).join(' / ')}`).join(', ')} would give ${formatNumber(peak.shortfallCompletion)} s${(peak.recurring ? peak.shortfallCompletion >= peak.targetSeconds : peak.shortfallCompletion > peak.targetSeconds) ? "; still above the target" : ""}.` : '';
-    const target=translate('Target <{seconds} s').replace('{seconds}',formatNumber(peak.targetSeconds));
-    return `<p class="hint small">${translate('Average time from ripening to resowing')} · <strong>${time}</strong> · ${target}.${additions}${!met&&(!additions||!peak.recommendedTargetMet)?' Target not met within the available team/RV limit.':''}${shortfall}<br>${translate('After the first hour. Each plot regrows from its own sowing time. Includes travel, deliveries and other ongoing jobs.')}</p>`;
+    const target=peak.recurring && Number.isFinite(peak.p95TargetSeconds)
+        ? `${translate('Target <{seconds} s').replace('{seconds}',formatNumber(peak.targetSeconds))} / 95% <${formatNumber(peak.p95TargetSeconds)} s`
+        : translate('Target <{seconds} s').replace('{seconds}',formatNumber(peak.targetSeconds));
+    return `<p class="hint small">${translate('Average time from ripening to resowing')} · <strong>${time}</strong>${p95Text} · ${target}.${additions}${!met&&(!additions||!peak.recommendedTargetMet)?' Target not met within the available team/RV limit.':''}${shortfall}<br>${translate('After the first hour. Each plot regrows from its own sowing time. Includes travel, deliveries and other ongoing jobs.')}</p>`;
 }
 
-function assignmentTile(member, label, detail, status, active = true, context = '', memberIndex = null, suggested = false) {
+function assignmentTile(member, label, detail, status, active = true, context = '', memberIndex = null, suggested = false, showTraitBadge = suggested) {
     const tasks = Array.isArray(detail) ? detail : detail.split('\n').filter(Boolean).map(line => [line, '']);
+    const traitList = showTraitBadge && member.personalities?.length
+        ? member.personalities.filter(Boolean).map(t => {
+            const letter = personalityLetter(t);
+            const name = translate(t);
+            return letter ? `${name} (${letter})` : name;
+        }).join(', ')
+        : '';
+    const fullContext = [traitList, context].filter(Boolean).join(' · ');
     const tip = tipAttrs(label, {
         detail: tasks.map(([job, share]) => share ? `${job} · ${share}` : job).join('\n'),
-        stats: status, work: context,
+        stats: status, work: fullContext,
     });
     return `<button type="button" class="roster-tile${suggested ? ' is-suggested' : ''}${active ? ' is-assigned' : ' is-idle'}" data-roster-work ${memberIndex == null ? '' : `data-work-member="${memberIndex}"`}
         data-roster-tasks="${escapeText(JSON.stringify(tasks))}" ${tip} aria-haspopup="dialog">
-        ${portraitTile(member, label)}<small>${escapeText(status)}</small></button>`;
+        ${portraitTile(member, label, rosterCatalogId(member.catalogId, member.name), showTraitBadge)}<small>${escapeText(status)}</small></button>`;
 }
 
 function renderAssignmentDetails(container, tile, maxTasks = Infinity) {
@@ -4685,7 +5624,7 @@ async function loadRecipeIndex() {
     try {
         recipeIndex = JSON.parse(await callWorker('get_all_items'))
             .map(r => ({ name: r.name, facility: r.facility, facility_level:r.facility_level, module_requirement:r.module_requirement,
-                workload:r.workload, family:r.family, aniimo: r.aniimo, season: r.season, cost: r.cost || 0, seasonSeedCost: r.season_seed_cost || 0, environment: r.environment || null, jobs: r.jobs || [], job_workloads: r.job_workloads || [], ingredients: r.raw_materials || [], amounts: r.required_amount || [], yieldAmount: r.yield_amount || 1, byproduct: r.byproduct_item || null, byproductAmount: r.byproduct?.[1] || 0, turns: false }))
+                workload:r.workload, family:r.family, aniimo: r.aniimo, season: r.season, cost: r.cost || 0, seasonSeedCost: r.season_seed_cost || 0, environment: r.environment || null, jobs: r.jobs || [], job_workloads: r.job_workloads || [], ingredients: r.raw_materials || [], raw_materials: r.raw_materials || [], amounts: r.required_amount || [], yieldAmount: r.yield_amount || 1, byproduct: r.byproduct_item || null, byproductAmount: r.byproduct?.[1] || 0, turns: false }))
             .sort((a, b) => a.facility.localeCompare(b.facility) || a.name.localeCompare(b.name));
         renderRecipeOptions();
         renderSkippedRecipes();
@@ -4696,15 +5635,18 @@ async function loadRecipeIndex() {
     }
 }
 
-// The Recipes section's badge, e.g. " (2 on, 3 skipped)", so what's set shows while it's closed.
+// The Recipes section's badge, e.g. "Custom buildings · 2 on · 3 skipped", so what's set shows while it's closed.
 function renderRecipeCount() {
     const parts = [];
+    if (customBuildings) parts.push(translate('Custom buildings'));
     const on = [...unlockedSpecial].filter(name => SPECIAL_NAMES.has(name)
         || (seasonActive() && currentSeason()?.recipeNotes.some(recipe => recipe.name === name))).length;
     if (on) parts.push(translate('{n} on').replace('{n}', on));
     if (skippedRecipes.size) parts.push(translate('{n} skipped').replace('{n}', skippedRecipes.size));
-    document.getElementById('recipe-count').textContent = parts.length ? parts.join(' · ') : 'All standard recipes';
+    document.getElementById('recipe-count').textContent = parts.length ? parts.join(' · ') : translate('All standard recipes');
 }
+
+document.addEventListener('aniimax-language-change', renderRecipeCount);
 
 function renderSkippedRecipes() {
     renderRecipeCount();
@@ -4809,13 +5751,13 @@ let aniimoLevels = {};
 
 // What to send the solver for `setup`: the per-ability levels, or the player's roster (see
 // `aniimo_setup_from` and `JsRoster` in wasm.rs).
-function aniimoInput(setup) {
+function aniimoInput(setup, planInput = lastPlanInput) {
     if (setup.startsWith('roster')) return {
-        aniimo: 'roster', roster: rosterPayload(), aniimo_levels: {},
+        aniimo: 'roster', roster: rosterPayload(planInput), aniimo_levels: {},
     };
     const levels = {};
     levelledAbilities().forEach(ability => { levels[ability] = bestAniimoLevel(ability); });
-    return { aniimo: setup.split(':')[0], aniimo_levels: levels };
+    return { aniimo: setup.split(':')[0], aniimo_levels: levels, best_personalities: useBestPersonalities() };
 }
 
 function bestAniimoLevel(ability) {
@@ -4823,34 +5765,103 @@ function bestAniimoLevel(ability) {
 }
 
 
-// Which of the three setups is on screen.
+// Which of the two setups is on screen.
 function selectedSetupTab() {
-    if (document.getElementById('aniimo-minimum')?.checked) return 'minimum';
     if (document.getElementById('aniimo-custom')?.checked) return 'custom';
     return 'best';
 }
 
-// A row of level buttons, one picked, in the same segmented style as the tabs above. A level the
-// game isn't known to have is marked, and asks before it's taken.
-function levelPicker(group, chosen, ability, label) {
+// A 3x3 ability tile with its icon, name, and 4 clickable level bars.
+// A level the game isn't known to have is marked, and asks before it's taken.
+function abilityLevelTile(ability, chosen) {
+    const info = ABILITY_BY_NAME.get(ability);
     const usual = defaultLevelFor(ability);
-    return `<span class="tabs level-picker" role="radiogroup" aria-label="${label}">${[1, 2, 3, 4]
-        .map(level => {
-            const unheardOf = level > usual;
-            const mark = unheardOf ? ` class="unheard-of" title="No level-${level} ${ability} Aniimo is known in the game yet"` : '';
-            const confirm = unheardOf ? ` data-confirm="${ability}"` : '';
-            return `<label${mark}><input type="radio" name="${group}" value="${level}"${chosen === level ? ' checked' : ''}${confirm}> ${level}</label>`;
-        })
-        .join('')}</span>`;
+    const color = info?.color || 'var(--accent)';
+    const fg = info?.dark ? '#111317' : '#ffffff';
+    const text = info?.textColor || color;
+    const about = info?.about ? ` title="${ability}: ${info.about}"` : '';
+    const glyph = abilityGlyph(ability);
+    const bars = [1, 2, 3, 4].map(level => {
+        const unheardOf = level > usual;
+        const classes = ['ability-tile-bar'];
+        if (level === chosen) classes.push('is-current');
+        else if (level < chosen) classes.push('is-filled');
+        if (unheardOf) classes.push('unheard-of');
+        const tip = unheardOf ? ` title="No level-${level} ${ability} Aniimo is known in the game yet"` : '';
+        const confirm = unheardOf ? ` data-confirm="${ability}"` : '';
+        return `<label class="${classes.join(' ')}"${tip}><input type="radio" name="level-${ability}" value="${level}"${chosen === level ? ' checked' : ''}${confirm}><span>${level}</span></label>`;
+    }).join('');
+    return `<div class="ability-tile" style="--ab-color:${color};--ab-fg:${fg};--ab-text:${text}">
+        <div class="ability-tile-top">
+            <div class="ability-tile-id"${about}>
+                <span class="ability-tile-icon"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">${glyph}</svg></span>
+                <span class="ability-tile-name">${ability}</span>
+            </div>
+        </div>
+        <div class="ability-tile-bars" role="radiogroup" aria-label="${ability} level">${bars}</div>
+    </div>`;
 }
 
-// Best: the level the player has of each ability a level matters for.
+function abilityLevelStats() {
+    const abilities = levelledAbilities();
+    const values = abilities.map(bestAniimoLevel);
+    const isDefaultMax = abilities.every(ability => bestAniimoLevel(ability) === defaultLevelFor(ability));
+    const uniform = values.length > 0 && values.every(v => v === values[0]) ? values[0] : null;
+    const customList = abilities.filter(ability => bestAniimoLevel(ability) !== defaultLevelFor(ability));
+    const min = values.length ? Math.min(...values) : 1;
+    const max = values.length ? Math.max(...values) : 4;
+    return { isDefaultMax, uniform, customList, min, max };
+}
+
+function updateAbilityPresetButtons() {
+    const presets = document.getElementById('ability-level-presets');
+    if (!presets) return;
+    const { isDefaultMax, uniform } = abilityLevelStats();
+    const active = isDefaultMax ? 'max' : (uniform && uniform <= 3 ? String(uniform) : null);
+    presets.querySelectorAll('[data-ability-preset]').forEach(button => {
+        button.classList.toggle('is-active', button.dataset.abilityPreset === active);
+    });
+}
+
+function updateTeamSummary() {
+    const summary = document.getElementById('planner-team-summary');
+    if (!summary) return;
+    const tab = selectedSetupTab();
+    if (tab === 'custom') {
+        const count = document.getElementById('roster-config-count')?.textContent || '0';
+        summary.innerHTML = `<span class="team-summary-mode">My Aniimo</span><span> (${count})</span>`;
+        return;
+    }
+    const { isDefaultMax, uniform, customList } = abilityLevelStats();
+    const pers = useBestPersonalities() ? '' : `<span> · </span><span>${escapeText(translate('No personalities'))}</span>`;
+    if (isDefaultMax) {
+        summary.innerHTML = `<span class="team-summary-chip">Any Aniimo</span><span class="team-summary-mode">All Max</span>${pers}`;
+        return;
+    }
+    if (uniform) {
+        summary.innerHTML = `<span class="team-summary-chip">Any Aniimo</span><span class="team-summary-mode">All Lv.${uniform}</span>${pers}`;
+        return;
+    }
+    const pills = customList.slice(0, 3).map(ability => {
+        const color = ABILITY_BY_NAME.get(ability)?.color || 'var(--accent)';
+        const level = bestAniimoLevel(ability);
+        const usual = defaultLevelFor(ability);
+        return `<span class="team-summary-pill" style="--ab-color:${color}" title="${ability} Lv.${level}"><svg viewBox="0 0 24 24" width="11" height="11" aria-hidden="true">${abilityGlyph(ability)}</svg><span>${level}${level > usual ? '*' : ''}</span></span>`;
+    }).join('');
+    const rest = customList.length > 3
+        ? `<span>+${customList.length - 3}</span>`
+        : '<span>rest Max</span>';
+    summary.innerHTML = `${pills}${rest}${pers}`;
+}
+
+// Any Aniimo: the level the player has of each ability a level matters for.
 function renderAbilityLevels() {
     const list = document.getElementById('ability-levels');
     if (!list) return;
-    list.innerHTML = levelledAbilities().map(ability => {
-        return `<div class="ability-level">${abilityTag(ability)}${levelPicker(`level-${ability}`, bestAniimoLevel(ability), ability, `${ability} level`)}</div>`;
-    }).join('');
+    const focusedName = list.contains(document.activeElement) ? document.activeElement?.name : null;
+    list.innerHTML = levelledAbilities().map(ability => abilityLevelTile(ability, bestAniimoLevel(ability))).join('');
+    if (focusedName) list.querySelector(`input[name="${focusedName}"]:checked`)?.focus();
+    updateAbilityPresetButtons();
 }
 
 // Shows the settings for whichever setup is picked, and works that plan out.
@@ -4864,12 +5875,14 @@ function showAniimoSetup() {
     if (tab === 'custom') rosterConfig.open = true;
     const hints = {
         custom: 'The plan shares your Aniimo’s available hours between jobs.',
-        minimum: 'Uses the minimum ability level each recipe requires.',
-        best: 'Uses the selected ability levels and the preferred personality for each facility.',
+        best: useBestPersonalities()
+            ? 'Uses the selected ability levels and the preferred personality for each facility.'
+            : 'Uses the selected ability levels without facility personality bonuses.',
     };
-    document.getElementById('aniimo-setup-hint').textContent = hints[tab];
+    document.getElementById('aniimo-setup-hint').textContent = translate(hints[tab]);
     if (tab === 'best') renderAbilityLevels();
     renderRoster();
+    updateTeamSummary();
     switchAniimoSetup();
 }
 
@@ -5037,10 +6050,8 @@ function bestAniipod() {
     return level > 0 ? ANIIPOD_TIERS[Math.min(level, ANIIPOD_TIERS.length) - 1] : null;
 }
 
-// The RV level being worked toward: the next one in simple mode, the picked one in advanced.
+// The RV level being worked toward: always the next one.
 function levelUpTarget() {
-    const target = document.getElementById('level-up-target').value;
-    if (customBuildings && target) return Number(target);
     const rv = document.getElementById('home-level').value;
     return (rv ? Number(rv) : layoutHomeLevel(null)) + 1;
 }
@@ -5069,31 +6080,17 @@ function renderQuestIncome(updateInput=true) {
         :translate('Off');
 }
 
-function populateLevelUpTargets() {
-    const select = document.getElementById('level-up-target');
-    select.innerHTML = '<option value="">Next RV</option>'
-        + Object.keys(LEVEL_UP_COSTS).map(level => `<option value="${level}">${level}</option>`).join('');
-}
-
 function renderStrategy() {
     renderSeason();
     renderElectricity();
     document.getElementById('crop-variety-config').hidden = !wantsCropVariety();
     renderPriorities();
     renderRecipeCount();
-
-    // Simple mode always plans the next RV level, so only Advanced picks one.
-    document.getElementById('level-up-target-row').style.display = isSimpleMode() ? 'none' : '';
-
     renderQuestIncome();
 }
 
 function attachStrategyHandlers() {
     document.getElementById('crop-variety').addEventListener('change', renderStrategy);
-    document.getElementById('level-up-target').addEventListener('change', () => {
-        if (lastPlanInput) clearPlanResults();
-        renderStrategy();
-    });
     for(const name of ['wood_block','mineral_sand']){
     const amount=document.getElementById(`quest-${name}`);
     amount.addEventListener('input', (e) => {
@@ -5103,7 +6100,7 @@ function attachStrategyHandlers() {
         saveInputsToStorage();
     });
     amount.addEventListener('keypress', (e) => {
-        if (e.key === 'Enter' && e.target.matches('input')) runFindPlan();
+        if (e.key === 'Enter' && e.target.matches('input')) requestFindPlan();
     });
     }
 }
@@ -5376,6 +6373,8 @@ function formatRate(n) {
 // Show an error in the results section (plan-level failures only; goal-level failures are rare
 // and shown inline in the goal section instead, since the plan above it is still valid).
 function showError(message) {
+    planResultsDeferred = false;
+    pendingPlanScroll = false;
     const errorEl = document.getElementById('error-message');
     const resultsContent = document.getElementById('results-content');
     const resultsSection = document.getElementById('results-section');
@@ -5625,13 +6624,17 @@ function productionCrew(step, recipe, plan) {
         .filter(([ability, required, , share]) => share > 1e-9
             && recipe?.jobs.some(([, job, level]) => job === ability && level === required))
         .map(([ability, , id]) => [id, ability]))].sort(([a], [b]) => a - b);
+    const suggestedTemplates = plan.suggested_templates || {};
     return crew.map(([id, job]) => {
         const member = roster[id];
+        const tpl = !member ? suggestedTemplates[id] : null;
         const assumed = (plan.assumed_aniimo || []).find(([index]) => index === id);
-        const ability = assumed?.[1] ?? job ?? (member ? Object.keys(member.abilities)[0] : '');
+        const ability = assumed?.[1] ?? job ?? (member ? Object.keys(member.abilities)[0] : tpl ? Object.keys(tpl.abilities || {})[0] : '');
         const name = member ? rosterTileLabel(member, id)
+            : tpl ? `${translate('Suggested Aniimo')} · ${rosterTileLabel(tpl, id)}`
             : [translate('Assumed Aniimo'), ability && translate(ability)].filter(Boolean).join(' · ');
-        const form = member && rosterCatalogId(member.catalogId, member.name);
+        const form = member ? rosterCatalogId(member.catalogId, member.name)
+            : tpl ? rosterCatalogId(tpl.catalogId, tpl.name) : null;
         return {id, ability, name, form};
     });
 }
@@ -5858,7 +6861,11 @@ function bestPlanTeam(plan, haulingBusy = plan.hauling_busy || 0,
         cached.hauling = hauling;
         cached.preferMinimum = preferMinimum;
         cached.result = packMappedTeam(plan,jobs,layout,hauling,haulingBusy,recipeIndex,{preferMinimum});
-        if(layout)addHarvestHelpers(cached.result,layout,recipeIndex,ANIIMO_MAX[layoutHomeLevel()-1]);
+        if(layout){
+            const rvCap = ANIIMO_MAX[layoutHomeLevel()-1];
+            addDeliveryHelpers(cached.result,plan,layout,hauling,recipeIndex,rvCap,{preferMinimum});
+            addHarvestHelpers(cached.result,layout,recipeIndex,rvCap);
+        }
     }
     return cached.result;
 }
@@ -5889,7 +6896,7 @@ function assignmentGroupsHtml(container, groups, renderTile) {
 }
 
 function renderBestTeam(plan, routeStatus = translate('Calculating…')) {
-    const { shifts, cropPeaks } = bestPlanTeam(plan);
+    const { shifts, cropPeaks, deliveryPeaks } = bestPlanTeam(plan);
     const total = shifts.length;
     const cap = ANIIMO_MAX[layoutHomeLevel() - 1];
     const summary = document.getElementById('aniimo-collapsed-summary');
@@ -5907,8 +6914,11 @@ function renderBestTeam(plan, routeStatus = translate('Calculating…')) {
     const routesReady = bestTeamLayouts.has(plan);
     const routeLabels = ['Walking between jobs', 'Hauling to Storage Units'];
     const percent = share => share > 0 && share < .0001 ? '<0.01%' : `${formatNumber(share * 100)}%`;
+    const importantByShift = shiftImportantTraits(shifts, plan);
+    const shiftTraits = new Map(shifts.map((shift, idx) => [shift, importantByShift[idx]]));
     const renderShift = shift => {
-        const member = bestRosterMember(shift);
+        const importantTraits = shiftTraits.get(shift) || [];
+        const member = bestRosterMember({ ...shift, personalities: new Set(importantTraits) });
         const label = member.name || translate('Assumed Aniimo');
         const tasks = routeLabels.filter(label => !shift.peakSupport && (!routesReady || shift.tasks.has(label))).map(label => [
             translate(label), routesReady ? percent(shift.tasks.get(label)) : routeStatus,
@@ -5923,11 +6933,11 @@ function renderBestTeam(plan, routeStatus = translate('Calculating…')) {
         }
         if(shift.phaseBusy?.length)tasks.unshift(['Peak during recipe schedule',percent(Math.max(...shift.phaseBusy))]);
         const status = shift.peakSupport ? translate('Crop support') : translate('{load} busy').replace('{load}', percent(shift.busy));
-        const traits = [...shift.personalities].map(translate).join(' · ');
-        return assignmentTile(member, label, tasks, status, true, traits);
+        const context = shift.deliverySupport ? translate('Delivery support') : '';
+        return assignmentTile(member, label, tasks, status, true, context, null, false, importantTraits.length > 0);
     };
     const groups = assignmentGroupsHtml(container, groupAniimoAssignments(shifts), renderShift);
-    container.innerHTML = total ? `${capNote}${cropPeakNote(cropPeaks, [], true)}${groups}` : '';
+    container.innerHTML = total ? `${capNote}${groups}` : '';
     if (!aniimoExpansionChosen) setAniimoExpanded(true);
 }
 
@@ -6201,7 +7211,7 @@ function renderAniimoSummary(plan) {
                 <span class="ability-count">${n}</span><span class="ability-name">${a.name}</span>
             </div>${stack}</div>`;
     }).join('');
-    container.innerHTML = `${capNote}${cropPeakNote(cropPeaks, [], true)}<div class="roster-cards">${rosterBoard(tiles, i => {
+    container.innerHTML = `${capNote}<div class="roster-cards">${rosterBoard(tiles, i => {
         if (i == null) return emptyRosterCell();
         const member = groups[i];
         return assignmentTile(member.entry ? {...member,catalogId:member.entry.id} : member, member.label, member.detail, member.peakSupport ? translate('Crop support') : `${formatNumber(member.busy / member.count * 100)}%`);
@@ -6663,30 +7673,9 @@ function updateRateDisplay(pickUnit = false) {
     document.getElementById('plan-rate-period').textContent = unitLabel;
     const gapEl = document.getElementById('plan-rate-gap');
     if (gapEl) {
-        const hasBound = Number.isFinite(lastPlan.upper_bound) && lastPlan.upper_bound > 0 && lastPlan.rate_per_second > 0;
-        if (hasBound) {
-            const gapPct = Math.max(0, (lastPlan.upper_bound - lastPlan.rate_per_second) / lastPlan.upper_bound) * 100;
-            const diff = Math.max(0, lastPlan.upper_bound - lastPlan.rate_per_second) * multiplier;
-            gapEl.classList.remove('gap-optimal', 'gap-tight', 'gap-warn');
-            if (lastPlan.proven_optimal === true && gapPct < 0.005) {
-                gapEl.textContent = translate('Optimal (0% gap)');
-                gapEl.classList.add('gap-optimal');
-            } else {
-                const gapText = formatGapPercent(gapPct);
-                gapEl.textContent = translate('Gap ≤ {gap}% (+{amount})')
-                    .replace('{gap}', gapText)
-                    .replace('{amount}', formatRate(diff));
-                gapEl.classList.add(gapPct <= 0.25 ? 'gap-tight' : 'gap-warn');
-            }
-            gapEl.title = translate('Upper bound: {bound} {unit}')
-                .replace('{bound}', formatRate(lastPlan.upper_bound * multiplier))
-                .replace('{unit}', unitLabel);
-            gapEl.hidden = false;
-        } else {
-            gapEl.textContent = '';
-            gapEl.title = '';
-            gapEl.hidden = true;
-        }
+        gapEl.textContent = '';
+        gapEl.title = '';
+        gapEl.hidden = true;
     }
     // Priorities: one row each, in the player's order, at the selected unit.
     const amount = formatRate;
@@ -6778,6 +7767,40 @@ const renderProductionFlow = attachProductionFlow(document.getElementById('produ
     formatAmount: n => n >= 10 ? formatRate(n) : n.toLocaleString(currentLocale(), { maximumSignificantDigits: 2 }),
 });
 
+// Reveals the finished plan once every planning, layout, refinement, and team-fitting
+// stage has completed.
+function revealPlanResults(plan = lastPlan) {
+    const wasDeferred = planResultsDeferred;
+    const shouldScroll = pendingPlanScroll;
+    planResultsDeferred = false;
+    pendingPlanScroll = false;
+    if (progress && progress.runId === planRunId) {
+        progress.steps.forEach(s => { if (s.state === 'pending') s.state = 'skipped'; });
+        renderProgress();
+    }
+    if (!plan?.success) return;
+    const resultsSection = document.getElementById('results-section');
+    const resultsContent = document.getElementById('results-content');
+    const errorEl = document.getElementById('error-message');
+    if (errorEl) errorEl.style.display = 'none';
+    if (resultsContent) {
+        resultsContent.style.display = 'block';
+        resultsContent.classList.remove('setup-only');
+    }
+    if (resultsSection) resultsSection.style.display = 'block';
+    renderAniimoSummary(plan);
+    updateResultsNav();
+    clearResultsStale();
+    if (wasDeferred && lastLayout?.plan === plan) drawLayout(lastLayout);
+    if (wasDeferred) announcePlanner('Plan ready. Use Results to jump to a section.');
+    if (shouldScroll) {
+        const target = document.getElementById('results-nav')?.hidden === false
+            ? document.getElementById('results-nav')
+            : document.getElementById('plan-overview');
+        scrollSmoothly(target);
+    }
+}
+
 // Render a successfully computed plan: rate summary + facility plan table. Goal-independent,
 // called once per Calculate click (or facility/currency/module change), not on every goal
 // keystroke.
@@ -6796,14 +7819,16 @@ function displayPlan(plan, keepLayout = false) {
     const resultsContent = document.getElementById('results-content');
     const goalSection = document.getElementById('goal-section');
 
-    resultsSection.style.display = 'block';
-
     if (!plan.success) {
+        planResultsDeferred = false;
+        pendingPlanScroll = false;
+        resultsSection.style.display = 'block';
         goalSection.style.display = 'none';
         if (selectedSetupTab() === 'custom') {
             showRosterShortfall();
             errorEl.textContent = plan.error || 'No plan found with these Aniimo.';
             errorEl.style.display = 'block';
+            updateResultsNav();
             return;
         }
         showError(plan.error || 'An unknown error occurred.');
@@ -6814,46 +7839,46 @@ function displayPlan(plan, keepLayout = false) {
     errorEl.style.display = 'none';
     resultsContent.style.display = 'block';
     const power = document.getElementById('power-used');
-    power.hidden = plan.power_used == null;
-    power.textContent = plan.power_used == null ? '' : translate('E-mode load: {draw} W · Generation: {output} W · Supply: 120%')
-        .replace('{draw}', formatNumber(plan.power_used)).replace('{output}', formatNumber(plan.power_generated ?? 0));
+    if (power) {
+        power.hidden = true;
+        power.textContent = '';
+    }
     resultsContent.classList.remove('setup-only');
     // A level-up plan's own card says how long it takes; the goal is for coin plans.
     goalSection.style.display = plan.level_up ? 'none' : 'block';
+
+    // Wait for layout, delivery refinement, roster fitting, and E-mode power search
+    // before showing the plan results.
+    const waitsForLayout = Boolean(lastPlanInput);
+    if (waitsForLayout) {
+        hidePlanResults();
+    } else {
+        planResultsDeferred = false;
+        resultsSection.style.display = 'block';
+    }
 
     updateRateDisplay(!rateUnitChosen);
     renderProductionFlow.syncPeriod?.(document.getElementById('rate-unit')?.value || 'day');
     renderGoalTargets(plan);
     renderHomelandLayout(plan, keepLayout);
-    clearResultsStale();
-    updateResultsNav();
+    if (!planResultsDeferred) {
+        clearResultsStale();
+        updateResultsNav();
+    }
 
-    // Only show a footnote here when it adds information not already in the top Gap badge
-    // (e.g., backup planner fallback or field-worker crop protection).
     const explored = document.getElementById('plan-explored-hint');
     const materialHint = document.getElementById('material-work-hint');
-    materialHint.hidden = !plan.material_work_note;
-    materialHint.textContent = !plan.material_work_note ? ''
-        : plan.material_work_note === 'unavailable' ? translate('The production plan is valid. Extra Bench and Kiln workload could not be verified.')
-        : translate('Higher Bench and Kiln workload may be possible.');
-    const hasTopGapBadge = Number.isFinite(plan.upper_bound) && plan.upper_bound > 0 && plan.rate_per_second > 0;
-    if (plan.crop_protection_reference_income > plan.rate_per_second + 1e-7) {
-        const loss = 100 * (1 - plan.rate_per_second / plan.crop_protection_reference_income);
-        explored.textContent = translate('Best protects field workers at a cost of {loss}% of Home Coin income.')
-            .replace('{loss}', formatNumber(loss));
-        explored.style.display = '';
-    } else if (plan.proven_optimal === true || (plan.proven_optimal === false && hasTopGapBadge)) {
-        explored.textContent = '';
-        explored.style.display = 'none';
-    } else if (plan.proven_optimal === false && plan.upper_bound > 0) {
-        const gapPct = Math.max(0, (plan.upper_bound - plan.rate_per_second) / plan.upper_bound) * 100;
-        explored.textContent = translate('Remaining income gap is at most {gap}%.')
-            .replace('{gap}', formatGapPercent(gapPct));
-        explored.style.display = '';
-    } else {
+    if (materialHint) {
+        materialHint.hidden = true;
+        materialHint.textContent = '';
+    }
+    if (plan.proven_optimal == null && !plan.upper_bound) {
         const reason = plan.fallback_reason ? ` (${plan.fallback_reason})` : '';
         explored.textContent = `The exact planner couldn't run${reason}, so this plan comes from the backup planner and may not be the very best. Reloading the page usually fixes this.`;
         explored.style.display = '';
+    } else {
+        explored.textContent = '';
+        explored.style.display = 'none';
     }
 
     const unverifiedEl = document.getElementById('plan-unverified');
@@ -6880,7 +7905,7 @@ function displayPlan(plan, keepLayout = false) {
     renderProfitBreakdown(plan);
     renderFacilityPlan(plan);
     renderAniimoSummary(plan);
-    announcePlanner('Plan ready. Use Results to jump to a section.');
+    if (!planResultsDeferred) announcePlanner('Plan ready. Use Results to jump to a section.');
     // The page stays where the player is; the results appear without scrolling to them.
 }
 
@@ -6910,6 +7935,7 @@ function displayGoal(goalResult) {
 async function runFindPlan() {
     discardRoutePreview();
     reactiveDispatch = {};
+    dispatchRefinements = 0;
     travelRefinements = 0;
     movementDistances = {};
     movementDefaultDistance = 20;
@@ -6965,6 +7991,7 @@ async function runFindPlan() {
     renderImprovements();
     stopSetupSolve();
     stopLayout();
+    hidePlanResults({ scroll: true });
     if ([...pendingWorkerRequests.values()].some(request => request.type === 'find_plan')) restartWorker();
     try {
         const input = getPlanInputValues();
@@ -6993,7 +8020,8 @@ async function runFindPlan() {
         const bestSetup = selectedAniimoSetup();
         requestedSetup = bestSetup;
         mainSolve = { setup: bestSetup, runId };
-        Object.assign(input, aniimoInput(bestSetup));
+        Object.assign(input, aniimoInput(bestSetup, input));
+        const stage1Templates = bestSetup.startsWith('roster') ? { ...lastStage1Templates } : null;
         startProgress(input, runId);
         const bestJson = await callWorker('find_plan', JSON.stringify({ ...input, aniimo: bestSetup,
             map_dispatch_pending:bestSetup.startsWith('roster') }), (count) => {
@@ -7013,19 +8041,21 @@ async function runFindPlan() {
         progressFill.style.width = '100%';
         if (runId !== planRunId) return;
         finishSolveSteps();
-        plansBySetup[bestSetup] = JSON.parse(bestJson);
+        const parsedBest = JSON.parse(bestJson);
+        if (bestSetup.startsWith('roster') && parsedBest.success && stage1Templates && Object.keys(stage1Templates).length) {
+            parsedBest.suggested_templates = stage1Templates;
+            if (parsedBest.workshop_route_fallback && !parsedBest.workshop_route_fallback.suggested_templates) {
+                parsedBest.workshop_route_fallback.suggested_templates = { ...stage1Templates };
+            }
+        }
+        plansBySetup[bestSetup] = parsedBest;
         if (!plansBySetup[bestSetup].success) discardRoutePreview();
         mainSolve = null;
         showSelectedPlan();
-        if (plansBySetup[bestSetup].success) {
-            const target = document.getElementById('results-nav')?.hidden === false
-                ? document.getElementById('results-nav')
-                : document.getElementById('plan-overview');
-            scrollSmoothly(target);
-        }
         // With no plan there's nothing to lay out or improve on.
         if (!plansBySetup[bestSetup].success && progress) {
-            progress.steps.forEach(s => { if (['layout','power_team','improve'].includes(s.key) && s.state === 'pending') s.state = 'skipped'; });
+            progress.failed = true;
+            progress.steps.forEach(s => { if (['layout', 'refine', 'fit_roster', 'power_team', 'improve'].includes(s.key) && s.state === 'pending') s.state = 'skipped'; });
             renderProgress();
         }
 
@@ -7034,8 +8064,11 @@ async function runFindPlan() {
         // A run a newer one cancelled leaves the screen to it.
         if (runId !== planRunId) return;
         if (requestedSetup && requestedSetup !== selectedAniimoSetup()) return;
+        planResultsDeferred = false;
+        pendingPlanScroll = false;
         discardRoutePreview();
         if (progress) {
+            progress.failed = true;
             progress.steps.forEach(s => { if (s.state === 'running') s.state = 'fail'; else if (s.state === 'pending') s.state = 'skipped'; });
             renderProgress();
         }
@@ -7045,7 +8078,7 @@ async function runFindPlan() {
         showError(`Plan calculation failed: ${error.message}`);
     } finally {
         if (mainSolve?.runId === runId) mainSolve = null;
-        if (runId === planRunId && pendingPreviewLayout !== layoutRunId && !layoutWorker && !setupSolve) resetPlanButton();
+        if (runId === planRunId && !planResultsDeferred && pendingPreviewLayout !== layoutRunId && !layoutWorker && !setupSolve) resetPlanButton();
     }
 }
 
@@ -7067,6 +8100,8 @@ function resetPlanButton() {
 // would be shown under the new one's names). Bumping `planRunId` makes a run in flight drop its
 // results when they land.
 function clearPlanResults() {
+    planResultsDeferred = false;
+    pendingPlanScroll = false;
     discardRoutePreview();
     planRunId++;
     plansBySetup = {};
@@ -7415,7 +8450,6 @@ async function initApp() {
     initFacilityTiers(savedData);
     renderFacilityCards();
     populateHomeLevels();
-    populateLevelUpTargets();
     initSeasonSelect();
     loadInputsFromStorage(savedData);
     attachAutoSave();
@@ -7434,6 +8468,9 @@ async function initApp() {
     attachRosterHandlers();
     attachLayoutHandlers();
     attachPriorityHandlers();
+    window.addEventListener('hashchange', () => {
+        if (hasShareHash()) window.location.reload();
+    });
     if (isSimpleMode()) fillBuildingInputs(selectedHomeLevel());
     refreshFacilityLevels();
     renderBuildingSettings();
@@ -7441,13 +8478,26 @@ async function initApp() {
     showAniimoSetup();
     initWasm();
 
-    document.getElementById('optimize-btn').addEventListener('click', () => wasmLoadFailed ? initWasm() : runFindPlan());
+    document.getElementById('optimize-btn').addEventListener('click', () => wasmLoadFailed ? initWasm() : requestFindPlan());
     document.getElementById('cancel-solve-btn')?.addEventListener('click', cancelActiveSolve);
-    document.getElementById('recalculate-stale-btn')?.addEventListener('click', runFindPlan);
+    document.getElementById('recalculate-stale-btn')?.addEventListener('click', requestFindPlan);
+    document.getElementById('confirm-custom-buildings-keep')?.addEventListener('click', () => {
+        document.getElementById('confirm-custom-buildings-dialog')?.close();
+        runFindPlan();
+    });
+    document.getElementById('confirm-custom-buildings-reset')?.addEventListener('click', () => {
+        document.getElementById('confirm-custom-buildings-dialog')?.close();
+        resetBuildingsToRvDefaults();
+        runFindPlan();
+    });
     document.getElementById('clear-saved-btn').addEventListener('click', clearSavedInputs);
     document.getElementById('confirm-clear-accept')?.addEventListener('click', () => {
         document.getElementById('confirm-clear-dialog')?.close();
         performClearSavedInputs();
+    });
+    document.getElementById('roster-swap-apply')?.addEventListener('click', () => {
+        document.getElementById('roster-swap-dialog')?.close();
+        applyPendingRosterSwap();
     });
     document.getElementById('share-config-btn').addEventListener('click', shareCurrentConfig);
     document.getElementById('share-config-copy')?.addEventListener('click', async () => {
@@ -7517,8 +8567,8 @@ async function initApp() {
         rateUnitChosen = true;
         updateRateUnitDisplays();
     });
-    ['aniimo-best', 'aniimo-minimum', 'aniimo-custom'].forEach(id =>
-        document.getElementById(id).addEventListener('change', () => {
+    ['aniimo-best', 'aniimo-custom', 'aniimo-best-personalities'].forEach(id =>
+        document.getElementById(id)?.addEventListener('change', () => {
             saveInputsToStorage();
             showAniimoSetup();
         }));
@@ -7526,7 +8576,7 @@ async function initApp() {
         aniimoExpansionChosen = true;
         setAniimoExpanded(document.getElementById('aniimo-body').hidden);
     });
-    // Best's level buttons are named `level-<ability>`; the roster editor handles its own.
+    // Any Aniimo's level buttons are named `level-<ability>`; the roster editor handles its own.
     document.getElementById('ability-level-settings').addEventListener('change', event => {
         const { name, value, checked } = event.target;
         const unheardOf = event.target.dataset?.confirm;
@@ -7544,6 +8594,24 @@ async function initApp() {
         } else {
             return;
         }
+        renderAbilityLevels();
+        updateTeamSummary();
+        saveInputsToStorage();
+        switchAniimoSetup();
+    });
+    document.getElementById('ability-level-presets')?.addEventListener('click', event => {
+        const button = event.target.closest('[data-ability-preset]');
+        if (!button) return;
+        const preset = button.dataset.abilityPreset;
+        if (preset === 'max') {
+            aniimoLevels = {};
+        } else {
+            const level = Number(preset);
+            if (!Number.isInteger(level) || level < 1 || level > 4) return;
+            levelledAbilities().forEach(ability => { aniimoLevels[ability] = level; });
+        }
+        renderAbilityLevels();
+        updateTeamSummary();
         saveInputsToStorage();
         switchAniimoSetup();
     });
@@ -7564,7 +8632,7 @@ async function initApp() {
         if (input.closest('#facilities-grid, #planner-edit-quests, #roster-config') || input.id === 'skip-input') return;
         input.addEventListener('keypress', (e) => {
             if (e.key === 'Enter') {
-                runFindPlan();
+                requestFindPlan();
             }
         });
     });

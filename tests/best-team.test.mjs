@@ -1,7 +1,7 @@
 import {productionTeamJobs} from '../web/production-team-jobs.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { placeBestJobs, recommendBestTeam, pickCatalogEntry, isPrismanaEntry } from '../web/best-team.js';
+import { placeBestJobs, recommendBestTeam, pickCatalogEntry, isPrismanaEntry, isLegendaryEntry, shiftImportantTraits, redistributeTeamHauling } from '../web/best-team.js';
 import catalog from '../web/aniimo-catalog.json' with { type: 'json' };
 import { TASK_SWITCHING } from '../web/task-switching.js';
 
@@ -171,18 +171,23 @@ test('a full-day lumber bench and a bench that changes recipes keep distinct ope
     }
 });
 
-test('pickCatalogEntry and bestForm avoid rare Prismana forms when normal forms tie', () => {
-    for (const [ability, level] of [['Fire', 3], ['Dark', 3], ['Light', 3], ['Grass', 4]]) {
-        const picked = pickCatalogEntry(catalog.entries, ability, level);
+test('pickCatalogEntry and bestForm avoid rare Prismana and Legendary forms when normal forms tie', () => {
+    for (const [ability, level, family] of [['Fire', 3, null], ['Dark', 3, null], ['Light', 3, null], ['Grass', 3, null], ['Leisure', 3, '1021'], ['Leisure', 3, '1023']]) {
+        const picked = pickCatalogEntry(catalog.entries, ability, level, family);
         assert.ok(picked, `${ability} ${level}`);
         assert.equal(isPrismanaEntry(picked), false, `expected non-Prismana for ${ability} ${level}, got ${picked.id}`);
+        assert.equal(isLegendaryEntry(picked), false, `expected non-Legendary for ${ability} ${level}, got ${picked.id}`);
         assert.equal(picked.abilities[ability], level);
     }
+    const grass4 = pickCatalogEntry(catalog.entries, 'Grass', 4);
+    assert.ok(grass4);
+    assert.equal(isPrismanaEntry(grass4), false, `expected non-Prismana for Grass 4, got ${grass4.id}`);
+    assert.equal(grass4.abilities.Grass, 4);
     const { shifts } = recommendBestTeam([
         { ability: 'Light', level: 3, label: 'Sunlamp', fixed: true, busy: 1 },
         { ability: 'Dark', level: 3, label: 'Dryer', busy: .5 },
     ]);
-    assert.ok(shifts.every(s => !isPrismanaEntry(s.entry)), `got Prismana: ${shifts.map(s => s.entry?.id)}`);
+    assert.ok(shifts.every(s => !isPrismanaEntry(s.entry) && !isLegendaryEntry(s.entry)), `got rare: ${shifts.map(s => s.entry?.id)}`);
 });
 
 test('multi-strategy packing preserves shared hauling instead of spawning an extra courier', () => {
@@ -193,4 +198,178 @@ test('multi-strategy packing preserves shared hauling instead of spawning an ext
     ], .3);
     assert.equal(shifts.length, 2);
     assert.ok(shifts.some(s => s.tasks.has('Hauling to Storage Units')));
+});
+
+test('mapped Best shifts explicitly show shared Hauling on Hauling-capable crop growers while conserving total hauling', () => {
+    const dispatch = [
+        { ability: 'Hauling', level: 1, point: [40, 0], returnFrom: [44, 0], rate: 0.1 },
+    ];
+    const { shifts } = recommendBestTeam([
+        { ability: 'Earth', level: 4, label: 'Reclaiming · Agave', growing: true, busy: .35, point: [0, 0], visitsPerShare: .05 },
+    ], .65, dispatch, { haulingLevel: 4 });
+    const grower = shifts.find(s => s.tasks.has('Reclaiming · Agave'));
+    const courier = shifts.find(s => !s.tasks.has('Reclaiming · Agave'));
+    assert.ok(grower && courier, 'expected dedicated courier alongside Hauling-capable grower');
+    assert.ok((grower.tasks.get('Hauling to Storage Units') || 0) > .15,
+        `expected grower to show explicit Hauling share, got ${grower.tasks.get('Hauling to Storage Units')}`);
+    assert.ok((courier.tasks.get('Hauling to Storage Units') || 0) < .65,
+        `expected dedicated courier Hauling share to decrease when shared, got ${courier.tasks.get('Hauling to Storage Units')}`);
+    const totalHaul = shifts.reduce((s, sh) => s + (sh.tasks.get('Hauling to Storage Units') || 0), 0);
+    assert.ok(Math.abs(totalHaul - .65) < 1e-6, `expected conserved hauling 0.65, got ${totalHaul}`);
+    assert.ok(shifts.every(s => s.busy <= 1 + 1e-6), 'no shift may exceed 100% busy');
+});
+
+test('workshop shift keeps a pure non-Hauling specialist when its spare time cannot save a dedicated courier', () => {
+    const dispatch = [
+        { ability: 'Hauling', level: 1, point: [20, 0], returnFrom: [24, 0], rate: 0.1 },
+    ];
+    const { shifts } = recommendBestTeam([
+        { ability: 'Fire', level: 4, label: 'Chimney Kiln', workstation: true, busy: .9164, point: [0, 0], visitsPerShare: .02 },
+    ], .6908, dispatch, { haulingLevel: 4 });
+    const kiln = shifts.find(s => s.tasks.has('Chimney Kiln'));
+    assert.ok(kiln);
+    assert.equal(kiln.entry?.id, 'sparkelf-prismana', `expected pure Fire 4 Sparkelf, got ${kiln.entry?.id}`);
+    assert.equal(kiln.abilities.Hauling, undefined);
+    assert.equal(kiln.tasks.get('Hauling to Storage Units'), undefined);
+    assert.equal(kiln.tasks.get(TASK_SWITCHING), undefined);
+    assert.ok(Math.abs(kiln.busy - .9164) < 1e-9);
+});
+
+test('shiftImportantTraits propagates required open-workstation traits to peer mobile workers without touching fixed posts or opposing requirements', () => {
+    const plan = {
+        coin_items: [
+            { facility: 'Chimney Kiln', item_name: 'coarse_sifted_ore', status: 'producing', facility_count: 1, busy_units: 0.5519 },
+            { facility: 'Simmering Pot', item_name: 'malt_sugar', status: 'producing', facility_count: 1, busy_units: 0.175 },
+            { facility: 'Blazing Stove', item_name: 'strawberry_candy', status: 'producing', facility_count: 1, busy_units: 0.35 },
+        ],
+    };
+    const scorch1 = {
+        busy: 0.9267,
+        abilities: { Fire: 4, Hauling: 4 },
+        personalities: new Set(['Practical', 'Tenacious']),
+        allocations: [
+            { facility: 'Chimney Kiln', ability: 'Fire', busy: 0.5519, personality: 'Practical' },
+            { facility: 'Simmering Pot', ability: 'Fire', busy: 0.175, personality: 'Tenacious' },
+        ],
+    };
+    const scorch2 = {
+        busy: 0.5773,
+        abilities: { Fire: 4, Hauling: 4 },
+        personalities: new Set(['Nimble']),
+        allocations: [
+            { facility: 'Blazing Stove', ability: 'Fire', busy: 0.35, personality: 'Nimble' },
+        ],
+    };
+    const furnace = {
+        busy: 1.0,
+        abilities: { Fire: 1, Artisanship: 1 },
+        personalities: new Set(),
+        allocations: [
+            { facility: 'Heat Furnace', ability: 'Fire', busy: 1.0, fixed: true },
+        ],
+    };
+    const traits = shiftImportantTraits([scorch1, scorch2, furnace], plan);
+    assert.deepEqual(traits[0], ['Practical'], 'Scorchhowl #1 needs Practical for Chimney Kiln');
+    assert.deepEqual(traits[1], ['Practical'], 'peer mobile Scorchhowl #2 also needs Practical since it can pick up Chimney Kiln');
+    assert.deepEqual(traits[2], [], 'fixed Heat Furnace worker cannot roam to Chimney Kiln');
+
+    // If the peer's own workstation genuinely requires the opposing trait (Nimble on a 90%-loaded
+    // Blazing Stove), it must keep Nimble rather than getting an impossible Practical+Nimble pair.
+    const tightPlan = {
+        coin_items: [
+            { facility: 'Chimney Kiln', item_name: 'coarse_sifted_ore', status: 'producing', facility_count: 1, busy_units: 0.5519 },
+            { facility: 'Blazing Stove', item_name: 'strawberry_candy', status: 'producing', facility_count: 1, busy_units: 0.9 },
+        ],
+    };
+    const tightTraits = shiftImportantTraits([scorch1, scorch2], tightPlan);
+    assert.deepEqual(tightTraits[0], ['Practical']);
+    assert.deepEqual(tightTraits[1], ['Nimble']);
+
+    // Roster mode (checkAllocPersonality: false): a mobile Fire courier suggested alongside a
+    // bottlenecked Chimney Kiln inherits Practical, while a fixed Heat Furnace copy does not.
+    const rosterPlan = {
+        coin_items: [
+            { facility: 'Chimney Kiln', item_name: 'coarse_sifted_ore', status: 'producing', facility_count: 1, busy_units: 0.99 },
+        ],
+    };
+    const rosterTraits = shiftImportantTraits([
+        { busy: 0.25, abilities: { Fire: 3 }, personalities: ['Practical'], allocations: [{ facility: 'Chimney Kiln', busy: 0.25 }] },
+        { busy: 0.4, abilities: { Fire: 3, Hauling: 3 }, personalities: [], allocations: [] },
+        { busy: 1.0, abilities: { Fire: 3 }, personalities: ['Practical'], allocations: [{ facility: 'Heat Furnace', busy: 1.0 }] },
+    ], rosterPlan, { checkAllocPersonality: false });
+    assert.deepEqual(rosterTraits[0], ['Practical']);
+    assert.deepEqual(rosterTraits[1], ['Practical']);
+    assert.deepEqual(rosterTraits[2], []);
+
+    // Walking duration does not count toward traitBusy (personalities do not speed up walking),
+    // and Perfumery shifts intentionally pinned to personality: null do not inherit Instinctive.
+    const walkingPlan = {
+        coin_items: [
+            { facility: 'Chimney Kiln', item_name: 'coarse_sifted_ore', status: 'producing', facility_count: 1, busy_units: 0.4 },
+            { facility: 'Phonolfactory Table', item_name: 'rose_incense', status: 'producing', facility_count: 1, busy_units: 0.9 },
+        ],
+    };
+    const walkOnly = {
+        busy: 0.92,
+        abilities: { Fire: 4 },
+        personalities: new Set(['Practical']),
+        allocations: [
+            { facility: 'Chimney Kiln', ability: 'Fire', busy: 0.5, walking: 0.45, personality: 'Practical' },
+        ],
+    };
+    const fastPerfumer = {
+        busy: 0.9,
+        abilities: { Perfumery: 3 },
+        personalities: new Set(['Instinctive']),
+        allocations: [
+            { facility: 'Phonolfactory Table', ability: 'Perfumery', busy: 0.9, personality: 'Instinctive' },
+        ],
+    };
+    const slowPerfumer = {
+        busy: 0.4,
+        abilities: { Perfumery: 1 },
+        personalities: new Set(),
+        allocations: [
+            { facility: 'Phonolfactory Table', ability: 'Perfumery', busy: 0.4, personality: null },
+        ],
+    };
+    const walkTraits = shiftImportantTraits([walkOnly, fastPerfumer, slowPerfumer], walkingPlan);
+    assert.deepEqual(walkTraits[0], [], 'walking time must not inflate traitBusy over 99%');
+    assert.deepEqual(walkTraits[1], ['Instinctive']);
+    assert.deepEqual(walkTraits[2], [], 'explicitly non-Instinctive Perfumery shift must not inherit Instinctive');
+});
+
+test('redistributeTeamHauling caps TASK_SWITCHING so phaseBusy never exceeds 1 when haul profile has zero/low phases', () => {
+    const shifts = [
+        {
+            busy: 0.45,
+            phaseBusy: [0.95, 0.05],
+            abilities: { Fire: 4, Hauling: 4 },
+            family: null,
+            tasks: new Map([['Chimney Kiln', 0.45], ['Hauling to Storage Units', 0.05]]),
+            allocations: [
+                { ability: 'Fire', busy: 0.45, point: [0, 0], visitsPerShare: 10 },
+                { ability: 'Hauling', busy: 0.05 },
+            ],
+        },
+        {
+            busy: 0.1,
+            phaseBusy: [0.1, 0.1],
+            abilities: { Hauling: 4 },
+            family: null,
+            tasks: new Map([['Hauling to Storage Units', 0.1]]),
+            allocations: [{ ability: 'Hauling', busy: 0.1 }],
+        },
+    ];
+    const dispatch = [
+        { ability: 'Fire', level: 1, point: [40, 40], rate: 0.5 },
+        { ability: 'Hauling', level: 1, point: [40, 40], rate: 0.5 },
+    ];
+    redistributeTeamHauling(shifts, dispatch, {
+        ability: 'Hauling', level: 4, label: 'Hauling to Storage Units', profile: [0, 2],
+    }, 2);
+    for (const s of shifts) {
+        assert.ok(s.busy <= 1 + 1e-6, `shift.busy ${s.busy} must stay <= 1`);
+        for (const p of s.phaseBusy) assert.ok(p <= 1 + 1e-6, `phaseBusy ${p} must stay <= 1`);
+    }
 });

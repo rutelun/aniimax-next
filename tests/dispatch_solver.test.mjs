@@ -79,9 +79,16 @@ test('invalid recipients are ignored and remaining eligible shares are normalize
     const baseline=solve(input()).result.ObjectiveValue;
     data.roster.dispatch['Woodworking Bench|rough_lumber|Production']=[{member:99,share:1,travel_seconds:0}];
     assert.ok(Math.abs(solve(data).result.ObjectiveValue-baseline)<1e-6,'an all-invalid policy falls back without dropping production');
-    data.roster.members[1].abilities.Artisanship=1;
+    data.roster.members[1].abilities.Artisanship=0;
     data.roster.dispatch['Woodworking Bench|rough_lumber|Production']=[{member:1,share:1,travel_seconds:0}];
-    assert.ok(solve(data).report.coin_items.filter(r=>r.status==='producing').every(r=>r.crew===0));
+    assert.ok(solve(data).report.coin_items.filter(r=>r.status==='producing').every(r=>r.crew===0),
+        'a worker lacking the ability is ignored and falls back to the eligible operator');
+    data.roster.members[1].abilities.Artisanship=1;
+    const underLevel=solve(data);
+    assert.ok(underLevel.report.roster_routes.length>0 && underLevel.report.roster_routes.every(r=>r.member===1),
+        'a level-1 Artisanship worker can run a level-2 processor at reduced efficiency');
+    assert.ok(underLevel.result.ObjectiveValue < baseline,
+        'below-level processor work runs slower than a higher-level operator');
 });
 test('hauling shares conserve batches and full policy cost replaces the fallback route',()=>{
     const data=input();

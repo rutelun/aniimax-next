@@ -576,3 +576,608 @@ test('solveDraftShift accepts verified shift within solver tolerance without fal
     assert.deepEqual(phases, ['count', 'work', 'verified']);
     assert.equal(result.values[1], 1);
 });
+
+test('compactMeasuredTeam retires redundant field workers into Unassigned and tightens upper_bound beyond LP relaxation',
+    {skip:!fs.existsSync(wasm)}, async()=>{
+    const pkg=await import('../web/pkg/aniimax.js');
+    pkg.initSync({module:fs.readFileSync(wasm)});
+    const highs=await highsModule({wasmBinary:fs.readFileSync(new URL('../web/vendor/highs/highs.wasm',import.meta.url)),
+        print(){},printErr(){}});
+    const {buildReactiveDispatch,measuredDispatchWork}=await import('../web/reactive-dispatch.js');
+    const {cropPeakInput,selectCropPeakTeam}=await import('../web/crop-peaks.js');
+    const {priorityCeiling}=await import('../web/priority-ceilings.js');
+    const {productionObjective}=await import('../web/priority-search.js');
+    const recipes=JSON.parse(pkg.get_all_items()).map(r=>({...r,ingredients:r.raw_materials}));
+    const crop='wheat', facility='Farmland';
+    const wheat=recipes.find(r=>r.facility===facility && r.name===crop);
+    assert.ok(wheat?.jobs?.length,'wheat has plot jobs');
+    const reqAbilities=Object.fromEntries(wheat.jobs.map(([,a,l])=>[a,l+1]));
+    const sharedJob=wheat.jobs.find(([name])=>name==='Watering') || wheat.jobs[0];
+    const members=[
+        {count:1,abilities:{...reqAbilities,Hauling:3},personalities:[]},
+        {count:1,abilities:{[sharedJob[1]]:sharedJob[2]},personalities:[]},
+    ];
+    const dispatch={
+        ...Object.fromEntries([...new Map(wheat.jobs.map(([,a])=>[a,a])).values()].map(a=>[
+            `${facility}|${crop}|${a}`,
+            a===sharedJob[1]
+                ? [{member:0,share:.5,travel_seconds:0},{member:1,share:.5,travel_seconds:0}]
+                : [{member:0,share:1,travel_seconds:0}],
+        ])),
+        [`${facility}|${crop}|Hauling`]:[{member:0,share:1,travel_seconds:0}],
+    };
+    const input={
+        currency:'coins',always_running:true,always_running_recipes:[crop],restrict_to_checked_recipes:true,
+        exclude:recipes.map(r=>r.name).filter(n=>n!==crop),
+        fixed_homeland:{groups:[{facility,count:2,level:1,lit:false,powered:false}],climate:{},generators:0},
+        aniimo:'roster',priorities:['coins'],
+        roster:{members,environment:{},residents:[],dispatch,movement_seconds:0},
+    };
+    const payload=JSON.stringify(input);
+    const model=JSON.parse(pkg.exact_problem(payload,'{}'));
+    const sol=highs.solve(model.lp);
+    assert.equal(sol.Status,'Optimal');
+    const values=model.variable_keys.map((_,v)=>sol.Columns['x'+v]?.Primal??0);
+    const plan=JSON.parse(pkg.exact_plan(payload,'{}',JSON.stringify({values,proven:true,bound:sol.ObjectiveValue,verify_only:true})));
+    assert.equal(plan.success,true,plan.error);
+    assert.equal((plan.assumed_aniimo || []).length,0,'owned roster covers all wheat jobs');
+    const sites=Array.from({length:2},(_,i)=>({facility,crop,x:i*4,y:0,w:2,h:2,cycle:plan.coin_items.find(c=>c.item_name===crop)?.cycle_time||60,batchWeight:30}));
+    const layout={storages:[{x:10,y:0,w:2,h:2}],pieces:sites.map(s=>({members:[s]}))};
+    const m0=measuredDispatchWork(plan,dispatch,recipes);
+    const context={layout,recipes,members,busy:plan.roster_workload,permanent:[0,0],routes:plan.roster_routes};
+    const peaks=selectCropPeakTeam(cropPeakInput({...context,delivery:m0.delivery,limit:2}));
+    assert.deepEqual(peaks.counts,[1,1],'both field workers start deployed');
+    Object.assign(plan,{
+        continuous_production_checked:true,continuous_checked_recipes:[crop],
+        comparison_seed:{keys:model.variable_keys,values},
+        comparison_goals:{floors:[],currency:'coins'},
+        continuous_upper_bounds:[[JSON.stringify(['coins',{floors:[]}]),plan.rate_per_second]],
+        crop_peaks:peaks,reactive_dispatch:dispatch,roster_dispatch:dispatch,delivery_assignments:m0.delivery,
+    });
+    const after=compactMeasuredTeam(pkg,highs,{input,plan,context,limit:2});
+    assert.ok(after,'retires the redundant field worker automatically');
+    assert.deepEqual(after.crop_peaks.counts,[1,0]);
+    assert.ok(Math.abs(after.rate_per_second-plan.rate_per_second)<1e-9);
+    assert.ok(after.upper_bound<=after.rate_per_second*1.001+1e-7,'keeps upper bound tight within 0.1%');
+    // Verify app.js fixed-point validation keeps retired worker unassigned under previous dispatch.
+    const projected=buildReactiveDispatch({...context,busy:after.roster_workload,routes:after.roster_routes,previous:after.roster_dispatch});
+    const charged=measuredDispatchWork(after,projected,recipes);
+    assert.ok(charged.walking.every(([,d])=>Math.abs(d)<1e-7));
+    assert.ok(after.roster_routes.every(r=>r.member!==1 || !(r.job_rate>0)));
+
+    // Now test LP relaxation tightening: unlock a higher-value Farmland crop (rice) while holding a
+    // level_up wheat pace on 1 Farmland plot so LP relaxation splits the plot (>1% gap), while integer
+    // always_running site exclusion keeps wheat exclusive and tightens upper_bound to <=0.1%.
+    const otherCrop=recipes.find(r=>r.facility===facility && r.name==='rice');
+    assert.ok(otherCrop,'finds higher-value Farmland crop');
+    const allAbilities=Object.fromEntries([...wheat.jobs,...(otherCrop.jobs||[])].map(([,a,l])=>[a,Math.max(reqAbilities[a]||0,l+1)]));
+    const members2=[
+        {count:1,abilities:{...allAbilities,Hauling:3},personalities:[]},
+        {count:1,abilities:{[sharedJob[1]]:sharedJob[2]},personalities:[]},
+    ];
+    const pace=0.00001; // 0.001 wheat/s = 3.6% of 1 Farmland plot
+    const input2={
+        currency:'coins',always_running:true,always_running_recipes:[crop],restrict_to_checked_recipes:true,
+        exclude:recipes.map(r=>r.name).filter(n=>n!==crop && n!==otherCrop.name),
+        level_up:{cost:[[crop,100]],stock:[]},
+        fixed_homeland:{groups:[{facility,count:1,level:3,lit:false,powered:false}],climate:{},generators:0},
+        aniimo:'roster',priorities:['level_up','coins'],
+        roster:{members:members2,environment:{},residents:[],dispatch,movement_seconds:0},
+    };
+    const stage2=JSON.stringify({pace,floors:[]});
+    const model2=JSON.parse(pkg.exact_problem(JSON.stringify(input2),stage2));
+    const sol2=highs.solve(model2.lp);
+    assert.equal(sol2.Status,'Optimal');
+    const values2=model2.variable_keys.map((_,v)=>sol2.Columns['x'+v]?.Primal??0);
+    const plan2=JSON.parse(pkg.exact_plan(JSON.stringify(input2),stage2,JSON.stringify({values:values2,proven:true,bound:sol2.ObjectiveValue,verify_only:true})));
+    assert.equal(plan2.success,true,plan2.error);
+    const sites2=[{facility,crop,x:0,y:0,w:2,h:2,cycle:plan2.coin_items.find(c=>c.item_name===crop)?.cycle_time||60,batchWeight:30}];
+    const layout2={storages:[{x:10,y:0,w:2,h:2}],pieces:[{members:sites2}]};
+    const m2=measuredDispatchWork(plan2,dispatch,recipes);
+    const ctx2={layout:layout2,recipes,members:members2,busy:plan2.roster_workload,permanent:[0,0],routes:plan2.roster_routes};
+    const peaks2=selectCropPeakTeam(cropPeakInput({...ctx2,delivery:m2.delivery,limit:2}));
+    Object.assign(plan2,{
+        continuous_production_checked:true,continuous_checked_recipes:[crop],
+        comparison_seed:{keys:model2.variable_keys,values:values2},
+        comparison_goals:{pace,floors:[],currency:'coins'},
+        continuous_upper_bounds:[
+            [JSON.stringify(['level_up',{floors:[]}]),pace],
+            [JSON.stringify(['coins',{pace,floors:[]}]),plan2.rate_per_second],
+        ],
+        crop_peaks:peaks2,reactive_dispatch:dispatch,roster_dispatch:dispatch,delivery_assignments:m2.delivery,
+    });
+    const after2=compactMeasuredTeam(pkg,highs,{input:input2,plan:plan2,context:ctx2,limit:2});
+    assert.ok(after2,'compacts team with level_up pace');
+    const relaxedModel=productionObjective(JSON.parse(pkg.exact_priority_problem(
+        JSON.stringify({...input2,always_running_recipes:[],restrict_to_checked_recipes:false,roster:{...input2.roster,dispatch:after2.roster_dispatch}}),
+        stage2,'coins')));
+    const lpCeiling=priorityCeiling(highs,relaxedModel,'coins');
+    assert.ok(lpCeiling>after2.rate_per_second*1.01,'pure LP relaxation has >1% gap on shared Farmland');
+    assert.ok(after2.upper_bound<=after2.rate_per_second*1.001+1e-7,
+        `tightens compacted upper_bound (${after2.upper_bound}) from LP (${lpCeiling}) down to <=0.1% of ${after2.rate_per_second}`);
+
+    // Also verify compactMeasuredTeam works when comparison_seed came from compact_dispatch + relax_pair_coverage
+    // (like tryPriorityPlan on overlapping-climate seasonal configs), where pair_relax:* replaces exact pair:* keys.
+    const compactPayload=JSON.stringify({...input,compact_dispatch:true,relax_pair_coverage:true});
+    const compactModel=JSON.parse(pkg.exact_problem(compactPayload,'{}'));
+    const compactSol=highs.solve(compactModel.lp);
+    assert.equal(compactSol.Status,'Optimal');
+    const compactVals=compactModel.variable_keys.map((_,v)=>compactSol.Columns['x'+v]?.Primal??0);
+    const compactPlan=JSON.parse(pkg.exact_plan(compactPayload,'{}',JSON.stringify({values:compactVals,proven:true,bound:compactSol.ObjectiveValue,verify_only:true})));
+    assert.equal(compactPlan.success,true,compactPlan.error);
+    const syntheticSeed={keys:[...compactModel.variable_keys,'pair_relax:synthetic'],values:[...compactVals,0]};
+    Object.assign(compactPlan,{
+        continuous_production_checked:true,continuous_checked_recipes:[crop],
+        comparison_seed:syntheticSeed,
+        comparison_goals:{floors:[],currency:'coins'},
+        continuous_upper_bounds:[[JSON.stringify(['coins',{floors:[]}]),compactPlan.rate_per_second]],
+        crop_peaks:peaks,reactive_dispatch:dispatch,roster_dispatch:dispatch,delivery_assignments:m0.delivery,
+    });
+    const afterCompact=compactMeasuredTeam(pkg,highs,{input,plan:compactPlan,context,limit:2});
+    assert.ok(afterCompact,'compacts team when seed comes from compact_dispatch + relax_pair_coverage');
+    assert.deepEqual(afterCompact.crop_peaks.counts,[1,0]);
+});
+
+test('refineElectricStaffing retries gathering E-mode shift with presolve=off when presolve=on stalls on warm', async () => {
+    const { refineElectricStaffing } = await import('../web/electric-staffing.js');
+    // Synthetic model with 16+ non-extra integers, a gathering recipe (`quartz_ore`) with manual + E-mode
+    // variants, and a non-gathering workshop held fixed in `solveGatheringShift`.
+    // Mock `solve` simulates HiGHS presolve='on' falsely returning `warm` as Optimal on the gathering sub-MIP,
+    // while `presolve='off'` switches `quartz_ore` to E-mode and drops 2 miners to 0.
+    const fillerCount = 16;
+    const keys = [
+        'rate:quartz_ore__byowned:0#0', 'units:quartz_ore__byowned:0#0',
+        'rate:quartz_ore__electric5#0', 'units:quartz_ore__electric5#0',
+        'generators#0', 'staff:Crackle Generator:owned:1#0',
+        ...Array.from({ length: fillerCount }, (_, i) => `units:bread__byowned:2#${i}`),
+    ];
+    const extraVars = [];
+    for (let i = 0; i < fillerCount; i++) extraVars.push(` x${6 + i}`);
+    const lp = `Maximize\n obj: + 1 x0\nSubject To\n c0: + 1 x0 <= 10\nBounds\n`
+        + keys.map((_, i) => ` 0 <= x${i} <= 10`).join('\n')
+        + `\nGeneral\n x1\n x3\n x4\n x5\n${extraVars.join('\n')}\nEnd\n`;
+    const problem = {
+        lp,
+        variables: keys.length,
+        variable_keys: keys,
+        primary_objective: [[0, 1], [2, 1]],
+        recipe_variables: [[0, 'quartz_ore'], [2, 'quartz_ore']],
+        recipe_options: [
+            [0, 'quartz_ore', 'Mine', true, false, 1500],
+            [2, 'quartz_ore', 'Mine', true, true, 1500],
+        ],
+        staffing_pools: [
+            { work: [[0, 1500]], anchors: [], crop: [], reserve: false, active: null },
+            { work: [[5, 1]], anchors: [5], crop: [], reserve: false, active: null },
+            { work: [], anchors: [], crop: [], reserve: false, active: null },
+        ],
+        staffing_groups: [],
+    };
+    const orig = [0.002, 3, 0, 0, 1, 1, ...Array(fillerCount).fill(1)];
+    const switched = [0, 0, 0.002, 3, 1, 1, ...Array(fillerCount).fill(1)];
+    const calls = [];
+    const mockSolve = async (m, opts, _msg, warm) => {
+        calls.push({ presolve: opts?.presolve ?? 'on', hasHold: m.lp.includes('draft_gath_hold_') });
+        const padSwitched = () => [...switched, 0, 1];
+        if (m.lp.includes('draft_gath_hold_')) {
+            if (opts?.presolve === 'off') {
+                const v = padSwitched();
+                return { values: v, objective: m.primary_objective.reduce((s, [i, c]) => s + c * v[i], 0), proven: true };
+            }
+            const v = warm ? [...warm] : [...orig, 3, 1];
+            return { values: v, objective: m.primary_objective.reduce((s, [i, c]) => s + c * v[i], 0), proven: true };
+        }
+        // Full non-draft solve returns warm unimproved (simulating presolve='on' stall on full model too)
+        const v = warm ? [...warm] : [...orig, 3, 1];
+        return { values: v, objective: m.primary_objective.reduce((s, [i, c]) => s + c * v[i], 0), proven: true };
+    };
+    const input = {
+        always_running: true,
+        map_dispatch_pending: false,
+        roster: {
+            dispatch: { 'Mine|quartz_ore': [{ member: 0, share: 1 }] },
+            members: [
+                { count: 6, abilities: { Earth: 3 }, personalities: ['Playful'], suggested: true },
+                { count: 1, abilities: { Lightning: 3 }, personalities: [] },
+                { count: 1, abilities: { Fire: 3 }, personalities: [] },
+            ],
+        },
+    };
+    const res = await refineElectricStaffing(problem, { values: orig, proven: true }, mockSolve, { input });
+    assert.ok(calls.some(c => c.hasHold && c.presolve === 'off'), 'retried gathering sub-MIP with presolve=off');
+    assert.equal(res.values[3], 3, 'switched all 3 quartz_ore Mines to E-mode');
+    assert.equal(res.values[1], 0, 'dropped all 3 manual miners');
+});
+
+test('refineElectricStaffing polishes unpolished 1e-8 MIP residuals before strict native verification', async () => {
+    const highs = await highsModule({ wasmBinary: fs.readFileSync(new URL('../web/vendor/highs/highs.wasm', import.meta.url)), print() {}, printErr() {} });
+    // Gathering Mine with 1500.0000000000002 cycle coefficient: manual vs E-mode.
+    // A draft MIP with default 1e-7 tolerance can return rate slightly off by ~1e-8
+    // from units / 1500.0000000000002, which fails strict 1e-9 native verification unless polished.
+    const keys = [
+        'rate:silver_ore__byowned:0#0', 'units:silver_ore__byowned:0#0',
+        'rate:silver_ore__electric7#0', 'units:silver_ore__electric7#0',
+        'generators#0', 'staff:Crackle Generator:1',
+    ];
+    const cycle = 1800 / 1.2; // 1500.0000000000002
+    const lp = [
+        'Maximize',
+        ' obj: + 1 x0 + 1 x2',
+        'Subject To',
+        ` c_m: + ${cycle} x0 - 1 x1 = 0`,
+        ` c_e: + ${cycle} x2 - 1 x3 = 0`,
+        ' c_cap: + 1 x1 + 1 x3 <= 5',
+        ' c_pow: + 252 x3 - 1500 x4 <= 0',
+        ' c_gen: + 1 x5 - 1 x4 = 0',
+        'Bounds',
+        ' x0 >= 0',
+        ' 0 <= x1 <= 5',
+        ' x2 >= 0',
+        ' 0 <= x3 <= 5',
+        ' 0 <= x4 <= 2',
+        ' 0 <= x5 <= 2',
+        'General',
+        ' x1',
+        ' x3',
+        ' x4',
+        ' x5',
+        'End',
+    ].join('\n');
+    const problem = {
+        variable_keys: keys,
+        variables: keys.length,
+        lp,
+        primary_objective: [[0, 1], [2, 1]],
+        recipe_options: [
+            [0, 'silver_ore', 'Mine', true, false, cycle],
+            [2, 'silver_ore', 'Mine', true, true, cycle],
+        ],
+        recipe_variables: [
+            [0, 'silver_ore'], [1, 'silver_ore'],
+            [2, 'silver_ore'], [3, 'silver_ore'],
+        ],
+        staffing_pools: [
+            { work: [[0, cycle]], anchors: [], crop: [], reserve: true, active: null },
+            { work: [[5, 1]], anchors: [5], crop: [], reserve: false, active: null },
+        ],
+    };
+    const exactRate = 5 / cycle;
+    const orig = [exactRate, 5, 0, 0, 1, 1];
+    // Simulate a MIP returning 1e-8 residual on c_e (`cycle * x2 - x3 = -1e-8`),
+    // which would fail strict 1e-9 native verification without polishSolution.
+    const noisySwitched = [0, 0, (5 - 1e-8) / cycle, 5, 1, 1];
+    const mockSolve = async (m, _opts, _msg, warm) => {
+        const v = [...noisySwitched, ...Array(m.variables - noisySwitched.length).fill(0)];
+        // active counts for pool 0 = 0, pool 1 = 1
+        if (m.variables >= 8) { v[6] = 0; v[7] = 1; }
+        const obj = m.primary_objective.reduce((s, [i, c]) => s + c * v[i], 0);
+        return { values: v, objective: obj, proven: true };
+    };
+    const strictReport = vals => {
+        const residM = Math.abs(cycle * vals[0] - Math.round(vals[1]));
+        const residE = Math.abs(cycle * vals[2] - Math.round(vals[3]));
+        if (residM > 1e-9 || residE > 1e-9) return { success: false, error: 'violated 1e-9 check' };
+        return {
+            success: true,
+            rate_per_second: vals[0] + vals[2],
+            priorities: [],
+            coin_items: [],
+            income_streams: [],
+        };
+    };
+    const input = {
+        always_running: true,
+        map_dispatch_pending: true,
+        roster: {
+            dispatch: {},
+            members: [
+                { count: 6, abilities: { Earth: 3 }, personalities: ['Playful'], suggested: true },
+                { count: 1, abilities: { Lightning: 3 }, personalities: [] },
+            ],
+        },
+    };
+    // Without polish, noisySwitched fails strictReport:
+    assert.equal(strictReport(noisySwitched).success, false);
+    // With highs passed, refineElectricStaffing polishes the residual and passes strictReport:
+    const res = await refineElectricStaffing(problem, { values: orig, proven: true }, mockSolve, {
+        input, report: strictReport, highs,
+    });
+    assert.equal(Math.round(res.values[3]), 5, 'switched all 5 silver_ore Mines to E-mode after polishing');
+    assert.equal(Math.abs(res.values[1]), 0, 'dropped all 5 manual miners');
+    assert.equal(strictReport(res.values).success, true, 'polished values pass strict 1e-9 native check');
+});
+
+test('refineElectricStaffing post-pass switches a remaining manual Well onto spare watts even with coupled extra# flags', async () => {
+    const highs = await highsModule({
+        wasmBinary: fs.readFileSync(new URL('../web/vendor/highs/highs.wasm', import.meta.url)),
+        print() {}, printErr() {},
+    });
+    const cycle = 1800 / 1.2;
+    const keys = [
+        'rate:quick_fresh_water#0', 'units:quick_fresh_water#0',
+        'rate:quick_fresh_water__electric6#0', 'units:quick_fresh_water__electric6#0',
+        'rate:workshop_item#0', 'units:workshop_item#0',
+        'rate:workshop_item__electric6#0', 'units:workshop_item__electric6#0',
+        'generators#0', 'staff:Crackle Generator:owned:1#0', 'extra#0',
+    ];
+    // Pool 0 (Water 3, count=2) works 0.59 on fixed crop + 1.00 on manual Well (x0).
+    // Pool 1 (Lightning 3, count=1) runs 1 generator (x9=1, 1500W) — coupled with depleted flag extra#0 (x10).
+    // If workshop switches to E-mode (1000W), 500W remains spare, enough for Well E6 (216W) to save 1 Water worker.
+    const lp = [
+        'Maximize',
+        ' obj: + 1 x0 + 1 x2 + 1 x4 + 1 x6',
+        'Subject To',
+        ` c_wm: + ${cycle} x0 - 1 x1 = 0`,
+        ` c_we: + ${cycle} x2 - 1 x3 = 0`,
+        ' c_km: + 100 x4 - 1 x5 = 0',
+        ' c_ke: + 100 x6 - 1 x7 = 0',
+        ' c_pow: + 216 x3 + 1000 x7 - 1500 x8 <= 0',
+        ' c_gen: + 1 x9 - 1 x8 = 0',
+        ' c_dep_lo: - 1 x9 + 1 x10 <= 0',
+        ' c_dep_hi: + 1 x9 - 1 x10 <= 0',
+        'Bounds',
+        ' x0 >= 0', ' 0 <= x1 <= 1', ' x2 >= 0', ' 0 <= x3 <= 1',
+        ' x4 >= 0', ' 0 <= x5 <= 1', ' x6 >= 0', ' 0 <= x7 <= 1',
+        ' 0 <= x8 <= 1', ' 0 <= x9 <= 1', ' 0 <= x10 <= 1',
+        'General',
+        ' x1', ' x3', ' x5', ' x7', ' x8', ' x9', ' x10',
+        'End',
+    ].join('\n');
+    const problem = {
+        variable_keys: keys,
+        variables: keys.length,
+        lp,
+        primary_objective: [[0, 1], [2, 1], [4, 1], [6, 1]],
+        recipe_options: [
+            [0, 'quick_fresh_water', 'Well', true, false, cycle],
+            [2, 'quick_fresh_water', 'Well', true, true, cycle],
+            [4, 'workshop_item', 'Crafting Table', false, false, 100],
+            [6, 'workshop_item', 'Crafting Table', false, true, 100],
+        ],
+        recipe_variables: [
+            [0, 'quick_fresh_water'], [1, 'quick_fresh_water'],
+            [2, 'quick_fresh_water'], [3, 'quick_fresh_water'],
+            [4, 'workshop_item'], [5, 'workshop_item'],
+            [6, 'workshop_item'], [7, 'workshop_item'],
+        ],
+        staffing_pools: [
+            { work: [[0, cycle]], anchors: [], crop: [], reserve: true, active: null },
+            { work: [[9, 1]], anchors: [9], crop: [], reserve: false, active: null },
+            { work: [[4, 100]], anchors: [], crop: [], reserve: true, active: null },
+        ],
+    };
+    // Incumbent: 0 gens (extra#0=0), both Well and Workshop manual (2 reserve workers).
+    const orig = [1 / cycle, 1, 0, 0, 1 / 100, 1, 0, 0, 0, 0, 0];
+    // Simulate a replay solver that switches Workshop + turns on generator (1000/1500 W)
+    // but leaves Well manual (e.g., stopped at draftGap / node limit), while post-pass
+    // solveGatheringShift uses HiGHS with presolve='off' and frees coupled extra#0.
+    let gathCalls = 0;
+    const solve = async (m, opts) => {
+        if (m.lp.includes('draft_gath_hold_')) {
+            gathCalls++;
+            const r = highs.solve(m.lp, { presolve: opts.presolve ?? 'off', mip_rel_gap: 0 });
+            if (r.Status !== 'Optimal') return null;
+            const values = Array.from({ length: m.variables }, (_, i) => r.Columns['x' + i]?.Primal ?? 0);
+            return { values, objective: r.ObjectiveValue, proven: true };
+        }
+        // Main replay returns Workshop on E-mode + 1 generator, Well still manual.
+        const v = [1 / cycle, 1, 0, 0, 0, 0, 1 / 100, 1, 1, 1, 1, ...Array(m.variables - keys.length).fill(0)];
+        if (m.variables >= keys.length + 3) { v[keys.length] = 1; v[keys.length + 1] = 1; v[keys.length + 2] = 0; }
+        const obj = m.primary_objective.reduce((s, [i, c]) => s + c * v[i], 0);
+        return { values: v, objective: obj, proven: false };
+    };
+    const input = {
+        always_running: true,
+        roster: {
+            dispatch: {},
+            members: [
+                { count: 2, abilities: { Water: 3 }, personalities: ['Faithful'], suggested: true },
+                { count: 1, abilities: { Lightning: 3 }, personalities: [] },
+                { count: 1, abilities: { Artisanship: 3 }, personalities: [], suggested: true },
+            ],
+        },
+    };
+    const res = await refineElectricStaffing(problem, { values: orig, proven: true }, solve, { input, highs });
+    assert.ok(gathCalls >= 1, 'ran gathering shift pass');
+    assert.equal(Math.round(res.values[3]), 1, 'switched Well to E-mode using spare generator watts');
+    assert.equal(Math.round(res.values[7]), 1, 'kept Workshop on E-mode');
+    assert.equal(Math.round(res.values[8]), 1, 'turned on 1 generator with coupled extra#0 updated to 1');
+    assert.equal(Math.round(res.values[10]), 1, 'coupled depleted extra#0 freed and updated');
+});
+
+test('refineElectricStaffing fixes pair_relax variables to zero so E-mode shifts are never rejected by read_external_plan', async () => {
+    const highs = await highsModule({
+        wasmBinary: fs.readFileSync(new URL('../web/vendor/highs/highs.wasm', import.meta.url)),
+        print() {}, printErr() {},
+    });
+    const keys = [
+        'rate:orange_flower_incense#0', 'units:orange_flower_incense#0',
+        'rate:orange_flower_incense__electric6#0', 'units:orange_flower_incense__electric6#0',
+        'generators#0', 'staff:Crackle Generator:owned:1#0',
+        'environment:Heat Furnace:Scorching#0', 'staff:Heat Furnace:owned:2#0',
+        'pair_relax:("Heat Furnace", "Cooling Unit"):("Scorching", "Cool")#0',
+    ];
+    // Without fixing pair_relax (x8) to 0, the MIP would set x8=1 and x6=x7=0 to save a
+    // fake climate worker, causing the strict native verifier (which forbids pair_relax > 0)
+    // to reject the entire E-mode switch and leave Phonolfactory Table (x0/x1) manual.
+    const rate = 0.225 / 135;
+    const lp = [
+        'Maximize',
+        ' obj: + 1 x0 + 1 x2',
+        'Subject To',
+        ' c_pm: + 135 x0 - 1 x1 <= 0',
+        ' c_pe: + 90 x2 - 1 x3 <= 0',
+        ` c_dem: + 1 x0 + 1 x2 <= ${rate}`,
+        ' c_fac: + 1 x1 + 1 x3 <= 1',
+        ' c_pow: + 108 x3 - 1200 x4 <= 0',
+        ' c_gen: + 1 x5 - 1 x4 = 0',
+        ' c_cov: + 1 x6 + 1 x8 >= 1',
+        ' c_clim: + 1 x7 - 1 x6 >= 0',
+        'Bounds',
+        ' x0 >= 0', ' 0 <= x1 <= 1', ' x2 >= 0', ' 0 <= x3 <= 1',
+        ' 0 <= x4 <= 1', ' 0 <= x5 <= 1', ' 0 <= x6 <= 1', ' 0 <= x7 <= 1', ' 0 <= x8 <= 1',
+        'General',
+        ' x1', ' x3', ' x4', ' x5', ' x6', ' x7', ' x8',
+        'End',
+    ].join('\n');
+    const problem = {
+        variable_keys: keys,
+        variables: keys.length,
+        lp,
+        primary_objective: [[0, 1], [2, 1]],
+        recipe_options: [
+            [0, 'orange_flower_incense', 'Phonolfactory Table', false, false, 135],
+            [2, 'orange_flower_incense', 'Phonolfactory Table', false, true, 90],
+        ],
+        recipe_variables: [
+            [0, 'orange_flower_incense'], [1, 'orange_flower_incense'],
+            [2, 'orange_flower_incense'], [3, 'orange_flower_incense'],
+        ],
+        staffing_pools: [
+            { work: [[0, 135]], anchors: [], crop: [], reserve: false, active: null },
+            { work: [[5, 1]], anchors: [5], crop: [], reserve: false, active: null },
+            { work: [[7, 1]], anchors: [7], crop: [], reserve: false, active: null },
+        ],
+    };
+    // Incumbent: 1 generator already running (1200W spare), Phonolfactory Table manual (0.225),
+    // 1 real Heat Furnace staffed (x6=1, x7=1), pair_relax=0 (x8=0).
+    const orig = [rate, 1, 0, 0, 1, 1, 1, 1, 0];
+    const solve = async (m, opts) => {
+        const r = highs.solve(m.lp, { presolve: opts?.presolve ?? 'on', mip_rel_gap: 0 });
+        if (r.Status !== 'Optimal') return null;
+        return { values: Array.from({ length: m.variables }, (_, i) => r.Columns['x' + i]?.Primal ?? 0), objective: r.ObjectiveValue, proven: true };
+    };
+    const report = vals => vals[8] > 0.5
+        ? { success: false }
+        : { success: true, rate_per_second: vals[0] + vals[2], priorities: [] };
+    const input = {
+        always_running: true,
+        roster: {
+            dispatch: { 'Phonolfactory Table|orange_flower_incense|Production': [{ member: 0, share: 1, travel_seconds: 0 }] },
+            members: [
+                { count: 2, abilities: { Perfumery: 3 }, personalities: ['Instinctive'] },
+                { count: 1, abilities: { Lightning: 3 }, personalities: [] },
+                { count: 1, abilities: { Fire: 3 }, personalities: [] },
+            ],
+        },
+    };
+    const res = await refineElectricStaffing(problem, { values: orig, proven: true }, solve, { input, highs, report });
+    assert.equal(Math.round(res.values[8]), 0, 'pair_relax stayed fixed at 0');
+    assert.equal(Math.round(res.values[3]), 1, 'Phonolfactory Table switched to E-mode using spare watts');
+    assert.equal(Math.round(res.values[1]), 0, 'manual Phonolfactory Table worker eliminated');
+    assert.equal(report(res.values).success, true, 'passes strict native pair_relax check');
+});
+
+test('refineElectricStaffing accepts an unproven presolve=off count retry and frees extra# binaries coupled through gathering rate vars', async () => {
+    const { refineElectricStaffing } = await import('../web/electric-staffing.js');
+    // x0: rate:silver_ore__byowned:0#0 (continuous, 1500s)
+    // x1: units:silver_ore__byowned:0#0 (integer, 0..7)
+    // x2: rate:silver_ore__electric7#0 (continuous, 1500s)
+    // x3: units:silver_ore__electric7#0 (integer, 0..7)
+    // x4: generators#0 (integer, 0..3)
+    // x5: staff:Crackle Generator:owned:1#0 (integer, 0..3)
+    // x6: extra#0 (binary coupled ONLY to continuous x0/x2 rate variables, NOT directly to x1/x3!)
+    // x7: units:bread__byowned:0#0 (unrelated non-gathering integer so solveGatheringShift builds holdNonGathering)
+    const keys = [
+        'rate:silver_ore__byowned:0#0', 'units:silver_ore__byowned:0#0',
+        'rate:silver_ore__electric7#0', 'units:silver_ore__electric7#0',
+        'generators#0', 'staff:Crackle Generator:owned:1#0',
+        'extra#0', 'units:bread__byowned:0#0',
+    ];
+    const rate = 7 / 1500;
+    const lp = [
+        'Maximize',
+        ' obj: + 1 x0 + 1 x2',
+        'Subject To',
+        ' c_m: + 1500 x0 - 1 x1 <= 0',
+        ' c_e: + 1500 x2 - 1 x3 <= 0',
+        ' c_fac: + 1 x1 + 1 x3 <= 7',
+        ' c_pow: + 252 x3 - 1500 x4 <= 0',
+        ' c_gen: + 1 x5 - 1 x4 = 0',
+        ` c_x0: + 1 x0 - ${rate} x6 <= 0`,
+        ` c_x2: + 1 x2 + ${rate} x6 <= ${rate}`,
+        'Bounds',
+        ' x0 >= 0', ' 0 <= x1 <= 7', ' x2 >= 0', ' 0 <= x3 <= 7',
+        ' 0 <= x4 <= 3', ' 0 <= x5 <= 3', ' 0 <= x6 <= 1', ' 0 <= x7 <= 0',
+        'General',
+        ' x1', ' x3', ' x4', ' x5', ' x6', ' x7',
+        'End',
+    ].join('\n');
+    const problem = {
+        variable_keys: keys,
+        variables: keys.length,
+        lp,
+        primary_objective: [[0, 1], [2, 1]],
+        recipe_options: [
+            [0, 'silver_ore', 'Mine', true, false, 1500],
+            [2, 'silver_ore', 'Mine', true, true, 1500],
+        ],
+        recipe_variables: [
+            [0, 'silver_ore'], [1, 'silver_ore'],
+            [2, 'silver_ore'], [3, 'silver_ore'],
+            [7, 'bread'],
+        ],
+        staffing_pools: [
+            { work: [[0, 1500]], anchors: [1], crop: [], reserve: false, active: null },
+            { work: [[5, 1]], anchors: [5], crop: [], reserve: false, active: null },
+        ],
+    };
+    // Warm incumbent: all 7 Mines manual (x1=7, x6=1), 0 generators (x4=0).
+    // Switching to E-mode requires flipping x6 from 1 -> 0 (coupled only via continuous x0/x2)
+    // and reduces team headcount from 7 miners -> 2 generators.
+    const orig = [rate, 7, 0, 0, 0, 0, 1, 0];
+    const input = {
+        always_running: true,
+        map_dispatch_pending: true,
+        roster: {
+            dispatch: {},
+            members: [
+                { count: 12, abilities: { Earth: 3 }, personalities: ['Playful'], suggested: true },
+                { count: 12, abilities: { Lightning: 3 }, personalities: [], suggested: true },
+            ],
+        },
+    };
+    const highs = await highsModule({
+        wasmBinary: fs.readFileSync(new URL('../web/vendor/highs/highs.wasm', import.meta.url)),
+        print() {}, printErr() {},
+    });
+
+    // Case 1: solveGatheringShift must NOT hold extra#0 (x6) fixed, so it finds E-mode directly.
+    let gathSawFreeExtra = false;
+    const solveReal = async (m, opts) => {
+        if (m.lp.includes('draft_gath_hold_')) {
+            gathSawFreeExtra = !m.lp.includes('draft_gath_hold_6:');
+        }
+        const r = highs.solve(m.lp, { presolve: opts?.presolve ?? 'on', mip_rel_gap: 0 });
+        if (r.Status !== 'Optimal') return null;
+        return { values: Array.from({ length: m.variables }, (_, i) => r.Columns['x' + i]?.Primal ?? 0), objective: r.ObjectiveValue, proven: true };
+    };
+    const res1 = await refineElectricStaffing(problem, { values: orig, proven: true }, solveReal, { input, highs });
+    assert.equal(gathSawFreeExtra, true, 'solveGatheringShift keeps extra# coupled to continuous gathering rates free');
+    assert.equal(Math.round(res1.values[3]), 7, 'all 7 Mines switched to E-mode');
+    assert.equal(Math.round(res1.values[4]), 2, '2 generators power all 7 Mines');
+
+    // Case 2: even if solveGatheringShift does not improve and presolve=on stalls on warm=7,
+    // an unproven (Search limit reached) presolve=off count retry with team=2 must still be accepted.
+    const solveSimulatedLimit = async (m, opts, _, warm) => {
+        if (m.lp.includes('draft_gath_hold_')) {
+            return { values: warm.slice(0, m.variables), objective: -1000, proven: true };
+        }
+        const isPresolveOff = opts?.presolve === 'off';
+        const r = highs.solve(m.lp, { presolve: 'off', mip_rel_gap: 0 });
+        if (r.Status !== 'Optimal') return null;
+        const vals = Array.from({ length: m.variables }, (_, i) => r.Columns['x' + i]?.Primal ?? 0);
+        if (!isPresolveOff && !m.lp.includes('minimum_team:') && !m.lp.includes('draft_work_fix_')) {
+            // Simulate HiGHS presolve=on falsely claiming warm (team=7) is Optimal.
+            return { values: warm.slice(0, m.variables), objective: -7, proven: true };
+        }
+        if (isPresolveOff && !m.lp.includes('minimum_team:') && !m.lp.includes('draft_work_fix_')) {
+            // Simulate presolve=off count retry finding team=2 but hitting Search limit reached (proven=false).
+            return { values: vals, objective: r.ObjectiveValue, proven: false };
+        }
+        return { values: vals, objective: r.ObjectiveValue, proven: true };
+    };
+    const res2 = await refineElectricStaffing(problem, { values: orig, proven: true }, solveSimulatedLimit, { input, highs });
+    assert.equal(Math.round(res2.values[3]), 7, 'unproven presolve=off count retry still switches all 7 Mines to E-mode');
+    assert.equal(Math.round(res2.values[4]), 2, 'uses 2 generators instead of 7 manual miners');
+});

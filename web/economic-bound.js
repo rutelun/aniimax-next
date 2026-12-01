@@ -4,15 +4,49 @@ import {planSearchOptions,runPlanModel,searchStopped} from './highs-solve.js';
 // physical building and balance. Omitting a recipe's work-conservation rules
 // enlarges its feasible set, so its MIP dual bound also bounds the full model.
 // A primal from this relaxation still needs the caller's full production audit.
-export function solveEconomicBound(highs, problem, {seed, scope = [], timeLimit = 2, discovery = false, exact = false, relativeGap = 0, exactGap = false, deferExactGap = false, incomeTarget, onRecipes, floorCertify = false, maxNodes} = {}) {
+export function solveEconomicBound(highs, problem, {seed, scope = [], timeLimit = 2, discovery = false, exact = false, relativeGap = 0, exactGap = false, deferExactGap = false, incomeTarget, onRecipes, floorCertify = null, maxNodes} = {}) {
     const keys = problem.variable_keys;
     if (!problem.production_only || problem.continuousRestricted || !problem.primary_objective?.length
         || keys?.length !== problem.variables || !problem.recipe_options || !(timeLimit > 0)) return null;
     const certifyIncome = !discovery && relativeGap > 0 && Number.isFinite(incomeTarget) && incomeTarget > 0;
-    const useFloor = Boolean(floorCertify && exact && certifyIncome && problem.lp?.includes('\nBounds\n'));
+    const useFloor = Boolean(floorCertify === true && exact && certifyIncome && problem.lp?.includes('\nBounds\n'));
+    const floorEps = certifyIncome ? 1e-7 * Math.max(1, Math.abs(incomeTarget)) : 1e-7;
+    // Fast exact infeasibility certificate: if adding primary_objective >= incomeTarget - floorEps
+    // with presolve='off' and relaxed 1e-7 tolerances is proven infeasible within a small
+    // deterministic node budget, no exact (1e-9) integer shift can earn >= incomeTarget.
+    if (!useFloor && floorCertify !== false && exact && certifyIncome && problem.lp?.includes('\nBounds\n')) {
+        const probeLp = problem.lp.replace('\nBounds\n',
+            `\n certify_floor: ${problem.primary_objective.map(([v, c]) => `${c < 0 ? '-' : '+'} ${Math.abs(c)} x${v}`).join(' ')} >= ${incomeTarget - floorEps}\nBounds\n`);
+        const probe = highs.createModel({format:'lp', data:probeLp});
+        try {
+            probe.options.set({
+                presolve: 'off',
+                primal_feasibility_tolerance: 1e-7,
+                mip_feasibility_tolerance: 1e-7,
+                mip_abs_gap: 0,
+                mip_rel_gap: 0,
+                mip_max_nodes: 256,
+                mip_heuristic_effort: 0,
+                mip_heuristic_run_rins: false,
+                mip_allow_restart: false,
+                mip_pscost_minreliable: 2,
+            });
+            probe.run({[highs.constants.callbackType.mipInterrupt]: event => {
+                // Only prove infeasibility here; stop as soon as any shift >= incomeTarget is found.
+                // HiGHS initializes mip_primal_bound to -1e200 (finite!) before an incumbent exists.
+                const lo = event.data.mip_primal_bound;
+                if (Number.isFinite(lo) && lo >= incomeTarget - 2 * floorEps) event.interrupt();
+            }});
+            if (probe.getModelStatus() === highs.constants.modelStatus.infeasible) {
+                return {upper:incomeTarget, proven:true, scope:[...scope]};
+            }
+        } finally {
+            probe.dispose();
+        }
+    }
     const lpData = useFloor
         ? problem.lp.replace('\nBounds\n',
-            `\n certify_floor: ${problem.primary_objective.map(([v, c]) => `${c < 0 ? '-' : '+'} ${Math.abs(c)} x${v}`).join(' ')} >= ${incomeTarget - 1e-7}\nBounds\n`)
+            `\n certify_floor: ${problem.primary_objective.map(([v, c]) => `${c < 0 ? '-' : '+'} ${Math.abs(c)} x${v}`).join(' ')} >= ${incomeTarget - floorEps}\nBounds\n`)
         : problem.lp;
     const model = highs.createModel({format:'lp', data:lpData});
     try {
@@ -21,6 +55,7 @@ export function solveEconomicBound(highs, problem, {seed, scope = [], timeLimit 
         if (indices.some(v => !Number.isInteger(v) || v < 0 || v >= keys.length)) return null;
         const precision = {mip_abs_gap:0, mip_rel_gap:exactGap || (certifyIncome && !exact) ? 0 : relativeGap,
             primal_feasibility_tolerance:useFloor||discovery?1e-7:1e-9, mip_feasibility_tolerance:useFloor?1e-7:discovery?1e-8:1e-9,
+            ...(exact && certifyIncome && !useFloor ? {mip_allow_restart:false, mip_heuristic_run_rins:false, mip_heuristic_effort:0.01, mip_pscost_minreliable:2} : {}),
             ...(useFloor ? {presolve:'off'} : {})};
         const {incumbentIterations,...nativeOptions} = exact ? precision : planSearchOptions({time_limit:timeLimit,...precision});
         if (discovery) nativeOptions.mip_max_nodes = Math.ceil(128*timeLimit);

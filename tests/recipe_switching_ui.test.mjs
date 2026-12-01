@@ -13,6 +13,7 @@ function harness() {
     }]));
     const context = vm.createContext({document: {getElementById: id => elements[id]},
         buildingInventory: () => ({facilities: {}, modules: {}}), activePriorities: () => [],
+        selectedHomeLevel: () => 22, layoutHomeLevel: () => 22, storageUnitLimit: () => 8, storageCountCustom: false,
         levelUpInput: () => null, questIncome: value => value, questIncomePerDay: {},
         wantsCropVariety: () => false, excludedRecipes: () => [], activeSeasonId: () => null,
         seasonCurrencyPerDay: () => 0, activeSeasonCropMinimums: () => ({}), eModeRv: () => null,

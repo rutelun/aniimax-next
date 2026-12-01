@@ -108,3 +108,147 @@ test('recurring helper selection returns the accepted copy’s full dispatch sha
  assert.deepEqual(result.shares,{crop:[{member:0,share:1}]});
  assert.deepEqual(result.copyShares,{'crop|0':[[1,1]]});
 });
+
+test('do not pile on marginal Crop support additions or shortfall copies when target cannot be reached',()=>{
+ const recipes=[
+  {name:'quick_strawberry',facility:'Farmland',jobs:[['Reclaiming','Earth',1],['Sowing','Grass',1],['Collecting','Grass',1]],job_workloads:[['Reclaiming',8],['Sowing',6],['Collecting',6]]},
+  {name:'quick_maple_syrup',facility:'Woodland',jobs:[['Logging','Dark',1],['Reclaiming','Earth',1],['Sowing','Grass',1]],job_workloads:[['Logging',10],['Reclaiming',8],['Sowing',6]]},
+  {name:'ore',facility:'Chimney Kiln',aniimo:['Fire',2]},
+ ];
+ const sites=[];
+ for(let i=0;i<24;i++)sites.push({facility:'Farmland',crop:'quick_strawberry',x:(i%6)*3,y:Math.floor(i/6)*3,w:2,h:2,cycle:900,load:1,batchWeight:4});
+ for(let i=0;i<18;i++)sites.push({facility:'Woodland',crop:'quick_maple_syrup',x:52+(i%6)*3,y:Math.floor(i/6)*3,w:2,h:2,cycle:900,load:1,batchWeight:4});
+ sites.push({facility:'Chimney Kiln',crop:'ore',x:18,y:25,w:2,h:2,cycle:120,load:0.7,batchWeight:21});
+ const spreadLayout={storages:[{x:18,y:12,w:2,h:2}],pieces:[{members:sites}]};
+ const members=[
+  {name:'Ignitis',count:2,abilities:{Dark:4,Fire:3},assumed:false},
+  {name:'Glameep',count:1,abilities:{Grass:3,Water:2},assumed:false},
+  {name:'Bailite',count:1,abilities:{Earth:3,Hauling:3},assumed:false},
+  {name:'Irisalis',count:30,abilities:{Grass:4},assumed:true,catalogTemplate:true},
+ ];
+ const routes=[
+  {member:0,facility:'Chimney Kiln',item:'ore',job_rate:0.7/120,visits:0.7/120,jobs:[['',0.7]],walking:0.02},
+  {member:0,facility:'Woodland',item:'quick_maple_syrup',job_rate:18/900,visits:18/900,jobs:[['Logging',0.12]],walking:0.05},
+  {member:1,facility:'Farmland',item:'quick_strawberry',job_rate:12/900,visits:24/900,jobs:[['Sowing',0.06],['Collecting',0.06]],walking:0.04},
+  {member:3,facility:'Farmland',item:'quick_strawberry',job_rate:12/900,visits:24/900,jobs:[['Sowing',0.05],['Collecting',0.05]],walking:0.04},
+  {member:3,facility:'Woodland',item:'quick_maple_syrup',job_rate:18/900,visits:18/900,jobs:[['Sowing',0.08]],walking:0.04},
+  {member:2,facility:'Farmland',item:'quick_strawberry',job_rate:24/900,visits:24/900,jobs:[['Reclaiming',0.14]],walking:0.06},
+  {member:2,facility:'Woodland',item:'quick_maple_syrup',job_rate:18/900,visits:18/900,jobs:[['Reclaiming',0.11]],walking:0.05},
+ ];
+ const result=selectCropPeakTeam(cropPeakInput({layout:spreadLayout,recipes,members,busy:[0.85,0.16,0.36,0.25],permanent:[0,0,0,0],routes,delivery:[[2,0.55]],limit:15}));
+ const totalAdded=result.additions.reduce((s,a)=>s+a.count,0);
+ const totalShortfall=result.shortfall.reduce((s,a)=>s+a.count,0);
+ assert.ok(totalAdded<=3,`expected bounded meaningful additions, got ${totalAdded}`);
+ assert.equal(totalShortfall,0,`expected no marginal shortfall copies, got ${totalShortfall}`);
+});
+
+test('cropPeakInput models hauling spillover onto crop growers when a workshop co-courier is busy',()=>{
+ const recipes=[
+  {name:'quick_strawberry',facility:'Farmland',jobs:[['Collecting','Grass',1],['Reclaiming','Earth',1],['Sowing','Grass',1]],job_workloads:[['Collecting',3],['Reclaiming',5],['Sowing',3]]},
+  {name:'coarse_sifted_ore',facility:'Chimney Kiln',aniimo:['Fire',2]},
+ ];
+ const sites=[];
+ for(let i=0;i<25;i++)sites.push({facility:'Farmland',crop:'quick_strawberry',x:(i%5)*3,y:Math.floor(i/5)*3,w:2,h:2,cycle:180,load:1,batchWeight:4});
+ sites.push({facility:'Chimney Kiln',crop:'coarse_sifted_ore',x:24,y:6,w:2,h:2,cycle:60,load:0.37,batchWeight:20});
+ const map={storages:[{x:20,y:12,w:2,h:2}],pieces:[{members:sites}]};
+ const members=[
+  {name:'Infergon',count:1,abilities:{Fire:4,Hauling:4}},
+  {name:'Shrubclaw',count:3,abilities:{Grass:2,Earth:3,Hauling:3}},
+  {name:'Lunara',count:1,abilities:{Light:3,Hauling:3}},
+ ];
+ const routes=[
+  {member:0,facility:'Chimney Kiln',item:'coarse_sifted_ore',job_rate:0.37/60,visits:0.37/60,jobs:[['',0.37]],walking:0.01},
+  {member:1,facility:'Farmland',item:'quick_strawberry',job_rate:25/180,visits:75/180,jobs:[['Collecting',0.06],['Reclaiming',0.12],['Sowing',0.06]],walking:0.07},
+ ];
+ // Only Infergon (38% workshop) + Shrubclaw (31% crops) hauling -> Infergon workshop blocks dump hauling onto Shrubclaw.
+ const noCourier=cropPeakInput({layout:map,recipes,members:members.slice(0,2),busy:[0.38,0.31],permanent:[0,0],routes,delivery:[[0,0.16],[1,0.275]],limit:10});
+ assert.ok(noCourier.outside[1].haulingSurge>0.50,`expected Shrubclaw surge hauling > 50%, got ${noCourier.outside[1].haulingSurge}`);
+ assert.ok(Math.abs(noCourier.outside[1].haulingSurgeFraction-0.38)<0.02);
+ // Adding pure courier Lunara (0% workshop) absorbs the spillover and cuts Shrubclaw surge hauling sharply.
+ const withCourier=cropPeakInput({layout:map,recipes,members,busy:[0.38,0.31,0],permanent:[0,0,0],routes,delivery:[[0,0.09],[1,0.156],[2,0.22]],limit:10});
+ assert.ok(withCourier.outside[1].haulingSurge<0.25,`expected Lunara to cut Shrubclaw surge hauling < 25%, got ${withCourier.outside[1].haulingSurge}`);
+ const peakWithout=selectCropPeakTeam({...noCourier,counts:[1,1],members:[members[0],{...members[1],count:1}],recommend:false});
+ const peakWith=selectCropPeakTeam({...withCourier,counts:[1,1,1],members:[members[0],{...members[1],count:1},members[2]],recommend:false});
+ assert.ok(peakWith.completion<peakWithout.completion-0.5,
+  `expected pure courier to improve regrowth under surge (${peakWith.completion.toFixed(2)}s vs ${peakWithout.completion.toFixed(2)}s)`);
+});
+
+test('plannedCropPeakTeam models hauling contention and storage returns on Hauling-capable growers including plot pickups',()=>{
+ const recipes=[
+  {name:'orange_flower',facility:'Woodland',jobs:[['Collecting','Grass',1],['Reclaiming','Earth',1],['Sowing','Grass',1]],job_workloads:[['Collecting',3],['Reclaiming',5],['Sowing',3]]},
+ ];
+ const sites=[];
+ // 18 Woodland plots with 4 hauling trips/hr each (weight:4 > batchWeight:2) + distant high-traffic workshop & storage.
+ for(let i=0;i<18;i++)sites.push({facility:'Woodland',crop:'orange_flower',x:(i%6)*2.5,y:Math.floor(i/6)*2.5,w:2,h:2,cycle:1800,batchWeight:2,weight:4});
+ sites.push({facility:'Woodworking Bench',crop:'rough_lumber',x:50,y:30,w:2,h:2,jobs:[{item:'rough_lumber',rate:60/3600}],weight:60});
+ const map={storages:[{x:6,y:10,w:2,h:2},{x:54,y:30,w:2,h:2}],pieces:[{members:sites}]};
+ const makePools=(hasHauling,courierBusy)=>[
+  {count:1,abilities:hasHauling?{Earth:4,Hauling:4}:{Earth:4},busy:0.25+(hasHauling&&courierBusy?0.4:0),
+   allocations:[{siteKey:'Woodland|orange_flower',ability:'Earth',busy:0.25,critical:true}]},
+  {count:1,abilities:{Grass:4},busy:0.30,
+   allocations:[{siteKey:'Woodland|orange_flower',ability:'Grass',busy:0.30,critical:true}]},
+  ...(courierBusy>0?[{count:1,abilities:{Ice:4,Hauling:4},busy:courierBusy,allocations:[{ability:'Hauling',busy:courierBusy}]}]:[]),
+ ];
+ const noHaul=plannedCropPeakTeam({layout:map,recipes,pools:makePools(false,0.75),limit:5,recommend:false});
+ const withContention=plannedCropPeakTeam({layout:map,recipes,pools:makePools(true,0.75),limit:5,recommend:false});
+ assert.ok(withContention.completion>noHaul.completion+1.5,
+  `expected Hauling-capable grower contention + storage returns to slow regrowth (${withContention.completion.toFixed(2)}s vs ${noHaul.completion.toFixed(2)}s)`);
+ // Candidate Crop support helper without Hauling beats an otherwise-identical Hauling helper under heavy hauling.
+ const tightRecipes=[
+  {name:'orange_flower',facility:'Woodland',jobs:[['Collecting','Grass',1],['Reclaiming','Earth',1],['Sowing','Grass',1]],job_workloads:[['Collecting',3],['Reclaiming',20],['Sowing',3]]},
+ ];
+ const withCandidates=[
+  ...makePools(true,0.85),
+  {count:0,abilities:{Earth:4,Hauling:4},busy:0,allocations:[]},
+  {count:0,abilities:{Earth:4},busy:0,allocations:[]},
+ ];
+ const chosen=plannedCropPeakTeam({layout:map,recipes:tightRecipes,pools:withCandidates,limit:5,recommend:true});
+ assert.ok(chosen.beforeCompletion>=21,`expected tight workload to exceed 21s before support, got ${chosen.beforeCompletion.toFixed(2)}s`);
+ assert.ok(chosen.additions.some(a=>a.member===4),
+  `expected non-Hauling Earth helper (idx 4) over Hauling helpers (idx 0/3), got ${JSON.stringify(chosen.additions)}`);
+ assert.ok(!chosen.additions.some(a=>a.member===0||a.member===3),
+  `expected no Hauling Earth helper when equal non-Hauling helper exists, got ${JSON.stringify(chosen.additions)}`);
+});
+
+test('recurring hauling models multi-trip delivery bursts with longer tail waits than single-trip periodic work',()=>{
+ const jobs=Array.from({length:12},(_,i)=>({id:'p'+i,ability:'Earth',level:1,key:'crop|Earth',name:'Reclaiming',
+  cycle:1800,order:i,seconds:[3],point:[0,0]}));
+ const base={members:[{abilities:{Earth:1},count:1}],counts:[1],limit:1,recommend:false,jobs};
+ const periodic=selectCropPeakTeam({...base,outside:[{busy:0.45,hauling:0,otherSeconds:12,tripSeconds:0,origins:[{point:[0,0],weight:1}],storageOrigins:[{point:[0,0],weight:1}]}]});
+ const bursty=selectCropPeakTeam({...base,outside:[{busy:0.45,hauling:0.45,otherSeconds:0,tripSeconds:12,origins:[{point:[0,0],weight:1}],storageOrigins:[{point:[0,0],weight:1}]}]});
+ assert.ok(bursty.completion>periodic.completion+0.8,
+  `expected hauling bursts to raise mean completion (${bursty.completion.toFixed(2)}s vs ${periodic.completion.toFixed(2)}s)`);
+ assert.ok(bursty.worstCompletion>periodic.worstCompletion+5,
+  `expected hauling bursts to raise worst-case tail wait (${bursty.worstCompletion.toFixed(2)}s vs ${periodic.worstCompletion.toFixed(2)}s)`);
+});
+
+test('crop support recommendations avoid duplicating Prismana forms when a non-Prismana grower is eligible',()=>{
+ const jobs=Array.from({length:8},(_,i)=>({id:'p'+i,ability:'Dark',level:1,key:'crop|Dark',name:'Reaping',
+  cycle:1800,order:i,seconds:[25,25],point:[0,0]}));
+ const res=selectCropPeakTeam({
+  members:[
+   {name:'Hexxin (Prismana Form)',catalogId:'hexxin-prismana',abilities:{Dark:4,Grass:3},count:1},
+   {name:'Stellarys',catalogId:'stellarys',abilities:{Dark:3},count:1},
+  ],
+  counts:[1,1],
+  outside:[{busy:0.5,otherSeconds:30},{busy:0.5,otherSeconds:30}],
+  limit:4,
+  recommend:true,
+  jobs,
+ });
+ assert.ok(res.additions.length>0,'expected crop support additions');
+ assert.ok(res.additions.every(a=>a.member!==0),
+  `expected non-Prismana additions instead of duplicating Hexxin (Prismana Form), got ${JSON.stringify(res.additions)}`);
+});
+
+test('recurring workshop-heavy growers model batch bursts on crop waves and clear p95 when shared',()=>{
+ const jobs=Array.from({length:12},(_,i)=>({id:'d'+i,ability:'Dark',level:1,key:'crop|Dark',name:'Logging',
+  cycle:1800,order:i,seconds:[1.5],point:[i*2,0]}));
+ const outside=[{busy:0.58,workshop:0.58,hauling:0,otherSeconds:31.6,tripSeconds:0,origins:[{point:[0,0],weight:1}]}];
+ const solo=selectCropPeakTeam({members:[{abilities:{Dark:4},count:1}],counts:[1],outside,limit:2,recommend:false,jobs});
+ assert.equal(solo.targetMet,false,`expected workshop-burst tail wait to exceed 35s p95, got p95=${solo.p95?.toFixed(2)}`);
+ assert.ok(solo.p95>35,`expected p95 > 35s, got ${solo.p95?.toFixed(2)}`);
+ const shared=selectCropPeakTeam({members:[{abilities:{Dark:4},count:2}],counts:[2],outside,limit:2,recommend:false,jobs});
+ assert.equal(shared.targetMet,true,`expected 2 copies to clear p95 target, got p95=${shared.p95?.toFixed(2)}`);
+ assert.ok(shared.p95<35,`expected p95 < 35s, got ${shared.p95?.toFixed(2)}`);
+});

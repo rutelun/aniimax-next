@@ -120,3 +120,13 @@ test('a single saved budget goes to the season it was typed for', () => {
     assert.deepEqual(migrate({ 'season-currency-per-day': '500', seasonBudgets: { magical_wonder_night: '12' } }).seasonBudgets,
         { magical_wonder_night: '12' });
 });
+
+test('E-mode and all seasonal recipe notes are enabled by default', async () => {
+    const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
+    assert.match(html, /<input\s+type="checkbox"\s+id="electricity-on"\s+checked>/,
+        'E-mode checkbox is checked by default in index.html');
+    assert.match(appSource, /const SEASON_NOTE_NAMES = SEASONS\.flatMap\(s => s\.recipeNotes\.map\(r => r\.name\)\);/,
+        'SEASON_NOTE_NAMES collects all seasonal recipe notes');
+    assert.match(appSource, /let unlockedSpecial = new Set\(SEASON_NOTE_NAMES\);/,
+        'unlockedSpecial initializes with all seasonal recipe notes enabled');
+});

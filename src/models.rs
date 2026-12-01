@@ -229,7 +229,12 @@ pub fn has_personality_bonus(facility: &str) -> bool {
 /// ```
 pub fn no_personality_efficiency(level: u32, required: u32) -> f64 {
     let required = required.max(1);
-    1.0 + 0.4 * (level.clamp(1, 4).max(required) - required) as f64
+    let level = level.clamp(1, 4);
+    if level < required {
+        1.0 - 0.25 * f64::from(required - level)
+    } else {
+        1.0 + 0.4 * f64::from(level - required)
+    }
 }
 
 /// Marks a crop grown without its growing environment, e.g. `rose__uncovered` (see
@@ -377,8 +382,16 @@ pub fn crew_variants(
         match (item.workload, requirements.get(base_item_name(&item.name))) {
             (Some(workload), Some((ability, required))) => {
                 let mut fastest = f64::INFINITY;
+                // In game, any Aniimo with the recipe's element (>= 1) can pick up a
+                // processor batch (at reduced below-level efficiency); keep gathering
+                // facilities on minimum_worker_level.
+                let min_level = if item.raw_materials.is_some() {
+                    1
+                } else {
+                    minimum_worker_level(ability, required)
+                };
                 for member in 0..crew.members.len() {
-                    if !crew.can_work(member, ability, minimum_worker_level(ability, required)) {
+                    if !crew.can_work(member, ability, min_level) {
                         continue;
                     }
                     let mut variant = ProductionItem {
@@ -636,12 +649,14 @@ pub struct AniimoLevels {
     pub default: u32,
     /// The levels the player has said they have.
     pub by_ability: std::collections::BTreeMap<String, u32>,
+    /// Whether to apply each facility's preferred personality bonus (+20%).
+    pub personality_bonus: bool,
 }
 
 impl AniimoLevels {
     /// Every ability at `level`, as far as the game allows.
     pub fn all(level: u32) -> Self {
-        AniimoLevels { default: level, by_ability: Default::default() }
+        AniimoLevels { default: level, by_ability: Default::default(), personality_bonus: true }
     }
 
     /// The level to plan for at `ability`.
@@ -749,7 +764,7 @@ impl AniimoRequirements {
                     level
                 };
                 let level = if ability == "Perfumery" && level < 3 { 1 } else { level };
-                Worker::new(level, has_personality_bonus(facility))
+                Worker::new(level, levels.personality_bonus && has_personality_bonus(facility))
             }
             // A facility with no personality of its own never gets the bonus, whatever is said.
             AniimoSetup::PerFacility(workers) => {
@@ -772,7 +787,14 @@ impl AniimoRequirements {
                 let worker = self.worker_for_at(&item.name, &item.facility, setup);
                 // Keep the recipe's price and timing for reporting, but the normal worker
                 // cannot run it. E-mode variants use the original recipe's building level.
-                if matches!(setup, AniimoSetup::Best(_)) && worker.suitability < minimum_worker_level(ability, required) {
+                // In game, any Aniimo with the recipe's element (>= 1) can pick up an
+                // open ingredient-fed processor; gathering facilities keep minimum_worker_level.
+                let min_level = if item.raw_materials.is_some() {
+                    1
+                } else {
+                    minimum_worker_level(ability, required)
+                };
+                if matches!(setup, AniimoSetup::Best(_)) && worker.suitability < min_level {
                     item.facility_level = u32::MAX;
                 }
                 item.production_time = worker.seconds_for_item(item, workload, required);
@@ -789,7 +811,11 @@ impl AniimoRequirements {
             let Some(workload) = item.workload else { continue };
             let fastest = self.worker_for_at(&item.name, &item.facility, setup);
             for (suffix, worker) in PERFUMERS {
-                if worker == fastest || worker.suitability > fastest.suitability { continue; }
+                if worker == fastest || worker.suitability > fastest.suitability
+                    || (worker.personality_bonus && !fastest.personality_bonus)
+                {
+                    continue;
+                }
                 choices.push(ProductionItem {
                     name: format!("{}{suffix}", item.name),
                     production_time: worker.seconds_for_item(item, workload, recommended),

@@ -31,8 +31,9 @@ export function productionTeamJobs(plan, recipes, labelFor = (step,task) => [ste
         for (const task of step.aniimo_tasks ?? []) {
             const job = {
                 item:step.item_name, ability:task.ability, level:task.level, label:labelFor(step,task), facility:step.facility,
-                minimumLevel:recipe?.aniimo?.[1] ?? recipe?.jobs?.filter(([,ability]) => ability === task.ability)
-                    .reduce((min,[,,level]) => Math.min(min,level),task.level) ?? task.level,
+                minimumLevel:recipe?.aniimo ? (recipe.raw_materials?.length ? 1 : recipe.aniimo[1])
+                    : (recipe?.jobs?.filter(([,ability]) => ability === task.ability)
+                        .reduce((min,[,,level]) => Math.min(min,level),task.level) ?? task.level),
                 siteCount:step.facility_count, profile:profiles.get(key), busy:resident ? step.facility_count : task.busy,
                 siteKey:resident ? null : key,
                 visitsPerShare:!resident && task.busy > 0 ? batches * (task.jobs?.length || 1) / task.busy : 0,

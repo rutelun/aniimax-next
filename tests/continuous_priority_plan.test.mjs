@@ -284,7 +284,8 @@ test('a fully audited shift within the measured bound can finish without an exac
     assert.equal(refined.continuous_upper_bounds[0][1],.2501);
 
     // A seasonal measured map may earn more than the old map. Only a joint
-    // shift checked against the new bound can bypass the old site-count refit.
+    // shift closing against the new bound can finish on Round 0 without
+    // checking the old site counts or solving a tighter bound round.
     for(const ceiling of [.2501,.251]){
         const measuredProblem=payload=>{
             const p=JSON.parse(build(payload)),config=JSON.parse(payload);
@@ -294,7 +295,7 @@ test('a fully audited shift within the measured bound can finish without an exac
             }
             return JSON.stringify(p);
         };
-        let countFits=0;
+        let countFits=0, boundCalls=0;
         const checked=await tryPriorityPlan({...pkg,exact_priority_problem:measuredProblem,exact_crop_variety_problem:build},{
             currency:'coins',always_running:true,season:'event',season_crop_minimums:{crop:1},roster:{dispatch:{work:[1]}},
         },{
@@ -302,14 +303,68 @@ test('a fully audited shift within the measured bound can finish without an exac
                 if(model.lp.includes(' local_sites_'))countFits++;
                 return solveModel(model,...args);
             },
-            evaluateBound,initialWitness:{goals:{currency_value:.1},counts:{crop:1},recipes:['crop'],seed:{keys,values:[.1,1]}},
+            evaluateBound:(p,o)=>{boundCalls++;return evaluateBound(p,o);},
+            initialWitness:{goals:{currency_value:.1},counts:{crop:1},recipes:['crop'],seed:{keys,values:[.1,1]}},
             onIncumbent:()=>{},
         });
         if(ceiling===.2501){
             assert.equal(checked?.rate_per_second,.25);
             assert.equal(countFits,0);
-        }else assert.ok(countFits>0);
+            assert.equal(boundCalls,1);
+        }else{
+            assert.equal(checked,null);
+            assert.ok(boundCalls>1);
+        }
     }
+});
+
+test('Round-0 fitJoint retains a sub-closing shift without pruning at the bound threshold', async () => {
+    const highs=await highsModule({wasmBinary:fs.readFileSync(new URL('../web/vendor/highs/highs.wasm',import.meta.url)),
+        print(){},printErr(){}});
+    const keys=['rate:crop#0','continuous_site:Farm|crop#0'];
+    const build=payload=>{
+        const config=JSON.parse(payload);
+        const restricted=Boolean(config.restrict_to_checked_recipes);
+        const full=config.always_running_recipes == null;
+        const cap=restricted || full ? 1 : 1.0005;
+        const extra=restricted || full ? '' : '\n 0 <= x2 <= 0';
+        const varKeys=restricted || full ? keys : [...keys,'unused#0'];
+        return JSON.stringify({
+            variables:varKeys.length,variable_keys:varKeys,primary_objective:[[0,1]],tiebreak:[],
+            integer_groups:[['crop',[[1,1]],1]],recipe_options:[[0,'crop','Farm',true,false,1]],
+            recipe_variables:[[0,'crop'],[1,'crop']],
+            lp:`Maximize\n obj: x0\nSubject To\n shift: x0 - x1 <= 0\nBounds\n 0 <= x0 <= ${cap}\n 0 <= x1 <= 1${extra}\nGeneral\n x1\nEnd`,
+        });
+    };
+    const pkg={exact_priority_problem:build,exact_problem:build,exact_crop_variety_problem:build,
+        exact_plan:(_p,_s,report)=>JSON.stringify({success:true,rate_per_second:JSON.parse(report).values[0]})};
+    const solveModel=(p,o,_,seed)=>{
+        const r=solveWithIncumbent(highs,p,o,seed,false);
+        return r.Columns && {values:p.variable_keys.map((_,i)=>r.Columns['x'+i]?.Primal??0),objective:r.ObjectiveValue};
+    };
+    const {solveEconomicBound}=await import('../web/economic-bound.js');
+    const calls=[];
+    const plan=await tryPriorityPlan(pkg,{
+        currency:'coins',always_running:true,season:'event',season_crop_minimums:{crop:1},roster:{dispatch:{work:[1]}},
+    },{
+        highs,solveModel,
+        // Seed omits continuous_site:Farm|crop#0 (matching a non-compact draft seed).
+        // Round-0 bound returns upper=1.002 > 1*1.001, objective=1.0005 <= 1*1.001.
+        // Retaining the joint shift (1.0) lets Round 0 close on the initial scope retry.
+        initialWitness:{goals:{currency_value:.9},counts:{crop:1},recipes:['crop'],seed:{keys:['rate:crop#0','units:crop#0'],values:[.9,1]}},
+        evaluateBound:(model,settings)=>{
+            calls.push({scope:settings.scope,exactGap:settings.exactGap,incomeTarget:settings.incomeTarget});
+            const r=solveEconomicBound(highs,model,settings);
+            if(calls.length===1)return {...r,upper:1.002,objective:1.0005,proven:false};
+            return r;
+        },
+        onIncumbent:()=>{},
+    });
+    assert.equal(plan?.rate_per_second,1);
+    assert.equal(calls.length,2);
+    assert.deepEqual(calls[0].scope,['crop']);
+    assert.deepEqual(calls[1].scope,['crop']);
+    assert.equal(calls[1].exactGap,true);
 });
 
 test('measured income certification omits a redundant incumbent floor', async () => {
@@ -489,4 +544,101 @@ test('restoreCatalogue native fast path enforces allowPairRelax=false and short-
     const strict=await restoreCatalogue(highs,solveModel,problem,{keys,values},{allowPairRelax:false});
     assert.equal(strict,null);
     assert.equal(solveModelCalls,0);
+});
+
+test('refines integer-infeasible non-level_up prefix priorities before coins instead of failing', async () => {
+    const highs=await highsModule({wasmBinary:fs.readFileSync(new URL('../web/vendor/highs/highs.wasm',import.meta.url)),
+        print(){},printErr(){}});
+    // aniipods LP ceiling is 1.5 (from fractional site x1 <= 1.5), while integer max is 1.0.
+    // Without prefix MIP refinement, locking aniipods >= 1.5 makes coins infeasible.
+    const keys=['rate:pod#0','units:pod#0','rate:crop#0','units:crop#0'];
+    const build=(payload,stageJson,key)=>{
+        const stage=JSON.parse(stageJson);
+        const podFloor=(stage.floors??[]).find(([n])=>n==='aniipods')?.[1]??0;
+        const goal=key==='aniipods'?0:2;
+        const coef=key==='aniipods'?1:10;
+        return JSON.stringify({
+            variables:4,variable_keys:keys,primary_objective:[[goal,coef]],tiebreak:[],
+            recipe_variables:[[0,'pod'],[1,'pod'],[2,'crop'],[3,'crop']],
+            recipe_options:[[0,'pod','Aniipod Maker',false,false,1],[2,'crop','Farm',false,false,1]],
+            integer_groups:[['pod',[[1,1]],1],['crop',[[3,1]],1]],
+            production_only:true,
+            lp:[
+                'Maximize',` obj: ${coef} x${goal}`,
+                'Subject To',
+                ' pod_cap: x0 - x1 <= 0',
+                ' pod_sites: x1 <= 1.5',
+                ' crop_cap: x2 - x3 <= 0',
+                ' crop_sites: x3 <= 2',
+                ` pod_floor: x0 >= ${podFloor}`,
+                'Bounds',' x0 >= 0',' x1 >= 0',' x2 >= 0',' x3 >= 0',
+                'General',' x1',' x3','End',
+            ].join('\n'),
+        });
+    };
+    const pkg={
+        exact_priority_problem:build,
+        exact_problem:(payload,stage)=>build(payload,stage,'coins'),
+        exact_plan:(_p,_s,rep)=>JSON.stringify({success:true,rate_per_second:10*JSON.parse(rep).values[2]}),
+    };
+    const solveModel=(p,o,_,seed)=>{
+        const r=solveWithIncumbent(highs,p,o,seed,false);
+        return r.Columns&&{values:keys.map((_,v)=>r.Columns['x'+v].Primal),objective:r.ObjectiveValue,proven:r.Status==='Optimal',upper:r.UpperBound};
+    };
+    const plan=await tryPriorityPlan(pkg,{
+        currency:'coins',always_running:true,map_dispatch_pending:true,
+        priorities:['aniipods','coins'],roster:{members:[],dispatch:{}},
+    },{highs,solveModel});
+    assert.ok(plan?.success,'prefix MIP refinement resolves integer-infeasible aniipods LP ceiling');
+    assert.equal(plan.comparison_goals.floors.find(([k])=>k==='aniipods')?.[1],1);
+    assert.equal(plan.rate_per_second,20);
+});
+
+test('falsely low dual bound below verified witness does not poison bestBoundUpper', async () => {
+    const highs=await highsModule({wasmBinary:fs.readFileSync(new URL('../web/vendor/highs/highs.wasm',import.meta.url)),
+        print(){},printErr(){}});
+    const keys=['rate:crop#0','units:crop#0','rate:alt#0','units:alt#0'];
+    const build=()=>JSON.stringify({
+        variables:4,variable_keys:keys,primary_objective:[[0,10],[2,10]],tiebreak:[],
+        recipe_variables:[[0,'crop'],[1,'crop'],[2,'alt'],[3,'alt']],
+        recipe_options:[[0,'crop','Farm',false,false,1],[2,'alt','Farm',false,false,1]],
+        integer_groups:[['crop',[[1,1]],1],['alt',[[3,1]],1]],
+        lp:[
+            'Maximize',' obj: 10 x0 + 10 x2',
+            'Subject To',
+            ' cap0: x0 - x1 <= 0',' cap2: x2 - x3 <= 0',
+            ' sites: x1 + x3 <= 1',
+            'Bounds',' x0 >= 0',' x1 >= 0',' x2 >= 0',' x3 >= 0',
+            'General',' x1',' x3','End',
+        ].join('\n'),
+    });
+    const pkg={
+        exact_priority_problem:build,
+        exact_problem:build,
+        exact_plan:(_p,_s,rep)=>{
+            const v=JSON.parse(rep).values;
+            return JSON.stringify({success:true,rate_per_second:10*(v[0]+v[2])});
+        },
+    };
+    let boundCalls=0;
+    const solveModel=(p,o,_,seed)=>{
+        const r=solveWithIncumbent(highs,p,o,seed,false);
+        if(!r.Columns)return null;
+        const values=p.variable_keys.map((_k,i)=>r.Columns['x'+i].Primal);
+        let upper=r.UpperBound;
+        // Simulate a HiGHS presolve numerical quirk on Round 0 returning a dual bound
+        // strictly below the physically verified witness (9.5 < 10.0).
+        if(!p.lp.includes('actual_shift_') && !p.lp.includes('exact_count_') && ++boundCalls===1){
+            upper=9.5;
+        }
+        return {values,objective:r.ObjectiveValue,proven:r.Status==='Optimal',upper};
+    };
+    const input={currency:'coins',always_running:true,priorities:['coins'],roster:{members:[],dispatch:{crop:[1],alt:[1]}}};
+    const plan=await tryPriorityPlan(pkg,input,{
+        highs,solveModel,
+        initialWitness:{recipes:['crop','alt','unused'],seed:{keys,values:[1,1,0,0]}},
+    });
+    assert.ok(plan?.success,'valid later bound closes even after a falsely low Round-0 dual');
+    assert.equal(plan.rate_per_second,10);
+    assert.ok(boundCalls<=3,`expected quick closure without extra rounds, got ${boundCalls} bound calls`);
 });

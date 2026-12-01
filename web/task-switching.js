@@ -29,7 +29,9 @@ export function buildDispatch(layout, recipes, hauling, residentFacilities) {
     for (const [key, sites] of locations) {
         const recipe = byItem.get(key);
         if (!recipe || residentFacilities.has(recipe.facility)) continue;
-        const requirements = recipe.aniimo ? [recipe.aniimo] : (recipe.jobs || []).map(([, ability, level]) => [ability, level]);
+        const requirements = recipe.aniimo
+            ? [[recipe.aniimo[0], (recipe.raw_materials?.length || recipe.ingredients?.length) ? 1 : recipe.aniimo[1]]]
+            : (recipe.jobs || []).map(([, ability, level]) => [ability, level]);
         for (const site of sites.filter(s=>!s.occupied)) for (const [ability, level] of requirements) {
             opportunities.push({ ...site, ability, level, family: ability === 'Leisure' ? recipe.family : null });
         }

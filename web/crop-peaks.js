@@ -1,14 +1,103 @@
 import { workerTravelSeconds } from './worker-travel.js';
-import { dispatchLocations } from './task-switching.js';
-import { prepareRecurringCropWork, firstGrowerCopy, MAX_GROWER_OUTSIDE, REGROWTH_TARGET_SECONDS } from './recurring-crops.js';
+import { dispatchLocations, TASK_SWITCHING } from './task-switching.js';
+import { prepareRecurringCropWork, firstGrowerCopy, MAX_GROWER_OUTSIDE, REGROWTH_TARGET_SECONDS, REGROWTH_P95_TARGET_SECONDS } from './recurring-crops.js';
 
 const EPS=1e-8;
 export const CROP_PEAK_TARGET_SECONDS=100;
 export const criticalCropJob = name => ['Reaping','Logging','Collecting','Reclaiming','Sowing'].includes(name);
 
+function haulingSources(layout) {
+    const stores=layout.storages||[];
+    const sources=[];
+    for(const piece of layout.pieces){
+        for(const site of piece.members){
+            const point=[site.x+site.w/2,site.y+site.h/2];
+            // site.weight is actual hauling trips/hour (including plot harvest pickups
+            // and buffered/byproduct trips); fall back to jobs/batchWeight in synthetic tests.
+            const rate=site.weight>0
+                ? site.weight/3600
+                : (site.jobs?.reduce((sum,j)=>sum+Math.max(0,j.rate||0),0) || (site.batchWeight??0)/3600);
+            if(!(rate>0))continue;
+            const distances=stores.map(s=>workerTravelSeconds(Math.hypot(point[0]-s.x-s.w/2,point[1]-s.y-s.h/2)));
+            let nearest=0,nearestIdx=0;
+            if(distances.length){
+                nearest=distances[0];
+                for(let k=1;k<distances.length;k++)if(distances[k]<nearest){nearest=distances[k];nearestIdx=k;}
+            }
+            sources.push({point,rate,distances,nearest,nearestIdx});
+        }
+    }
+    const storeWeights=stores.map(()=>0);
+    for(const source of sources)if(stores.length)storeWeights[source.nearestIdx]+=source.rate;
+    const totalStoreW=storeWeights.reduce((a,b)=>a+b,0);
+    let courierSeconds=0,courierWeight=0;
+    for(const source of sources){
+        if(!source.distances.length)continue;
+        const approach=totalStoreW>0
+            ? source.distances.reduce((sum,d,idx)=>sum+d*storeWeights[idx],0)/totalStoreW
+            : source.distances.reduce((a,b)=>a+b,0)/source.distances.length;
+        courierSeconds+=source.rate*(source.nearest+approach);
+        courierWeight+=source.rate;
+    }
+    courierSeconds=courierWeight?courierSeconds/courierWeight:0;
+    const storageOrigins=stores.map((s,idx)=>({
+        point:[s.x+s.w/2,s.y+s.h/2],
+        weight:totalStoreW>0?storeWeights[idx]:1,
+    }));
+    return {stores,sources,courierSeconds,storageOrigins};
+}
+
+function growerCourierSeconds(sources,workOrigins,fallbackSeconds) {
+    if(!sources.length||!workOrigins.length)return fallbackSeconds;
+    const originTotal=workOrigins.reduce((s,o)=>s+(o.weight||0),0);
+    if(!(originTotal>EPS))return fallbackSeconds;
+    let totalTrip=0,totalRate=0;
+    for(const source of sources){
+        if(!source.distances.length)continue;
+        let approach=0;
+        for(const origin of workOrigins){
+            approach+=origin.weight*workerTravelSeconds(Math.hypot(source.point[0]-origin.point[0],source.point[1]-origin.point[1]));
+        }
+        totalTrip+=source.rate*(approach/originTotal+source.nearest);
+        totalRate+=source.rate;
+    }
+    return totalRate>EPS?totalTrip/totalRate:fallbackSeconds;
+}
+
+// Free-worker dispatch equilibrium for hauling contention: any mobile worker
+// with Hauling >= 1 (including crop growers) competes for incoming deliveries
+// (from workshops, mines, wells and harvested plots) whenever free or when
+// another courier is busy on a delivery.
+function solveHaulingEquilibrium(totalHauling,workers,externalFree=0) {
+    if(!(totalHauling>EPS))return workers.map(()=>0);
+    const active=workers.map((w,i)=>({...w,i,haul:0})).filter(w=>w.freeNonHaul>EPS);
+    if(!active.length&&!(externalFree>EPS))return workers.map(()=>0);
+    let extHaul=0;
+    for(let iter=0;iter<16;iter++){
+        const extFree=Math.max(0,externalFree-extHaul);
+        let sumFree=extFree;
+        for(const w of active)sumFree+=Math.max(0,w.freeNonHaul-w.haul);
+        if(!(sumFree>EPS))break;
+        const nextExt=Math.min(externalFree,totalHauling*(extFree/sumFree));
+        let maxDiff=Math.abs(nextExt-extHaul);
+        extHaul=nextExt;
+        for(const w of active){
+            const f=Math.max(0,w.freeNonHaul-w.haul);
+            const target=Math.min(w.freeNonHaul,totalHauling*(f/sumFree)*w.scale);
+            const next=0.5*w.haul+0.5*target;
+            maxDiff=Math.max(maxDiff,Math.abs(next-w.haul));
+            w.haul=next;
+        }
+        if(maxDiff<1e-6)break;
+    }
+    const out=workers.map(()=>0);
+    for(const w of active)out[w.i]=w.haul;
+    return out;
+}
+
 export function cropPeakInput({layout,recipes,members,busy,permanent=[],routes=[],limit=Infinity,delivery=[]}) {
     const locations=dispatchLocations(layout),byRecipe=new Map(recipes.map(r=>[`${r.facility}|${r.name}`,r]));
-    const outside=members.map(()=>({busy:0,seconds:0,origins:[],workshop:0,plotWork:0}));
+    const outside=members.map(()=>({busy:0,seconds:0,origins:[],workshop:0,plotWork:0,criticalWork:0}));
     const critical=members.map(()=>0),reference=new Map(),assigned=new Map();
     for(const r of routes){
         if(!(r.job_rate>0)||!outside[r.member])continue;
@@ -16,7 +105,7 @@ export function cropPeakInput({layout,recipes,members,busy,permanent=[],routes=[
         const work=(r.jobs||[]).reduce((sum,[,n])=>sum+n,0)+(r.walking||0);
         const urgent=(r.jobs||[]).some(([name])=>criticalCropJob(name));
         if(r.facility==='Farmland'||r.facility==='Woodland')outside[r.member].plotWork+=work;
-        if(urgent)critical[r.member]+=work;
+        if(urgent){critical[r.member]+=work;outside[r.member].criticalWork+=work;}
         else {outside[r.member].busy+=work;outside[r.member].seconds+=work*work/(r.visits||r.job_rate);}
         for(const [name,load] of r.jobs||[]){
             const job=recipe?.jobs?.find(j=>j[0]===name);
@@ -32,20 +121,7 @@ export function cropPeakInput({layout,recipes,members,busy,permanent=[],routes=[
         for(const site of locations.get(`${r.facility}|${r.item}`)||[])outside[r.member].origins.push({point:site.point,weight:site.rate});
     }
     const loads=busy.map((n,i)=>n+(delivery.find(([id])=>id===i)?.[1]||0));
-    const sources=layout.pieces.flatMap(p=>p.members.flatMap(s=>(s.jobs||[{item:s.crop,rate:(s.batchWeight??s.weight??0)/3600}])
-        .filter(j=>j.rate>0).map(j=>({point:[s.x+s.w/2,s.y+s.h/2],rate:j.rate})))),stores=layout.storages||[];
-    const point=s=>[s.x+s.w/2,s.y+s.h/2];
-    // Every courier picks from the same sources and returns to the same stores.
-    let duration=0;
-    if(stores.length && sources.length && delivery.some(([,n])=>n>0)){
-        let trip=0,total=0;
-        for(const source of sources){
-            const distances=stores.map(s=>workerTravelSeconds(Math.hypot(point(s)[0]-source.point[0],point(s)[1]-source.point[1])));
-            trip+=source.rate*(Math.min(...distances)+distances.reduce((a,b)=>a+b,0)/distances.length);
-            total+=source.rate;
-        }
-        duration=total>0?trip/total:0;
-    }
+    const {stores,sources,courierSeconds:duration,storageOrigins}=haulingSources(layout);
     outside.forEach((o,i)=>{
         const measured=o.busy;
         const hauling=delivery.find(([id])=>id===i)?.[1]||0;
@@ -56,9 +132,10 @@ export function cropPeakInput({layout,recipes,members,busy,permanent=[],routes=[
             // A courier can finish at any storage then take any new pickup.
             // Use complete trips, never workload-per-production-batch as duration.
             o.tripSeconds=duration;
-            o.storageOrigins=stores.map(store=>({point:point(store),weight:1}));
+            o.storageOrigins=storageOrigins;
             o.seconds+=hauling*duration;
-            for(const store of stores)o.origins.push({point:point(store),weight:duration>0?hauling/duration/stores.length:0});
+            const totalStoreW=storageOrigins.reduce((s,st)=>s+st.weight,0);
+            for(const store of storageOrigins)o.origins.push({point:store.point,weight:duration>0&&totalStoreW>0?hauling/duration*(store.weight/totalStoreW):0});
         }
         o.seconds=measured+hauling>0?o.seconds/(measured+hauling):0;
         // Watering and deliveries consume availability, but never create urgent jobs.
@@ -85,10 +162,51 @@ export function cropPeakInput({layout,recipes,members,busy,permanent=[],routes=[
             }
         }
     }
-    const counts=loads.map((n,i)=>Math.min(members[i].count,Math.max(permanent[i]||0,Math.ceil(n-1e-6))));
+    const counts=loads.map((n,i)=>Math.min(members[i]?.count??0,Math.max(permanent[i]||0,Math.ceil(n-1e-6))));
+    // Co-courier workshop spillover: when another active courier spends sustained
+    // time (>=10%) on non-plot workshop jobs, its hauling capacity drops to zero
+    // during workshop batches and its deliveries spill onto remaining couriers.
+    const courierMobile=counts.map((c,i)=>Math.max(0,(c||0)-(permanent[i]||0)));
+    const courierFree=outside.map((o,i)=>{
+        if(!(o.hauling>EPS)||!(courierMobile[i]>0))return 0;
+        const nonHaul=Math.max(0,(busy[i]||0)-(permanent[i]||0));
+        return Math.max(0,courierMobile[i]-nonHaul);
+    });
+    const totalCourierFree=courierFree.reduce((s,n)=>s+n,0);
+    const workshopRisk=outside.map((o,i)=>{
+        if(!(courierFree[i]>EPS)||!(o.workshop>EPS))return {prob:0,lost:0};
+        const fullWs=Math.min(courierMobile[i],Math.floor(o.workshop+EPS));
+        const partialWs=fullWs<courierMobile[i]?Math.max(0,o.workshop-fullWs):0;
+        if(!(partialWs>EPS))return {prob:0,lost:0};
+        const cleanCopies=Math.max(0,courierMobile[i]-fullWs-1);
+        const lost=Math.min(Math.max(0,1-partialWs),Math.max(0,courierFree[i]-cleanCopies));
+        return lost>EPS?{prob:partialWs,lost}:{prob:0,lost:0};
+    });
+    if(totalCourierFree>EPS){
+        for(let i=0;i<outside.length;i++){
+            const o=outside[i];
+            if(!(o.hauling>EPS)||!(o.plotWork>EPS)||!(courierFree[i]>EPS))continue;
+            let quietProb=1,expectedLost=0;
+            for(let j=0;j<outside.length;j++){
+                if(j===i||!(workshopRisk[j].prob>EPS))continue;
+                quietProb*=(1-workshopRisk[j].prob);
+                expectedLost+=workshopRisk[j].prob*workshopRisk[j].lost;
+            }
+            const surgeProb=1-quietProb;
+            if(surgeProb>=0.10&&expectedLost>EPS){
+                const condLost=expectedLost/surgeProb;
+                const remFree=Math.max(courierFree[i],totalCourierFree-condLost);
+                const surgeHaul=o.hauling*(totalCourierFree/remFree);
+                if(surgeHaul>o.hauling+EPS){
+                    o.haulingSurge=surgeHaul;
+                    o.haulingSurgeFraction=surgeProb;
+                }
+            }
+        }
+    }
     // Preserve the solver's checked mean allocation. Only duplicate copies of
     // real crop pools can be activated; an unrelated idle pool needs a new solve.
-    const candidates=members.map((m,i)=>({...m,count:critical[i]>0?m.count:Math.min(m.count,counts[i])}));
+    const candidates=members.map((m,i)=>({...m,count:critical[i]>0?(m?.count??0):Math.min(m?.count??0,counts[i]??0)}));
     return {members:candidates,counts,permanent,jobs,outside,limit};
 }
 
@@ -97,7 +215,8 @@ export function growerOutsideLoad({outside,permanent=[]},counts) {
     let maximum=0;
     for(const [i,o] of outside.entries()){
         const mobile=counts[i]-(permanent[i]||0);
-        if(mobile>0 && o.plotWork>EPS){
+        const cropLoad=o.criticalWork ?? o.plotWork;
+        if(mobile>0 && cropLoad>EPS){
             const first=firstGrowerCopy(mobile,o);
             maximum=Math.max(maximum,Math.min(1,o.workshop-first));
         }
@@ -113,11 +232,14 @@ export function keepsGrowerAvailability(load,reference) {
 // All plots release critical work together. Watering remains average demand.
 // Workers finish an already-started job before approaching a new request. Equal
 // availability rotates across samples; proximity is never a dispatch priority.
-export function selectCropPeakTeam({members,counts,permanent=[],jobs,outside=[],limit=Infinity,targetSeconds,recommend=true}) {
+export function selectCropPeakTeam({members,counts,permanent=[],jobs,outside=[],limit=Infinity,targetSeconds,p95TargetSeconds,recommend=true}) {
     jobs=jobs.filter(j=>j.ability!=='Water' && j.name!=='Watering');
     const recurring=jobs.every(j=>Number.isFinite(j.cycle)&&j.cycle>0);
     targetSeconds??=recurring?REGROWTH_TARGET_SECONDS:CROP_PEAK_TARGET_SECONDS;
-    const meetsTarget=seconds=>recurring ? seconds<targetSeconds : seconds<=targetSeconds+EPS;
+    p95TargetSeconds??=recurring?REGROWTH_P95_TARGET_SECONDS:Infinity;
+    const meetsTarget=res=>recurring
+        ? (res.completion<targetSeconds && (!Number.isFinite(res.p95) || res.p95<p95TargetSeconds))
+        : res.completion<=targetSeconds+EPS;
     const active=members.map((m,i)=>Math.max(counts[i]||0,permanent[i]||0));
     const simulate=allocation=>{
         if(!jobs.length)return {wait:0,completion:0,worstCompletion:0,shares:{},copyShares:{}};
@@ -199,33 +321,57 @@ export function selectCropPeakTeam({members,counts,permanent=[],jobs,outside=[],
         return scenariosByTeam.get(key);
     };
     const originalTeam=active.join(',');
-    let result=evaluate(active,true);const beforeWait=result.wait,beforeCompletion=result.completion;
-    const better=(a,b)=>(a.uncovered||0)<(b.uncovered||0) || a.completion<b.completion-EPS
-        || (Math.abs(a.completion-b.completion)<=EPS && a.wait<b.wait-EPS);
+    let result=evaluate(active,true);const beforeWait=result.wait,beforeCompletion=result.completion,beforeP95=result.p95;
+    const better=(a,b)=>{
+        if((a.uncovered||0)!==(b.uncovered||0))return (a.uncovered||0)<(b.uncovered||0);
+        // When both candidates already clear the mean deadline, optimize the p95 tail first.
+        if(recurring && a.completion<targetSeconds && b.completion<targetSeconds && Number.isFinite(a.p95) && Number.isFinite(b.p95)){
+            if(Math.abs(a.p95-b.p95)>EPS)return a.p95<b.p95;
+        }
+        return a.completion<b.completion-EPS
+            || (Math.abs(a.completion-b.completion)<=EPS && a.wait<b.wait-EPS);
+    };
+    const improvesMeaningfully=(cand,cur)=>{
+        const meanGain=cur.completion-cand.completion;
+        if(cur.completion>=targetSeconds)return meanGain>=1.0;
+        const p95Gain=Number.isFinite(cur.p95)&&Number.isFinite(cand.p95)?cur.p95-cand.p95:0;
+        return meanGain>=1.0 || p95Gain>=1.5;
+    };
     const improve=(allocation,initial,available,floor=counts,cap=limit)=>{
         let current=initial;
         // Each pass adds one copy. Stop at the deadline, not at the smallest wait.
         // The finite safety bound also covers callers without an RV limit.
         const ceiling=Number.isFinite(cap)?cap:allocation.reduce((a,b)=>a+b,0)+jobs.length;
-        while(!meetsTarget(current.completion) && allocation.reduce((a,b)=>a+b,0)<ceiling){
+        const isSuggested=(id,countAfter)=>Boolean(members[id]?.catalogTemplate || members[id]?.assumed || countAfter>(members[id]?.count??0));
+        while(!meetsTarget(current) && allocation.reduce((a,b)=>a+b,0)<ceiling){
             let best=null;
             for(let id=0;id<members.length;id++){
                 if(!available(id,allocation) || !jobs.some(j=>(!j.eligibleMembers||j.eligibleMembers.includes(id)) && Number.isFinite(j.seconds[id])))continue;
                 allocation[id]++;const candidate=evaluate(allocation);allocation[id]--;
-                if(better(candidate,current)&&(!best||better(candidate,best.result)))best={id,result:candidate};
+                if(!better(candidate,current))continue;
+                // Do not pile on extra Suggested / Crop support copies when they cannot reach
+                // the target and shave less than 1 second off mean/p95 completion.
+                if(isSuggested(id,allocation[id]+1) && !meetsTarget(candidate)
+                    && (candidate.uncovered||0)>=(current.uncovered||0)
+                    && !improvesMeaningfully(candidate,current))continue;
+                if(!best||better(candidate,best.result))best={id,result:candidate};
             }
             if(!best)break;
             allocation[best.id]++;current=best.result;
         }
         // Remove any now-redundant additions, without touching mean-production staff.
         for(let id=0;id<members.length;id++)while(allocation[id]>(floor[id]||0)){
+            const wasSuggested=isSuggested(id,allocation[id]);
             allocation[id]--;const candidate=evaluate(allocation);
-            if(meetsTarget(candidate.completion))current=candidate;
+            const redundantSuggested=!meetsTarget(current) && wasSuggested
+                && (candidate.uncovered||0)<=(current.uncovered||0)
+                && !improvesMeaningfully(current,candidate);
+            if(meetsTarget(candidate) || redundantSuggested)current=candidate;
             else {allocation[id]++;break;}
         }
         return current;
     };
-    result=improve(active,result,(id,allocation)=>!members[id].assumed&&allocation[id]<members[id].count);
+    result=improve(active,result,(id,allocation)=>members[id]&&(!members[id].assumed||members[id].catalogTemplate)&&allocation[id]<(members[id].count??0));
     // Measure a single removal with the final team and the same eight arrival
     // scenarios. Copies of a pool are interchangeable for this comparison.
     const withoutHelper=active.map((n,id)=>{
@@ -234,67 +380,44 @@ export function selectCropPeakTeam({members,counts,permanent=[],jobs,outside=[],
         remaining[id]--;
         return evaluate(remaining).completion;
     });
+    const isRarePool=m=>Boolean(m&&(m.rare||/\b(?:Prismana|Legendary|Irisalis|Somniwing)\b/i.test(`${m.name||''} ${m.form||''}`)||/(?:prismana|legendary|irisalis|somniwing)/i.test(m.catalogId||'')));
+    const hasNonRareForJob=id=>{
+        const myJobs=jobs.filter(j=>(!j.eligibleMembers||j.eligibleMembers.includes(id))&&Number.isFinite(j.seconds[id]));
+        return myJobs.length>0&&myJobs.every(j=>members.some((m,other)=>other!==id&&!isRarePool(m)&&(!j.eligibleMembers||j.eligibleMembers.includes(other))&&Number.isFinite(j.seconds[other])));
+    };
+    const recommendable=id=>!isRarePool(members[id])||!hasNonRareForJob(id);
     const proposed=[...active];
-    const recommendation=recommend&&!meetsTarget(result.completion)
-        ?improve(proposed,result,(id)=>true,active):result;
+    const recommendation=recommend&&!meetsTarget(result)
+        ?improve(proposed,result,recommendable,active):result;
     const required=[...proposed];
-    const shortfall = recommend && !meetsTarget(recommendation.completion)
-        ? improve(required,recommendation,()=>true,proposed,required.reduce((a,b)=>a+b,0)+8) : recommendation;
+    const shortfall = recommend && !meetsTarget(recommendation)
+        ? improve(required,recommendation,recommendable,proposed,required.reduce((a,b)=>a+b,0)+8) : recommendation;
     // Candidate comparisons only consume timing. Materialize the full dispatch
     // shares once if a different team supplied the accepted timing.
     if (recurring && active.join(',')!==originalTeam)
         result=recurringWork(active,true);
-    return {...result,recurring,growerOutsideLoad:growerOutsideLoad({outside,permanent},active),counts:active,baseCounts:[...counts],withoutHelper,beforeWait,beforeCompletion,targetSeconds,
-        targetMet:meetsTarget(result.completion),
+    return {...result,recurring,growerOutsideLoad:growerOutsideLoad({outside,permanent},active),counts:active,baseCounts:[...counts],withoutHelper,beforeWait,beforeCompletion,beforeP95,targetSeconds,p95TargetSeconds,
+        targetMet:meetsTarget(result),
         additions:proposed.flatMap((n,member)=>n>active[member]?[{member,count:n-active[member]}]:[]),
         shortfall:required.flatMap((n,member)=>n>proposed[member]?[{member,count:n-proposed[member],abilities:members[member].abilities}]:[]),
         shortfallCompletion:shortfall.completion,
-        recommendedCompletion:recommendation.completion,recommendedTargetMet:meetsTarget(recommendation.completion)};
+        recommendedCompletion:recommendation.completion,recommendedP95:recommendation.p95,recommendedTargetMet:meetsTarget(recommendation)};
 }
 
 // Generated teams retain each shift's real production allocation. Peak helpers
 // duplicate eligible crop pools; permanent posts are never treated as free staff.
-export function plannedCropPeakTeam({layout,recipes,pools,limit=Infinity,recommend=true}) {
+export function plannedCropPeakTeam({layout,recipes,pools,limit=Infinity,recommend=true,haulingBusy=0}) {
     const locations=dispatchLocations(layout);
-    const members=pools.map(p=>({count:p.count,abilities:p.abilities}));
+    const members=pools.map(p=>({
+        count:p.count,
+        abilities:p.abilities,
+        name:p.name??p.entry?.name,
+        form:p.form??p.entry?.form,
+        catalogId:p.catalogId??p.entry?.id,
+        rare:p.rare??p.entry?.rare,
+    }));
     const permanent=pools.map(p=>Math.round((p.allocations||[]).filter(a=>a.fixed).reduce((n,a)=>n+a.busy,0)));
-    const stores=layout.storages||[];
-    const sources=layout.pieces.flatMap(piece=>piece.members.flatMap(site=>(site.jobs||[{item:site.crop,rate:(site.batchWeight??site.weight??0)/3600}])
-        .filter(job=>job.rate>0).map(job=>({point:[site.x+site.w/2,site.y+site.h/2],rate:job.rate}))));
-    let courierSeconds=0,courierWeight=0;
-    for(const source of sources){
-        const distances=stores.map(s=>workerTravelSeconds(Math.hypot(source.point[0]-s.x-s.w/2,source.point[1]-s.y-s.h/2)));
-        if(!distances.length)continue;
-        courierSeconds+=source.rate*(Math.min(...distances)+distances.reduce((a,b)=>a+b,0)/distances.length);courierWeight+=source.rate;
-    }
-    courierSeconds=courierWeight?courierSeconds/courierWeight:0;
-    const outside=pools.map(p=>{
-        let busy=0,weighted=0;const origins=[];
-        for(const a of p.allocations||[]){
-            if(!a.fixed&&!a.critical){busy+=a.busy;weighted+=a.busy*(a.ability==='Hauling'?courierSeconds:(a.duration||0));}
-            if(a.ability==='Hauling')for(const store of stores)origins.push({point:[store.x+store.w/2,store.y+store.h/2],weight:stores.length? a.busy/stores.length:0});
-            const sites=a.point?[{point:a.point,rate:1}]:(locations.get(a.siteKey)||[]);
-            for(const site of sites)origins.push({point:site.point,weight:site.rate});
-        }
-        const accounted=(p.allocations||[]).reduce((sum,a)=>sum+a.busy,0);
-        const switching=Math.max(0,(p.busy||0)-accounted);
-        if(switching>EPS){
-            let duration=0,total=0;
-            for(const recipe of recipes){
-                const requirements=recipe.aniimo?[recipe.aniimo]:(recipe.jobs||[]).map(([,ability,level])=>[ability,level]);
-                if(!requirements.some(([ability,level])=>(p.abilities[ability]||0)>=level))continue;
-                for(const site of (locations.get(`${recipe.facility}|${recipe.name}`)||[]).filter(s=>!s.occupied))for(const origin of origins){
-                    const weight=site.rate*origin.weight;
-                    duration+=weight*2*workerTravelSeconds(Math.hypot(site.point[0]-origin.point[0],site.point[1]-origin.point[1]));total+=weight;
-                }
-            }
-            busy+=switching;weighted+=switching*(total?duration/total:0);
-        }
-        const hauling=(p.allocations||[]).filter(a=>!a.fixed&&!a.critical&&a.ability==='Hauling').reduce((sum,a)=>sum+a.busy,0);
-        const storageOrigins=stores.map(s=>({point:[s.x+s.w/2,s.y+s.h/2],weight:1}));
-        return {busy,seconds:busy>0?weighted/busy:0,hauling,tripSeconds:courierSeconds,storageOrigins,
-            otherSeconds:busy>hauling?(weighted-hauling*courierSeconds)/(busy-hauling):0,origins};
-    });
+    const {stores,sources,courierSeconds,storageOrigins}=haulingSources(layout);
     const jobs=[];
     for(const recipe of recipes){
         if(!['Farmland','Woodland'].includes(recipe.facility))continue;
@@ -315,9 +438,102 @@ export function plannedCropPeakTeam({layout,recipes,pools,limit=Infinity,recomme
             }
         }
     }
-    pools.forEach((pool,i)=>{
-        outside[i].peakOrigins=jobs.filter(j=>(pool.abilities[j.ability]||0)>=j.level).map(j=>({point:j.point,weight:j.weight||1}));
-        if(!outside[i].origins.length)outside[i].origins=outside[i].peakOrigins;
+    const peakOriginsByPool=pools.map(pool=>jobs.filter(j=>(pool.abilities[j.ability]||0)>=j.level).map(j=>({point:j.point,weight:j.weight||1})));
+    const poolMeta=pools.map((p,i)=>{
+        const mobile=Math.max(0,(p.count||0)-(permanent[i]||0));
+        const hasHauling=(p.abilities?.Hauling||0)>=1;
+        let explicitHauling=0,nonHaulAlloc=0,otherAllocBusy=0,otherAllocWeighted=0;
+        const workOrigins=[];
+        for(const a of p.allocations||[]){
+            if(!a.fixed){
+                if(a.ability==='Hauling')explicitHauling+=a.busy;
+                else{
+                    nonHaulAlloc+=a.busy;
+                    if(!a.critical){otherAllocBusy+=a.busy;otherAllocWeighted+=a.busy*(a.duration||0);}
+                }
+            }
+            if(a.ability!=='Hauling'){
+                const sites=a.point?[{point:a.point,rate:1}]:(locations.get(a.siteKey)||[]);
+                for(const site of sites)workOrigins.push({point:site.point,weight:site.rate});
+            }
+        }
+        const effectiveOrigins=workOrigins.length?workOrigins:peakOriginsByPool[i];
+        const pureCourier=explicitHauling>EPS&&nonHaulAlloc<=EPS;
+        const tripSec=hasHauling&&stores.length&&sources.length&&!pureCourier
+            ? growerCourierSeconds(sources,effectiveOrigins,courierSeconds)
+            : courierSeconds;
+        const scale=courierSeconds>EPS?Math.max(1,tripSec/courierSeconds):1;
+        const freeNonHaul=mobile>0&&hasHauling?Math.max(0,mobile-nonHaulAlloc):0;
+        return {mobile,hasHauling,explicitHauling,nonHaulAlloc,otherAllocBusy,otherAllocWeighted,workOrigins,effectiveOrigins,tripSec,scale,freeNonHaul};
+    });
+    const poolHauling=poolMeta.reduce((sum,m)=>sum+(m.mobile>0?m.explicitHauling:0),0);
+    const totalHauling=Math.max(poolHauling,typeof haulingBusy==='number'?haulingBusy:0);
+    const externalFree=poolHauling<=EPS&&totalHauling>EPS?Math.ceil(totalHauling-1e-6):0;
+    const activeHauling=stores.length&&sources.length&&totalHauling>EPS
+        ? solveHaulingEquilibrium(totalHauling,poolMeta.map(m=>({freeNonHaul:m.freeNonHaul,scale:m.scale})),externalFree)
+        : poolMeta.map(()=>0);
+    const outside=pools.map((p,i)=>{
+        const m=poolMeta[i];
+        let hauling=m.explicitHauling;
+        if(totalHauling>EPS&&m.hasHauling&&stores.length&&sources.length){
+            if(m.mobile>0){
+                hauling=Math.max(m.explicitHauling,activeHauling[i]);
+            }else if((p.count||0)===0&&!permanent[i]){
+                const withCand=solveHaulingEquilibrium(
+                    totalHauling,
+                    [...poolMeta.map(x=>({freeNonHaul:x.freeNonHaul,scale:x.scale})),{freeNonHaul:1,scale:m.scale}],
+                    externalFree
+                );
+                hauling=withCand.at(-1);
+            }
+        }
+        const origins=[...m.workOrigins];
+        if(hauling>EPS&&stores.length){
+            const totalStoreW=storageOrigins.reduce((s,st)=>s+st.weight,0);
+            for(const store of storageOrigins)origins.push({point:store.point,weight:totalStoreW>0?hauling*(store.weight/totalStoreW):hauling/stores.length});
+        }
+        let otherBusy=m.otherAllocBusy,otherWeighted=m.otherAllocWeighted;
+        const accounted=(p.allocations||[]).reduce((sum,a)=>sum+a.busy,0);
+        const switching=p.tasks instanceof Map
+            ? (p.tasks.get(TASK_SWITCHING)||0)
+            : Math.max(0,(p.meanBusy??p.busy??0)-accounted);
+        if(switching>EPS){
+            let nonCropDur=0,nonCropTotal=0,allDur=0,allTotal=0;
+            for(const recipe of recipes){
+                const requirements=recipe.aniimo
+                    ? [[recipe.aniimo[0], (recipe.raw_materials?.length || recipe.ingredients?.length) ? 1 : recipe.aniimo[1]]]
+                    : (recipe.jobs||[]).map(([,ability,level])=>[ability,level]);
+                if(!requirements.some(([ability,level])=>(p.abilities[ability]||0)>=level))continue;
+                const isCrop=recipe.facility==='Farmland'||recipe.facility==='Woodland';
+                for(const site of (locations.get(`${recipe.facility}|${recipe.name}`)||[]).filter(s=>!s.occupied))for(const origin of origins){
+                    const weight=site.rate*origin.weight;
+                    const leg=weight*2*workerTravelSeconds(Math.hypot(site.point[0]-origin.point[0],site.point[1]-origin.point[1]));
+                    allDur+=leg;allTotal+=weight;
+                    if(!isCrop){nonCropDur+=leg;nonCropTotal+=weight;}
+                }
+            }
+            if(m.hasHauling&&totalHauling>EPS&&stores.length&&sources.length){
+                // Hauling contention is modeled directly via `hauling` + `tripSec` + `storageOrigins`;
+                // retain switching only when non-crop workshop distractions also exist.
+                if(nonCropTotal>EPS){
+                    const remSwitch=Math.max(0,switching-hauling);
+                    otherBusy+=remSwitch;
+                    otherWeighted+=remSwitch*(nonCropDur/nonCropTotal);
+                }
+            }else{
+                otherBusy+=switching;
+                otherWeighted+=switching*(allTotal?allDur/allTotal:0);
+            }
+        }
+        const cap=Math.max(1,m.mobile);
+        const busy=Math.min(cap,otherBusy+hauling);
+        const effHauling=Math.min(hauling,busy);
+        const effOther=Math.max(0,busy-effHauling);
+        const otherSeconds=effOther>EPS&&otherBusy>EPS?otherWeighted/otherBusy:0;
+        const seconds=busy>EPS?(effOther*otherSeconds+effHauling*m.tripSec)/busy:0;
+        const finalOrigins=origins.length?origins:peakOriginsByPool[i];
+        return {busy,seconds,hauling:effHauling,tripSeconds:m.tripSec,storageOrigins,
+            otherSeconds,origins:finalOrigins,peakOrigins:peakOriginsByPool[i]};
     });
     return selectCropPeakTeam({members,counts:pools.map(p=>p.count),permanent,outside,jobs,limit,recommend});
 }

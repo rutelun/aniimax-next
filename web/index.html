@@ -55,11 +55,19 @@
                 <div class="planner-rv-settings">
                     <div class="planner-rv input-field">
                         <label for="home-level">RV level</label>
-                        <select id="home-level"></select>
-                    </div>
-                    <div class="input-field" id="level-up-target-row">
-                        <label for="level-up-target">Level up to RV</label>
-                        <select id="level-up-target"></select>
+                        <div class="rv-picker">
+                            <div class="rv-stepper">
+                                <button type="button" class="rv-step-btn" id="home-level-dec" aria-label="Decrease RV level">−</button>
+                                <input type="number" id="home-level" class="rv-number" min="1" max="22" step="1" inputmode="numeric" value="22">
+                                <button type="button" class="rv-step-btn" id="home-level-inc" aria-label="Increase RV level">+</button>
+                            </div>
+                            <div class="rv-slider-wrap">
+                                <input type="range" id="home-level-slider" class="rv-slider" min="1" max="22" step="1" value="22" aria-label="RV level">
+                                <div class="rv-slider-ticks" aria-hidden="true">
+                                    <span>1</span><span>8</span><span>15</span><span>22</span>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                 </div>
 
@@ -104,15 +112,23 @@
                                         <h3 id="planner-team-label">Plan with</h3>
                                         <div class="tabs planner-team-options" role="radiogroup" aria-labelledby="planner-team-label" aria-describedby="aniimo-setup-hint">
                                             <label><input type="radio" name="aniimo-setup" id="aniimo-custom" value="custom"> My Aniimo</label>
-                                            <label><input type="radio" name="aniimo-setup" id="aniimo-minimum" value="minimum"> Minimum</label>
-                                            <label><input type="radio" name="aniimo-setup" id="aniimo-best" value="best" checked> Best</label>
+                                            <label><input type="radio" name="aniimo-setup" id="aniimo-best" value="best" checked> Any Aniimo</label>
                                         </div>
                                         <div class="aniimo-setup-panel" id="aniimo-setup-panel">
                                             <p class="hint small" id="aniimo-setup-hint"></p>
-                                            <details class="explain" id="ability-level-settings">
-                                                <summary>Ability levels</summary>
+                                            <div class="ability-level-settings" id="ability-level-settings">
+                                                <label class="planner-checkbox best-personalities-toggle"><input type="checkbox" id="aniimo-best-personalities" checked><span>Use best personalities</span></label>
+                                                <div class="ability-levels-head">
+                                                    <span class="ability-levels-title">Ability levels</span>
+                                                    <div class="ability-level-presets" id="ability-level-presets" role="group" aria-label="Set all ability levels">
+                                                        <button type="button" data-ability-preset="1">1</button>
+                                                        <button type="button" data-ability-preset="2">2</button>
+                                                        <button type="button" data-ability-preset="3">3</button>
+                                                        <button type="button" data-ability-preset="max">Max</button>
+                                                    </div>
+                                                </div>
                                                 <div class="ability-levels" id="ability-levels"></div>
-                                            </details>
+                                            </div>
                                             <details id="roster-config" class="explain roster-config" open hidden>
                                                 <summary>My Aniimo <span id="roster-config-count"></span></summary>
                                                 <div class="roster-editor" id="roster-editor"></div>
@@ -242,9 +258,9 @@
 
                 <div class="planner-submit">
                 <div class="season" id="electricity-section">
-                    <label class="planner-checkbox"><input type="checkbox" id="electricity-on"><span>E-mode</span></label>
+                    <label class="planner-checkbox"><input type="checkbox" id="electricity-on" checked><span>E-mode</span></label>
                     <p class="hint small" id="electricity-short-hint">Power workshops with Generators and Poles instead of workers.</p>
-                    <p class="hint small" id="electricity-best-minimum-note" hidden>Best and Minimum compare E-mode with normal production and count the Lightning Aniimo needed to run the generators.</p>
+                    <p class="hint small" id="electricity-best-minimum-note" hidden>Any Aniimo compares E-mode with normal production and counts the Lightning Aniimo needed to run the generators.</p>
                 </div>
 
                     <div class="planner-submit-actions">
@@ -357,8 +373,12 @@
                             </section>
                         </div>
                         <section id="roster-swaps" aria-labelledby="roster-swaps-heading" hidden>
-                            <div class="roster-swaps-heading"><h3 id="roster-swaps-heading">Roster swaps</h3><span id="roster-swaps-unit">Home Coins/hour</span></div>
+                            <div class="roster-swaps-heading">
+                                <h3 id="roster-swaps-heading">Roster swaps</h3>
+                                <span id="roster-swaps-unit">Home Coins/hour</span>
+                            </div>
                             <div id="roster-swaps-grid"></div>
+                            <p class="hint small" id="roster-swaps-empty" hidden></p>
                         </section>
                         <details class="explain plan-upgrade-details" id="level-up-card" hidden>
                             <summary id="level-up-summary">Level-Up</summary>
@@ -588,6 +608,31 @@
         </div>
     </dialog>
 
+    <dialog id="confirm-custom-buildings-dialog" class="roster-dialog confirm-dialog" aria-labelledby="confirm-custom-buildings-title">
+        <div class="roster-dialog-head">
+            <h3 id="confirm-custom-buildings-title">Custom buildings are active</h3>
+            <button type="button" class="roster-x" data-close-dialog aria-label="Close">✕</button>
+        </div>
+        <p class="hint" id="confirm-custom-buildings-note"></p>
+        <ul class="custom-buildings-diff" id="confirm-custom-buildings-diff" hidden></ul>
+        <div class="roster-dialog-foot">
+            <button type="button" class="skip-add-btn" id="confirm-custom-buildings-keep">Keep custom</button>
+            <button type="button" class="skip-add-btn confirm-primary-btn" id="confirm-custom-buildings-reset">Use RV defaults</button>
+        </div>
+    </dialog>
+
+    <dialog id="roster-swap-dialog" class="roster-dialog confirm-dialog" aria-labelledby="roster-swap-dialog-title">
+        <div class="roster-dialog-head">
+            <h3 id="roster-swap-dialog-title">Apply roster swap?</h3>
+            <button type="button" class="roster-x" data-close-dialog aria-label="Close">✕</button>
+        </div>
+        <div id="roster-swap-dialog-body" class="roster-swap-dialog-body"></div>
+        <div class="roster-dialog-foot">
+            <button type="button" class="skip-add-btn" data-close-dialog>Cancel</button>
+            <button type="button" class="skip-add-btn confirm-primary-btn" id="roster-swap-apply">Apply &amp; recalculate</button>
+        </div>
+    </dialog>
+
     <!-- Facilities Modal -->
     <dialog id="facilitiesModal" class="modal-dialog wide" aria-labelledby="facilities-modal-title">
         <div class="modal-content wide">
@@ -762,7 +807,7 @@
         document.getElementById('helpToggle')?.addEventListener('click', () => window.showHelp());
         document.getElementById('mathToggle')?.addEventListener('click', () => window.showMath());
         document.getElementById('facilitiesToggle')?.addEventListener('click', () => window.showFacilities?.());
-        document.querySelectorAll('dialog.modal-dialog, dialog#confirm-clear-dialog').forEach(dialog => {
+        document.querySelectorAll('dialog.modal-dialog, dialog#confirm-clear-dialog, dialog#confirm-custom-buildings-dialog, dialog#roster-swap-dialog').forEach(dialog => {
             dialog.addEventListener('click', event => {
                 if (event.target === dialog || event.target.closest('[data-close-dialog]')) dialog.close();
             });

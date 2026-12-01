@@ -91,3 +91,19 @@ test('the busiest grower reports workshop hours for its phase after packing spar
         assert.ok(Math.abs(peak.growerOutsideLoad-expected)<1e-9);
     }
 });
+
+test('selectCropPeakTeam skips Legendary Irisalis/Somniwing additions when a non-rare grower covers all their crop jobs',()=>{
+    const slowJobs=Array.from({length:6},(_,i)=>({
+        id:`p${i}`,key:'Farmland|rice|Dark',name:'Reaping',ability:'Dark',level:1,
+        point:[0,i*4],order:i,cycle:300,weight:1,seconds:[35,35],
+    }));
+    const result=selectCropPeakTeam({
+        members:[
+            {count:1,abilities:{Dark:3},name:'Irisalis',catalogId:'irisalis'},
+            {count:1,abilities:{Dark:3},name:'Dreaple',catalogId:'dreaple'},
+        ],
+        counts:[1,1],limit:4,jobs:slowJobs,recommend:true,
+    });
+    assert.ok(result.additions.length>0,'adds crop support to meet peak target');
+    assert.ok(result.additions.every(a=>a.member===1),'adds non-rare Dreaple instead of Legendary Irisalis');
+});

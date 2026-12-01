@@ -122,12 +122,13 @@ export function solveWithIncumbent(highs, problem, options, incumbent, reuseMode
         }
         const solution = model.getSolution();
         const objective = model.getObjectiveValue();
-        // HiGHS also reports optimal when the requested relative gap is met.
+        // HiGHS also reports optimal when the requested relative/absolute gap is met.
         // Later priorities need the actual dual bound until the gap closes.
-        const dual = integerModel && (status !== statuses.optimal || options.mip_rel_gap > 0)
+        const hasGap = options.mip_rel_gap > 0 || options.mip_abs_gap > 0;
+        const dual = integerModel && (status !== statuses.optimal || hasGap)
             ? model.info.get('mip_dual_bound') : undefined;
         const rounding = 32 * Number.EPSILON * Math.max(1, Math.abs(objective));
-        const openGap = status === statuses.optimal && integerModel && options.mip_rel_gap > 0
+        const openGap = status === statuses.optimal && integerModel && hasGap
             && (!Number.isFinite(dual) || Math.abs(dual - objective) > rounding);
         return {
             Status: openGap ? 'Gap target reached' : status === statuses.optimal ? 'Optimal'
@@ -153,13 +154,16 @@ export function polishSolution(highs, problem, result, trailingRows = []) {
     const section = problem.lp.match(/\nGeneral\n([\s\S]*?)\nEnd/);
     if (!section) return result;
     const integers = [...section[1].matchAll(/\bx(\d+)\b/g)].map(m=>Number(m[1]));
-    if (!integers.every(v=>Number.isFinite(result.values[v]) && Math.abs(result.values[v]-Math.round(result.values[v]))<=1e-7)) return result;
+    if (!integers.every(v=>Number.isFinite(result.values[v]) && Math.abs(result.values[v]-Math.round(result.values[v]))<=1e-5)) return result;
     let refit = reuse.refitNativeShift(highs, problem, integers,
         integers.map(v=>Math.round(result.values[v])), trailingRows);
     if (!refit) {
         const fixed = integers.map(v=>` final_fix_${v}: x${v} = ${Math.round(result.values[v])}`).join('\n');
         const lp = problem.lp.replace('\nBounds\n',`\n${fixed}\nBounds\n`).replace(/\nGeneral\n[\s\S]*\nEnd/,'\nEnd');
-        const refined = highs.solve(lp,{primal_feasibility_tolerance:1e-10,dual_feasibility_tolerance:1e-10});
+        let refined = highs.solve(lp,{primal_feasibility_tolerance:1e-10,dual_feasibility_tolerance:1e-10});
+        if (refined.Status !== 'Optimal') {
+            refined = highs.solve(lp,{primal_feasibility_tolerance:1e-10,dual_feasibility_tolerance:1e-10,presolve:'off'});
+        }
         if (refined.Status !== 'Optimal' || !Number.isFinite(refined.ObjectiveValue) || !refined.Columns) return result;
         refit = {score:refined.ObjectiveValue,values:Array.from({length:problem.variables},(_,i)=>refined.Columns['x'+i]?.Primal ?? 0)};
     }

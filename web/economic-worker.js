@@ -40,7 +40,7 @@ async function evaluate({id, kind, problem, options, reportRecipes, wasmModule})
         const {warm, polish = false, retryPresolveOff = true, rawOptions = false, ...rest} = options ?? {};
         const opts = rawOptions ? rest : planSearchOptions(rest);
         let result = solveWithIncumbent(highs, problem, opts, warm, !rawOptions);
-        if (retryPresolveOff && result.Status === 'Infeasible') {
+        if (retryPresolveOff && result.Status === 'Infeasible' && opts.presolve !== 'off') {
             const retryOpts = !rawOptions && opts.mip_max_nodes <= 1 && opts.mipIterations == null
                 ? {...opts, presolve:'off', mipIterations:opts.incumbentIterations ?? 6000}
                 : {...opts, presolve:'off'};

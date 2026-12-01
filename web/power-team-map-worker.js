@@ -1,7 +1,7 @@
 import {reusePowerTeamLayout} from './power-team-layout.js';
 import {haulingWorkload} from './hauling.js';
 import {analyzePowerNetworks, optimizePowerNetworks} from './power-islands.js';
-import {packMappedTeam, addHarvestHelpers, mappedTeamScore} from './mapped-power-team.js';
+import {packMappedTeam, addDeliveryHelpers, addHarvestHelpers, mappedTeamScore} from './mapped-power-team.js';
 import {improvesMeasuredTeam} from './power-team-search.js';
 import {fastLayoutSeed} from './fast-layout.js';
 
@@ -35,6 +35,7 @@ self.onmessage = ({data}) => {
             // one more Aniimo, even a helper with zero distractions must win
             // the comparison for any expanded roster to be worth evaluating.
             const recommend=lower.people<limit && improvesMeasuredTeam({...lower,people:lower.people+1},best);
+            addDeliveryHelpers(team,plan,layout,hauling,recipes,limit,{preferMinimum});
             addHarvestHelpers(team,layout,recipes,limit,recommend);
             const score=mappedTeamScore(team,grid,limit,plan.rate_per_second);
             if (score && improvesMeasuredTeam(score,best)) {

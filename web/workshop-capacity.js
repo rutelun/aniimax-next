@@ -119,7 +119,7 @@ function prepareFitCapacity(pkg,trial,baseline,background,demand,moving,mode,sta
         }
     }
     for(const [v,key] of problem.variable_keys.entries()){
-        if(/^(environment:|pair:|staff:)/.test(key) && !key.startsWith('staff:Crackle Generator:')){
+        if(/^(environment:|pair:|pair_relax:|staff:)/.test(key) && !key.startsWith('staff:Crackle Generator:')){
             rows.push(' fixed_post_'+v+': x'+v+' = '+Math.round(source.get(key)??0));
         }
     }
@@ -342,9 +342,9 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
     const solve=async(model,settings,_,warm)=>{
         let r=solveWithIncumbent(highs,model,settings,warm,false);
         if(r.Status==='Infeasible')r=solveWithIncumbent(highs,model,{...settings,presolve:'off'},warm,false);
-        if(r.Status!=='Optimal'||!r.Columns)return null;
+        if(!['Optimal','Objective target reached','Search limit reached'].includes(r.Status)||!r.Columns)return null;
         return {values:Array.from({length:model.variables},(_,v)=>r.Columns['x'+v]?.Primal??0),
-            objective:r.ObjectiveValue,proven:true};
+            objective:r.ObjectiveValue,proven:r.Status==='Optimal'};
     };
     progress('recipe_switching','start');
     let best=baseline, source=null, bestContext=null, bestFromSource=false;
@@ -575,7 +575,7 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
                         : rawReport;
                     const restricted=refinedLp!==problem.lp ? {...problem,lp:refinedLp} : problem;
                     const refined=await refineElectricStaffing(restricted,{values:best.comparison_seed.values},solve,
-                        {pkg,input:trial,report,fixedRecipes});
+                        {pkg,input:trial,report,fixedRecipes,highs});
                     if(refined?.values && refined.values!==best.comparison_seed.values){
                         let nextValues=refined.values;
                         try{

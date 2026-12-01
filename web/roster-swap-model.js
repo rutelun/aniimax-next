@@ -1,6 +1,9 @@
 import {fixedPosts,addPostConstraints,plot} from './roster-fixed-posts.js';
 import {productionObjective} from './priority-search.js';
 
+const PRECISION = {mip_rel_gap:0,mip_abs_gap:0,mip_feasibility_tolerance:1e-9,primal_feasibility_tolerance:1e-9};
+const LP_PRECISION = {primal_feasibility_tolerance:1e-9};
+
 // The two plans are the map draft and the final measured plan. Recipes can
 // switch to E-mode between them, so discover disputes in their union.
 export function sharedJobs(input, plans) {
@@ -30,9 +33,7 @@ export function sharedJobs(input, plans) {
     });
 }
 
-// Solve in the full catalogue so idle recipes still have their material
-// balances. Fix the number of physical sites per recipe; the crew can refit.
-export function fitAssignments(pkg, highs, input, final, counts, assignments, {withPlan=false}={}) {
+function prepareFitModel(pkg, input, final, counts, assignments, {skipPosts=null, keepTiebreak=false}={}) {
     const goals=final.comparison_goals,posts=fixedPosts(final);
     const mixed=new Set();
     const dispatch = {...input.roster.dispatch};
@@ -45,17 +46,19 @@ export function fitAssignments(pkg, highs, input, final, counts, assignments, {w
             // incumbent rates replace share equalities for a partially held job.
             mixed.add(key);
             const kept=dispatch[key].filter(e=>fixed.has(e.member)||e.member===member);
-            if([...fixed.keys()].some(id=>!kept.some(e=>e.member===id)))return {status:'No worker route'};
+            if([...fixed.keys()].some(id=>!kept.some(e=>e.member===id)))return {error:{status:'No worker route'}};
             dispatch[key]=kept.map(e=>({...e,share:1/kept.length}));
         }else dispatch[key] = [{...entry, share:1}];
     }
     const active = Object.keys(counts).filter(name => counts[name] > 0);
     const data = {...input, roster:{...input.roster, dispatch}, always_running_recipes:active,
-        recipe_site_limits:counts, restrict_to_checked_recipes:false};
+        recipe_site_limits:counts, restrict_to_checked_recipes:true};
     const stage = {floors:goals.floors.filter(([name]) => name !== goals.currency),
         crop_variety:goals.crop_variety, pace:goals.pace};
-    const model = productionObjective(JSON.parse(pkg.exact_priority_problem(
-        JSON.stringify(data), JSON.stringify(stage), goals.currency)));
+    const rawModel = JSON.parse(pkg.exact_priority_problem(
+        JSON.stringify(data), JSON.stringify(stage), goals.currency));
+    const lpModel = productionObjective(rawModel);
+    const model = keepTiebreak ? rawModel : lpModel;
     const sites = new Map(model.integer_groups.map(([name,terms]) => [name, terms.map(([v])=>v)]));
     for (const [v,name] of model.recipe_variables) {
         if (model.variable_keys[v].startsWith('continuous_site:')) {
@@ -65,9 +68,29 @@ export function fitAssignments(pkg, highs, input, final, counts, assignments, {w
     }
     const rows = [...sites].map(([name,vs],i) =>
         ' fixed_sites_'+i+': '+vs.map(v=>'x'+v).join(' + ')+' = '+(counts[name]??0));
-    for (const name of active) if (!sites.get(name)?.length) return {status:'Infeasible'};
-    if(!addPostConstraints(model,posts,rows))return {status:"Fixed post unavailable"};
-    let originalLp=model.lp;
+    for (const name of active) if (!sites.get(name)?.length) return {error:{status:'Infeasible'}};
+    if(!addPostConstraints(model,posts,rows,skipPosts))return {error:{status:"Fixed post unavailable"}};
+    const dropMixedShares = lpText => {
+        if (!mixed.size) return lpText;
+        let out = lpText;
+        for (const {key} of assignments) {
+            if (!mixed.has(key)) continue;
+            const [facility,recipe] = key.split('|');
+            const options = model.recipe_options.filter(([,name,f])=>name===recipe && f===facility);
+            const eligible=new Set(options.filter(([v,,,,e])=>!e && model.variable_keys[v].includes('__by')).map(([v])=>v));
+            const shares=dispatch[key].map(({member,share})=>new Map([...eligible].map(v=>[
+                v,(model.variable_keys[v].includes('__by'+posts.memberKey(member)+'#')?1:0)-share
+            ]).filter(([,coefficient])=>coefficient!==0)));
+            out=out.split('\n').filter(line=>{
+                if(!line.endsWith(' = 0'))return true;
+                const terms=[...line.matchAll(/ ([+-]) ([0-9.eE+-]+) x(\d+)/g)]
+                    .map(([,sign,c,v])=>[Number(v),Number(sign+c)]).filter(([,c])=>c!==0);
+                return !terms.length||!shares.some(expected=>terms.length===expected.size &&
+                    terms.every(([v,c])=>expected.get(v)===c));
+            }).join('\n');
+        }
+        return out;
+    };
     const assignedWork = [];
     const personWork = new Map();
     for (const {key,member} of assignments) {
@@ -77,16 +100,6 @@ export function fitAssignments(pkg, highs, input, final, counts, assignments, {w
         for (const [v,,,,electric] of options) if(electric)rows.push(' manual_'+v+': x'+v+' = 0');
         if(mixed.has(key)){
             const eligible=new Set(options.filter(([v,,,,e])=>!e && model.variable_keys[v].includes('__by')).map(([v])=>v));
-            const shares=dispatch[key].map(({member,share})=>new Map([...eligible].map(v=>[
-                v,(model.variable_keys[v].includes('__by'+posts.memberKey(member)+'#')?1:0)-share
-            ]).filter(([,coefficient])=>coefficient!==0)));
-            originalLp=originalLp.split('\n').filter(line=>{
-                if(!line.endsWith(' = 0'))return true;
-                const terms=[...line.matchAll(/ ([+-]) ([0-9.eE+-]+) x(\d+)/g)]
-                    .map(([,sign,c,v])=>[Number(v),Number(sign+c)]).filter(([,c])=>c!==0);
-                return !terms.length||!shares.some(expected=>terms.length===expected.size &&
-                    terms.every(([v,c])=>expected.get(v)===c));
-            }).join('\n');
             const fixed=posts.locked.get(key);
             for(const v of eligible){
                 const name=model.variable_keys[v];
@@ -110,7 +123,7 @@ export function fitAssignments(pkg, highs, input, final, counts, assignments, {w
                 return name.startsWith('rate:'+recipe+':') || name.startsWith('rate:'+recipe+'__');
             }).map(([v,,c]) => [v, c]);
         }
-        if (!terms?.length) return {status:'No worker route'};
+        if (!terms?.length) return {error:{status:'No worker route'}};
         assignedWork.push(terms);
         if (input.roster.members[member]?.count !== 1) {
             if (!personWork.has(member)) personWork.set(member,new Map());
@@ -120,19 +133,73 @@ export function fitAssignments(pkg, highs, input, final, counts, assignments, {w
     for (const [member,terms] of personWork) {
         rows.push(' single_worker_'+member+': '+[...terms].map(([v,c])=>c+' x'+v).join(' + ')+' <= 1');
     }
-    const lp = originalLp.replace('\nBounds\n','\n'+rows.join('\n')+'\nBounds\n');
-    const precision = {mip_rel_gap:0,mip_abs_gap:0,mip_feasibility_tolerance:1e-9,primal_feasibility_tolerance:1e-9};
-    let result = highs.solve(lp,precision);
-    if (result.Status === 'Infeasible') result = highs.solve(lp,{...precision,presolve:'off'});
-    if (result.Status !== 'Optimal') return {status:result.Status};
-    const value = v=>result.Columns['x'+v]?.Primal??0;
-    if (assignedWork.some(group=>!group.some(([v])=>value(v)>1e-9))) return {status:'Idle'};
-    const hour=3600*model.primary_objective.reduce((n,[v,c])=>n+c*value(v),0);
+    const extra = rows.join('\n');
+    const lp = dropMixedShares(model.lp).replace('\nBounds\n','\n'+extra+'\nBounds\n');
+    const relaxLp = /\nGeneral\n/.test(lp)
+        ? dropMixedShares(lpModel.lp).replace('\nBounds\n','\n'+extra+'\nBounds\n').replace(/\nGeneral\n[\s\S]*?\nEnd/,'\nEnd')
+        : null;
+    return {data, stage, model, lpModel, lp, relaxLp, assignedWork};
+}
+
+function finalizeFit(pkg, prepared, values, withPlan) {
+    const {data, stage, model, assignedWork} = prepared;
+    if (assignedWork.some(group=>!group.some(([v])=>values[v]>1e-9))) return {status:'Idle'};
+    const hour=3600*model.primary_objective.reduce((n,[v,c])=>n+c*values[v],0);
     if(!withPlan)return {status:'Optimal',hour};
     const plan=JSON.parse(pkg.exact_plan(JSON.stringify(data),JSON.stringify(stage),JSON.stringify({
-        values:model.variable_keys.map((_,v)=>value(v)),proven:false,bound:hour/3600,verify_only:true
+        values,proven:false,bound:hour/3600,verify_only:true
     })));
     return plan.success?{status:'Optimal',hour,plan}:{status:'Unverified'};
+}
+
+// Fix the number of physical sites per recipe; the crew can refit.
+export function fitAssignments(pkg, highs, input, final, counts, assignments, {withPlan=false, skipPosts=null, keepTiebreak=false, minHour=null}={}) {
+    const prepared = prepareFitModel(pkg, input, final, counts, assignments, {skipPosts, keepTiebreak});
+    if (prepared.error) return prepared.error;
+    const {model, lpModel, lp, relaxLp} = prepared;
+    if (minHour != null && relaxLp) {
+        let relax = highs.solve(relaxLp, LP_PRECISION);
+        if (relax.Status === 'Infeasible') relax = highs.solve(relaxLp, {...LP_PRECISION, presolve:'off'});
+        if (relax.Status === 'Infeasible') return {status:'Infeasible'};
+        if (relax.Status === 'Optimal') {
+            const upperHour = 3600 * lpModel.primary_objective.reduce((n,[v,c])=>n+c*(relax.Columns['x'+v]?.Primal??0),0);
+            if (upperHour < minHour - 1e-3) return {status:'Pruned', upperHour};
+        }
+    }
+    let result = highs.solve(lp, PRECISION);
+    if (result.Status === 'Infeasible') result = highs.solve(lp, {...PRECISION, presolve:'off'});
+    if (result.Status !== 'Optimal') return {status:result.Status};
+    const values = model.variable_keys.map((_,v)=>result.Columns['x'+v]?.Primal??0);
+    return finalizeFit(pkg, prepared, values, withPlan);
+}
+
+// Async variant that can offload LP/MIP solves to pooled economic Web Workers.
+export async function fitAssignmentsAsync(pkg, highs, input, final, counts, assignments, {withPlan=false, skipPosts=null, keepTiebreak=false, minHour=null, evaluateSolve=null}={}) {
+    if (!evaluateSolve) {
+        return fitAssignments(pkg, highs, input, final, counts, assignments, {withPlan, skipPosts, keepTiebreak, minHour});
+    }
+    const prepared = prepareFitModel(pkg, input, final, counts, assignments, {skipPosts, keepTiebreak});
+    if (prepared.error) return prepared.error;
+    const {model, lpModel, lp, relaxLp} = prepared;
+    if (minHour != null && relaxLp) {
+        const relax = await evaluateSolve(
+            {lp:relaxLp, variables:lpModel.variables, variable_keys:lpModel.variable_keys,
+                primary_objective:lpModel.primary_objective, tiebreak:[]},
+            {rawOptions:true, retryPresolveOff:true, ...LP_PRECISION}
+        );
+        if (!relax) return {status:'Infeasible'};
+        if (relax.proven) {
+            const upperHour = 3600 * lpModel.primary_objective.reduce((n,[v,c])=>n+c*(relax.values[v]??0),0);
+            if (upperHour < minHour - 1e-3) return {status:'Pruned', upperHour};
+        }
+    }
+    const solved = await evaluateSolve(
+        {lp, variables:model.variables, variable_keys:model.variable_keys,
+            primary_objective:model.primary_objective, tiebreak:model.tiebreak},
+        {rawOptions:true, retryPresolveOff:true, ...PRECISION}
+    );
+    if (!solved || !solved.proven) return {status:'Infeasible'};
+    return finalizeFit(pkg, prepared, solved.values, withPlan);
 }
 
 export function sitePatterns(draft, final) {
@@ -144,7 +211,7 @@ export function sitePatterns(draft, final) {
     return patterns;
 }
 
-export async function scanAssignments(pkg, highs, input, draft, final, onRow=()=>{}) {
+export async function scanAssignments(pkg, highs, input, draft, final, onRow=()=>{}, {evaluateSolve=null}={}) {
     const jobs=sharedJobs(input,[draft,final]), patterns=sitePatterns(draft,final);
     const results=[];
     for (const job of jobs) {
@@ -152,7 +219,7 @@ export async function scanAssignments(pkg, highs, input, draft, final, onRow=()=
             const assignment={key:job.key,member};
             const fits={};
             for (const {id,counts} of patterns) {
-                if (counts[job.recipe]>0) fits[id]=fitAssignments(pkg,highs,input,final,counts,[assignment]);
+                if (counts[job.recipe]>0) fits[id]=await fitAssignmentsAsync(pkg,highs,input,final,counts,[assignment],{evaluateSolve});
             }
             const row={...assignment,share,fits};
             results.push(row);

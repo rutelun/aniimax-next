@@ -41,7 +41,7 @@ export function fixedPosts(plan) {
     return {locked,occupied,memberKey,staff:plan.staffing??[]};
 }
 
-export function addPostConstraints(model,posts,rows) {
+export function addPostConstraints(model,posts,rows,skipMembers=null) {
     const slots=new Map(),index=new Map(model.variable_keys.map((name,v)=>[name,v]));
     for(const [v,item,facility,,electric] of model.recipe_options) {
         if(electric)continue;
@@ -51,13 +51,14 @@ export function addPostConstraints(model,posts,rows) {
         slots.get(key).push(v);
     }
     for(const [key,group] of posts.locked)for(const [member,held] of group){
+        if(skipMembers?.has(member))continue;
         const suffix='__by'+posts.memberKey(member)+'#';
         const columns=(slots.get(key)??[]).filter(v=>model.variable_keys[v].includes(suffix));
         if(!columns.length)return false;
         rows.push(' held_rate_'+rows.length+': '+columns.map(v=>'x'+v).join(' + ')+' >= '+held.rate);
     }
     for(const [building,member,count] of posts.staff){
-        if(count<=0)continue;
+        if(count<=0 || skipMembers?.has(member))continue;
         const v=index.get('staff:'+building+':'+posts.memberKey(member)+'#0');
         if(v==null)return false;
         rows.push(' held_post_'+v+': x'+v+' >= '+count);
