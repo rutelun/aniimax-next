@@ -394,12 +394,8 @@ function mapBands(sections) {
             byDepth.get(depth).push(section.nodes);
         }
         const depths = [...byDepth.keys()].sort((a, b) => b - a);
-        if (depths.length && standalone.length) byDepth.get(depths.at(-1)).push(standalone);
-        else if (standalone.length) {
-            depths.push(0);
-            byDepth.set(0, [standalone]);
-        }
-        for (const depth of depths) bands.push({upgrade, depth, chains: byDepth.get(depth)});
+        for (const depth of depths) bands.push({upgrade, depth, standalone: false, chains: byDepth.get(depth)});
+        if (standalone.length) bands.push({upgrade, depth: 0, standalone: true, chains: [standalone]});
     }
     return bands;
 }
@@ -538,14 +534,9 @@ function drawLinks(board) {
 export function attachProductionFlow(card, { itemName, formatAmount, formatRevenue, formatDuration, formatPercent, translate, aniimoPortrait }) {
     const content = card.querySelector('.product-flow-content');
     const buttons = [...card.querySelectorAll('[data-flow-period]')];
-    const toggle = card.querySelector('.collapse-toggle');
     const periods = card.querySelector('.product-flow-periods');
     const body = card.querySelector('#product-flow-body');
-    toggle.addEventListener('click', () => {
-        const expanded = body.hidden;
-        toggle.setAttribute('aria-expanded', String(expanded));
-        body.hidden = periods.hidden = !expanded;
-    });
+    if (body) body.hidden = false;
     const note = card.querySelector('.product-flow-note');
     const observer = new ResizeObserver(entries => entries.forEach(({target}) => {
         if (target.isConnected) drawLinks(target);
@@ -561,7 +552,7 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
     });
     widthObserver.observe(content);
     let period = 'day', horizon = null, flow = null, requirements = [];
-    let rewards = {}, stock = new Map(), getBuildings, buildings;
+    let rewards = {}, stock = new Map(), carryIn = new Map(), carryOut = new Map(), stageSeconds = null, getBuildings, buildings;
     let switchesByItem = new Map();
     function text(tag, value, className) {
         const element = document.createElement(tag);
@@ -655,7 +646,7 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
             row.append(recipes, text('strong', elapsed(start), 'flow-switch-time'));
             return row;
         }
-        const saleLabels = new Map([['flow-sale-only', 'All output sold'], ['flow-sale-partial', 'Part of output sold']]);
+        const saleLabels = new Map([['flow-sale-only', 'All output sold'], ['flow-sale-partial', 'Part of output sold'], ['flow-carry-out', 'Carried to next stage']]);
         function product(n, isFinished = false) {
             const el = text('article', '', 'product-flow-node');
             const req = requirements.find(r => r.name === n.item);
@@ -695,10 +686,21 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
             for (const change of switchesByItem.get(n.item) || []) el.append(switchRow(change));
             const rewardRate = (rewards[n.item] || 0) / 86400;
             if (rewardRate) el.append(field('Quest rewards', amount(rewardRate), 'flow-amount'));
-            if (stock.has(n.item)) {
-                const consumed = [...n.consumers].reduce((sum, id) => sum + flow.nodes.get(id).inputs.get(n.item), n.sold);
-                const draw = consumed - n.made - rewardRate;
-                if (draw > 1e-8) el.append(field('From stock', formatAmount(Math.min(stock.get(n.item), draw * seconds)), 'flow-amount'));
+            const consumed = [...n.consumers].reduce((sum, id) => sum + flow.nodes.get(id).inputs.get(n.item), n.sold);
+            const draw = Math.max(0, consumed - n.made - rewardRate);
+            const availStock = Math.max(stock.get(n.item) || 0, carryIn.get(n.item) || 0);
+            if (availStock > 0 && (n.made > 0 || draw > 1e-8 || carryIn.has(n.item))) {
+                const usedInPeriod = draw > 1e-8
+                    ? Math.min(availStock, draw * seconds)
+                    : (stageSeconds > 0 ? Math.min(availStock, availStock * (seconds / stageSeconds)) : 0);
+                const stockText = usedInPeriod > 1e-8
+                    ? `${formatAmount(availStock)} (−${formatAmount(usedInPeriod)})`
+                    : formatAmount(availStock);
+                el.append(field('Stock', stockText, 'flow-stock-row'));
+            }
+            if (carryOut.has(n.item)) {
+                el.classList.add('flow-carry-out');
+                el.append(field('Carry next', formatAmount(carryOut.get(n.item)), 'flow-carry-out-row'));
             }
             const reserved = req && Math.min(Math.max(0, req.need-req.have), seconds * Math.max(0, req.per_second));
             if (reserved > 0 && !isFinished) el.append(field('For RV upgrade', formatAmount(reserved), 'flow-reserve'));
@@ -716,11 +718,17 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
         }
         const bands = mapBands(flowSections(flow.nodes, requirements));
         let lastCategory;
-        for (const {upgrade, depth: lastDepth, chains} of bands) {
+        for (const {upgrade, depth: lastDepth, standalone, chains} of bands) {
             if (lastCategory !== upgrade && bands[0].upgrade) {
                 content.append(text('h3', upgrade ? 'For RV upgrade' : 'Other production', 'flow-category'));
             }
             lastCategory = upgrade;
+            if (standalone) {
+                const grid = text('div', '', 'product-flow-standalone-grid');
+                grid.append(...chains[0].map(node => product(node, true)));
+                content.append(grid);
+                continue;
+            }
             const scroll = text('div', '', 'product-flow-scroll');
             scroll.tabIndex = 0;
             scroll.setAttribute('role', 'region');
@@ -768,12 +776,15 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
             render();
         }
     });
-    const updateFlow = (plan, context, terms, input, buildingDetails) => {
+    const updateFlow = (plan, context, terms, input, buildingDetails, carryInfo = null) => {
         getBuildings = buildingDetails;
         buildings = getBuildings?.();
         rewards = input?.quest_income_per_day || {};
         stock = new Map((input?.level_up ?? input?.level_up_preview)?.stock || []);
-        horizon = upgradeHorizon(plan, context);
+        carryIn = carryInfo?.carryIn instanceof Map ? carryInfo.carryIn : new Map();
+        carryOut = carryInfo?.carryOut instanceof Map ? carryInfo.carryOut : new Map();
+        stageSeconds = carryInfo?.stageSeconds ?? null;
+        horizon = (Number.isFinite(stageSeconds) && stageSeconds > 0) ? stageSeconds : upgradeHorizon(plan, context);
         if (period === 'rv' && horizon === null) period = 'day';
         requirements = (plan.level_up_preview ?? plan.level_up)?.requirements || [];
         switchesByItem = new Map();
@@ -788,8 +799,9 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
         render();
     };
     updateFlow.syncPeriod = nextUnit => {
-        if (period === 'rv') return;
-        const mapped = nextUnit === 'day' ? 'day' : 'hour';
+        const mapped = nextUnit === 'rv'
+            ? (horizon !== null ? 'rv' : 'day')
+            : (nextUnit === 'day' ? 'day' : 'hour');
         if (period !== mapped) {
             period = mapped;
             if (flow) render();

@@ -69,12 +69,49 @@ export function solveWithIncumbent(highs, problem, options, incumbent, reuseMode
             let hasExtra = false, allExtraZero = true;
             if (integerModel && keys?.length === problem.variables) {
                 for (let v = 0; v < keys.length; v++) {
-                    if (!keys[v]?.startsWith('extra#')) continue;
+                    if (!keys[v]?.startsWith('extra#') && !keys[v]?.includes(':extra#')) continue;
                     hasExtra = true;
                     if (Math.abs(incumbent[v] ?? 0) > 1e-12) { allExtraZero = false; break; }
                 }
             }
-            if (hasExtra && allExtraZero) {
+            const repairWarm = Boolean(reuseModel && integerModel && hasExtra && (options.mip_rel_gap ?? 0) > 0 && (options.mip_max_nodes ?? Infinity) <= 512);
+            if (repairWarm) {
+                const sec = problem.lp.match(/\nGeneral\n([\s\S]*?)\nEnd/)?.[1] ?? '';
+                const ints = new Set(Array.from(sec.matchAll(/\bx(\d+)\b/g), m => Number(m[1])));
+                const parts = problem.lp.split('\nBounds\n');
+                const genIdx = (parts[1] || '').indexOf('\nGeneral\n');
+                const bndLines = (genIdx >= 0 ? parts[1].slice(0, genIdx) : parts[1] || '').split('\n');
+                const tail = genIdx >= 0 ? parts[1].slice(genIdx) : '';
+                const bndMap = new Map();
+                for (let bi = 0; bi < bndLines.length; bi++) {
+                    const bm = bndLines[bi].match(/\bx(\d+)\b/);
+                    if (bm) bndMap.set(Number(bm[1]), bi);
+                }
+                for (const v of ints) {
+                    if (!keys[v]?.includes(':units:')) continue;
+                    const val = incumbent[v];
+                    if (Number.isFinite(val) && Math.abs(val - Math.round(val)) < 1e-5) {
+                        const rVal = Math.round(val);
+                        const bi = bndMap.get(v);
+                        if (bi != null) bndLines[bi] = ` ${rVal} <= x${v} <= ${rVal}`;
+                    }
+                }
+                const repLp = parts[0] + '\nBounds\n' + bndLines.join('\n') + tail;
+                const repModel = highs.createModel({ format: 'lp', data: repLp });
+                try {
+                    repModel.options.set({ mip_max_nodes: 16, mip_rel_gap: 1e-4 });
+                    repModel.run();
+                    if (repModel.info.get('primal_solution_status') === highs.constants.solutionStatus.feasible) {
+                        const repSol = repModel.getSolution().colValue;
+                        if (repSol?.length === names.length) {
+                            const repByName = new Map();
+                            for (let ri = 0; ri < repSol.length; ri++) repByName.set(repModel.getColName(ri), repSol[ri]);
+                            const aligned = names.map(nm => repByName.get(nm) ?? 0);
+                            if (aligned.every(Number.isFinite)) model.setSolution({ colValue: aligned });
+                        }
+                    }
+                } catch (_) { /* skip warm start */ } finally { repModel.dispose(); }
+            } else if (hasExtra && allExtraZero) {
                 // Aligned incumbents from another model zero out extra# binaries,
                 // which is infeasible as a full start. For bounded primal heuristics,
                 // supply only non-extra# integers so HiGHS completes extra# itself;
@@ -86,7 +123,7 @@ export function solveWithIncumbent(highs, problem, options, incumbent, reuseMode
                     for (let i = 0; i < names.length; i++) {
                         const v = Number(names[i].slice(1));
                         const val = incumbent[v];
-                        if (ints.has(v) && !keys[v]?.startsWith('extra#') && Number.isFinite(val)
+                        if (ints.has(v) && !keys[v]?.startsWith('extra#') && !keys[v]?.includes(':extra#') && Number.isFinite(val)
                             && Math.abs(val - Math.round(val)) < 1e-6) {
                             warm.indices.push(i);
                             warm.values.push(Math.round(val));
@@ -139,6 +176,7 @@ export function solveWithIncumbent(highs, problem, options, incumbent, reuseMode
         };
     } catch (error) {
         if (persistent) reuse.discardReusableModel(highs);
+        if (error?.status === -1) return { Status: 'No solution' };
         throw error;
     } finally {
         if (!persistent) model.dispose();

@@ -1357,6 +1357,8 @@ pub struct FacilityCounts {
     season_crop_minimums: std::collections::BTreeMap<String, u32>,
     /// Recurring quest resources, in items per second (not warehouse stock).
     quest_income: std::collections::BTreeMap<String, f64>,
+    /// Daily Home Coin expenses, in coins per day.
+    daily_coin_expense: f64,
     power: Option<crate::power::PowerPlan>,
     /// Per-harvest work, independent of whether electricity or a team limit is enabled.
     grower_steps: Option<GrowerSteps>,
@@ -1373,6 +1375,7 @@ pub struct FacilityCounts {
     recipe_site_limits: std::collections::HashMap<String,u32>,
     recipe_switching_facilities: Vec<String>,
     relax_pair_coverage: bool,
+    relax_work_posts: bool,
     compact_dispatch: bool,
     relax_min_reasons: bool,
 }
@@ -1412,6 +1415,7 @@ impl Default for FacilityCounts {
             crew: None,
             season_crop_minimums: Default::default(),
             quest_income: Default::default(),
+            daily_coin_expense: 0.0,
             power: None,
             grower_steps: None,
             movement_seconds: 0.0,
@@ -1427,6 +1431,7 @@ impl Default for FacilityCounts {
             recipe_site_limits: Default::default(),
             recipe_switching_facilities: Vec::new(),
             relax_pair_coverage: false,
+            relax_work_posts: false,
             compact_dispatch: false,
             relax_min_reasons: false,
         }
@@ -1462,6 +1467,14 @@ impl FacilityCounts {
 
     pub fn relax_pair_coverage(&self) -> bool {
         self.relax_pair_coverage
+    }
+
+    pub fn set_relax_work_posts(&mut self, enabled: bool) {
+        self.relax_work_posts = enabled;
+    }
+
+    pub fn relax_work_posts(&self) -> bool {
+        self.relax_work_posts
     }
 
     pub fn set_compact_dispatch(&mut self, enabled: bool) {
@@ -1532,6 +1545,16 @@ impl FacilityCounts {
 
     pub fn quest_income(&self) -> &std::collections::BTreeMap<String, f64> { &self.quest_income }
 
+    pub fn set_daily_coin_expense(&mut self, coins_per_day: f64) {
+        self.daily_coin_expense = if coins_per_day.is_finite() && coins_per_day > 0.0 {
+            coins_per_day.min(1e12)
+        } else {
+            0.0
+        };
+    }
+
+    pub fn daily_coin_expense(&self) -> f64 { self.daily_coin_expense }
+
     pub fn from_fixed_homeland(layout: FixedHomeland) -> Self {
         let mut counts = Self::only(&[]);
         for site in &layout.groups {
@@ -1590,6 +1613,17 @@ impl FacilityCounts {
     pub fn movement_seconds(&self) -> f64 { self.movement_seconds }
 
     pub fn has_dispatch(&self) -> bool { !self.dispatch.is_empty() }
+
+    pub fn member_dispatch_sig(&self, member: usize) -> Vec<(&str, u64, u64)> {
+        let mut sig: Vec<(&str, u64, u64)> = self.dispatch.iter()
+            .filter_map(|(key, routes)| {
+                routes.iter().find(|r| r.member == member)
+                    .map(|r| (key.as_str(), r.share.to_bits(), r.travel_seconds.to_bits()))
+            })
+            .collect();
+        sig.sort_unstable();
+        sig
+    }
 
     pub fn dispatch_policies(&self) -> &std::collections::BTreeMap<String, Vec<DispatchAssignment>> { &self.dispatch }
 

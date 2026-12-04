@@ -608,3 +608,42 @@ const PROCESSOR_FILES: [(&str, &str); 11] = [
     ("dance_pad_polisher.csv", "Dance Pad Polisher"),
     ("aniipod_maker.csv", "Aniipod Maker"),
 ];
+
+/// A single facility or module level entry from `data/facility_upgrades.csv`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FacilityUpgradeRow {
+    pub kind: String,
+    pub name: String,
+    pub level: u32,
+    pub rv_unlock: u32,
+    pub buy_coins: Option<f64>,
+    pub upgrade_coins: Option<f64>,
+}
+
+/// Parses `facility_upgrades.csv` rows (`kind,name,level,rv_unlock,buy_coins,upgrade_coins`).
+pub fn parse_facility_upgrades_csv(csv: &str) -> Vec<FacilityUpgradeRow> {
+    csv.lines()
+        .skip(1)
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| {
+            let mut cols = line.split(',');
+            let kind = cols.next()?.trim().to_string();
+            let name = cols.next()?.trim().to_string();
+            let level = cols.next()?.trim().parse::<u32>().ok()?;
+            let rv_unlock = cols.next()?.trim().parse::<u32>().ok()?;
+            let opt_f64 = |s: Option<&str>| {
+                s.map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .and_then(|v| v.parse::<f64>().ok())
+            };
+            let buy_coins = opt_f64(cols.next());
+            let upgrade_coins = opt_f64(cols.next());
+            Some(FacilityUpgradeRow { kind, name, level, rv_unlock, buy_coins, upgrade_coins })
+        })
+        .collect()
+}
+
+/// Returns the embedded facility & module upgrade cost rows from `data/facility_upgrades.csv`.
+pub fn load_facility_upgrades() -> Vec<FacilityUpgradeRow> {
+    parse_facility_upgrades_csv(include_str!("../data/facility_upgrades.csv"))
+}

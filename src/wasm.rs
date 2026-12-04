@@ -736,6 +736,8 @@ pub struct JsPlanInput {
     #[serde(default)]
     pub relax_pair_coverage: bool,
     #[serde(default)]
+    pub relax_work_posts: bool,
+    #[serde(default)]
     pub compact_dispatch: bool,
     #[serde(default)]
     pub relax_min_reasons: bool,
@@ -791,9 +793,16 @@ pub struct JsPlanInput {
     /// Recurring raw resources from quests, in items per day, independent of RV stock.
     #[serde(default)]
     pub quest_income_per_day: std::collections::BTreeMap<String, f64>,
+    /// Uniform daily Home Coin expenses, in coins per day.
+    #[serde(default)]
+    pub daily_coin_expense: f64,
     /// Recipes the plan may not use, for comparing against a plan someone suggests. Not on the page.
     #[serde(default)]
     pub exclude: Vec<String>,
+    #[serde(default)]
+    pub include_recipes: Option<Vec<String>>,
+    #[serde(default)]
+    pub include_variants: Option<Vec<String>>,
     /// What to maximize, in order, before earning `currency` with what's left: each of "coins",
     /// "aniimo_exp", "aniipods", "Wood Blocks" and "Mineral Sand", made as much as the ones
     /// before it allow.
@@ -1582,7 +1591,8 @@ pub fn find_plan(input_json: &str, on_progress: Option<js_sys::Function>) -> Str
                             .sum();
                         (item.to_string(), rate)
                     }).collect();
-                    level_up_report(plan.rate_per_second, &net, &prepared.items, target, None)
+                    let coin_net = plan.rate_per_second - prepared.facility_counts.daily_coin_expense() / crate::exact::PACE_UNIT;
+                    level_up_report(coin_net, &net, &prepared.items, target, None)
                 });
             let mut js = prepared.to_js(plan, None);
             js.level_up_preview = preview;
@@ -1830,7 +1840,6 @@ pub fn exact_plan(input_json: &str, stage_json: &str, solution_json: &str) -> St
         Ok(p) => p,
         Err(error) => return error,
     };
-    let mut report_counts = prepared.facility_counts.clone();
     let stage: JsStage = serde_json::from_str(stage_json).unwrap_or_default();
     let Ok(result) = serde_json::from_str::<JsSolverResult>(solution_json) else { return no_plan() };
     let currency = prepared.input.currency.clone();
@@ -1841,10 +1850,10 @@ pub fn exact_plan(input_json: &str, stage_json: &str, solution_json: &str) -> St
         crate::exact::Goal::EarnWhileLevelingUp(level_up, ..) | crate::exact::Goal::StockUp(level_up, ..) => Some(level_up),
         _ => prepared.input.level_up_preview.as_ref().filter(|_| stage.pace.is_some()),
     };
-    let Some(mut exact) = crate::exact::read_external_plan(
+    let Some(exact) = crate::exact::read_external_plan(
         &prepared.items,
         &currency,
-        &report_counts,
+        &prepared.facility_counts,
         &prepared.module_levels,
         stage.with_material_work(&stock),
         &result.values,
@@ -1857,15 +1866,26 @@ pub fn exact_plan(input_json: &str, stage_json: &str, solution_json: &str) -> St
     if exact.rate_per_second <= 0.0 && level_up.is_none() && prepared.input.fixed_homeland.is_none() {
         return no_plan();
     }
+    match finalize_exact_plan(&prepared, exact, level_up, result.summary_only) {
+        Ok(js) => serde_json::to_string(&js).unwrap_or_default(),
+        Err(problem) => serde_json::to_string(&empty_production_plan(false, Some(format!("Exact plan failed its check: {problem}"))))
+            .unwrap_or_default(),
+    }
+}
+
+fn finalize_exact_plan(
+    prepared: &PreparedInput,
+    mut exact: crate::exact::ExactPlan,
+    level_up: Option<&crate::exact::LevelUp>,
+    summary_only: bool,
+) -> Result<JsProductionPlan, String> {
+    let mut report_counts = prepared.facility_counts.clone();
+    let currency = prepared.input.currency.clone();
     // Independent re-check of every limit before trusting the plan; the caller falls back to the
     // heuristic planner if this ever fails.
-    let (_, mut roster_workload) = match crate::exact::check_plan_with_workload(
+    let (_, mut roster_workload) = crate::exact::check_plan_with_workload(
         &exact, &prepared.items, &currency, &report_counts, &prepared.module_levels, level_up,
-    ) {
-        Ok(checked) => checked,
-        Err(problem) => return serde_json::to_string(&empty_production_plan(false, Some(format!("Exact plan failed its check: {problem}"))))
-            .unwrap_or_default(),
-    };
+    )?;
     let mut reporting_items = &prepared.items[..];
     let mut extra_electric = Vec::new();
     // Changing a worker or site after solving changes competition for ingredients.
@@ -1892,13 +1912,13 @@ pub fn exact_plan(input_json: &str, stage_json: &str, solution_json: &str) -> St
         &mut exact, &mut roster_workload, &prepared.items, &currency,
         &mut report_counts, &prepared.module_levels, level_up,
     );
-    if !result.summary_only {
+    if !summary_only {
         crate::exact::free_better_couriers(
             &mut exact, &mut roster_workload, &prepared.items, &currency,
             &report_counts, &prepared.module_levels, level_up,
         );
     }
-    if !result.summary_only && matches!(prepared.setup, Some(crate::models::AniimoSetup::Best(_)))
+    if !summary_only && matches!(prepared.setup, Some(crate::models::AniimoSetup::Best(_)))
         && prepared.input.fixed_homeland.is_none()
     {
         if let Some(power) = report_counts.power().filter(|power| power.automatic.is_some()) {
@@ -1929,7 +1949,8 @@ pub fn exact_plan(input_json: &str, stage_json: &str, solution_json: &str) -> St
         for (name, rate) in report_counts.quest_income() {
             *net.entry(name.clone()).or_default() += rate;
         }
-        level_up_report(exact.rate_per_second, &net, reporting_items, target, seconds)
+        let coin_net = exact.rate_per_second - report_counts.daily_coin_expense() / crate::exact::PACE_UNIT;
+        level_up_report(coin_net, &net, reporting_items, target, seconds)
     };
     let report = level_up.and_then(|target| {
         let pace = exact.pace.filter(|p| *p > 0.0)?;
@@ -1937,11 +1958,11 @@ pub fn exact_plan(input_json: &str, stage_json: &str, solution_json: &str) -> St
     });
     let preview = prepared.input.level_up_preview.as_ref().filter(|_| currency == "coins")
         .map(|target| report_at(target, exact.pace.filter(|&pace| pace > 0.0).map(|pace| crate::exact::PACE_UNIT / pace)));
-    let build_report = if result.summary_only { crate::exact::to_production_summary } else { crate::exact::to_production_plan };
+    let build_report = if summary_only { crate::exact::to_production_summary } else { crate::exact::to_production_plan };
     let plan = build_report(&exact, reporting_items, &currency, &report_counts);
     let mut js = prepared.to_js(plan, Some(proof));
     js.recipe_switching_candidate = prepared.input.recipe_switching_relaxation;
-    if js.recipe_switching_candidate || (!result.summary_only
+    if js.recipe_switching_candidate || (!summary_only
         && prepared.input.e_mode_rv.unwrap_or(0) >= 12
         && prepared.input.aniimo.as_deref().is_some_and(|setup| setup.starts_with("best") || setup == "minimum")) {
         let all: std::collections::HashMap<_, _> = reporting_items.iter()
@@ -2086,7 +2107,353 @@ pub fn exact_plan(input_json: &str, stage_json: &str, solution_json: &str) -> St
             streams: crate::exact::target_streams(&exact, reporting_items, target),
         })
         .collect();
-    serde_json::to_string(&js).unwrap_or_default()
+    Ok(js)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JsMultiStageStageInput {
+    input: serde_json::Value,
+    #[serde(default)]
+    floors: Vec<(String, f64)>,
+    duration_days: f64,
+    #[serde(default)]
+    rv_cost: Vec<(String, f64)>,
+    #[serde(default)]
+    rv_and_upgrade_coins: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JsMultiStageProcInput {
+    input: serde_json::Value,
+    #[serde(default)]
+    floors: Vec<(String, f64)>,
+    final_coins_per_sec: f64,
+    max_days: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JsMultiStageInput {
+    stages: Vec<JsMultiStageStageInput>,
+    #[serde(default)]
+    proc_stage: Option<JsMultiStageProcInput>,
+    #[serde(default)]
+    initial_stock: Vec<(String, f64)>,
+    #[serde(default)]
+    relax_work_posts: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct JsMultiStagePlansResult {
+    success: bool,
+    error: Option<String>,
+    stages: Vec<JsProductionPlan>,
+    carry: Vec<Vec<(String, f64)>>,
+    proc_days: f64,
+    proc_stock: Vec<(String, f64)>,
+    objective_coins: f64,
+    upper_bound_coins: f64,
+    proven: bool,
+}
+
+fn prepare_multi_stage_inputs(parsed: &JsMultiStageInput) -> Result<(Vec<PreparedInput>, Option<PreparedInput>), String> {
+    let mut preps = Vec::with_capacity(parsed.stages.len());
+    for s in &parsed.stages {
+        let mut p = PreparedInput::from_json(&s.input.to_string(), true)?;
+        if parsed.relax_work_posts {
+            p.facility_counts.set_relax_work_posts(true);
+        }
+        preps.push(p);
+    }
+    let proc_prep = match &parsed.proc_stage {
+        Some(p) => {
+            let mut pp = PreparedInput::from_json(&p.input.to_string(), true)?;
+            if parsed.relax_work_posts {
+                pp.facility_counts.set_relax_work_posts(true);
+            }
+            Some(pp)
+        }
+        None => None,
+    };
+    Ok((preps, proc_prep))
+}
+
+#[wasm_bindgen]
+pub fn exact_multi_stage_problem(input_json: &str) -> String {
+    let Ok(parsed) = serde_json::from_str::<JsMultiStageInput>(input_json) else {
+        return serde_json::to_string(&crate::exact::MultiStageLpProblem::default()).unwrap_or_default();
+    };
+    let Ok((preps, proc_prep)) = prepare_multi_stage_inputs(&parsed) else {
+        return serde_json::to_string(&crate::exact::MultiStageLpProblem::default()).unwrap_or_default();
+    };
+    let specs: Vec<crate::exact::MultiStageSpec<'_>> = parsed
+        .stages
+        .iter()
+        .zip(&preps)
+        .map(|(s, p)| crate::exact::MultiStageSpec {
+            items: &p.items,
+            currency: &p.input.currency,
+            facility_counts: &p.facility_counts,
+            module_levels: &p.module_levels,
+            floors: s.floors.clone(),
+            duration_days: s.duration_days,
+            rv_cost: s.rv_cost.clone(),
+            rv_and_upgrade_coins: s.rv_and_upgrade_coins,
+            relax_work_posts: parsed.relax_work_posts,
+        })
+        .collect();
+    let proc_spec = parsed.proc_stage.as_ref().zip(proc_prep.as_ref()).map(|(ps, pp)| {
+        crate::exact::ProcStageSpec {
+            items: &pp.items,
+            currency: &pp.input.currency,
+            facility_counts: &pp.facility_counts,
+            module_levels: &pp.module_levels,
+            floors: ps.floors.clone(),
+            final_coins_per_sec: ps.final_coins_per_sec,
+            max_days: ps.max_days,
+        }
+    });
+    let prob = crate::exact::write_multi_stage_lp(&specs, proc_spec.as_ref(), &parsed.initial_stock);
+    serde_json::to_string(&prob).unwrap_or_default()
+}
+
+#[wasm_bindgen]
+pub fn exact_multi_stage_plans(input_json: &str, solution_json: &str) -> String {
+    let err_res = |msg: String| {
+        serde_json::to_string(&JsMultiStagePlansResult {
+            success: false,
+            error: Some(msg),
+            stages: Vec::new(),
+            carry: Vec::new(),
+            proc_days: 0.0,
+            proc_stock: Vec::new(),
+            objective_coins: 0.0,
+            upper_bound_coins: 0.0,
+            proven: false,
+        })
+        .unwrap_or_default()
+    };
+    let Ok(parsed) = serde_json::from_str::<JsMultiStageInput>(input_json) else {
+        return err_res("Invalid multi-stage input".to_string());
+    };
+    let Ok(result) = serde_json::from_str::<JsSolverResult>(solution_json) else {
+        return err_res("Invalid multi-stage solution".to_string());
+    };
+    let (preps, proc_prep) = match prepare_multi_stage_inputs(&parsed) {
+        Ok(v) => v,
+        Err(e) => return err_res(e),
+    };
+    let specs: Vec<crate::exact::MultiStageSpec<'_>> = parsed
+        .stages
+        .iter()
+        .zip(&preps)
+        .map(|(s, p)| crate::exact::MultiStageSpec {
+            items: &p.items,
+            currency: &p.input.currency,
+            facility_counts: &p.facility_counts,
+            module_levels: &p.module_levels,
+            floors: s.floors.clone(),
+            duration_days: s.duration_days,
+            rv_cost: s.rv_cost.clone(),
+            rv_and_upgrade_coins: s.rv_and_upgrade_coins,
+            relax_work_posts: parsed.relax_work_posts,
+        })
+        .collect();
+    let proc_spec = parsed.proc_stage.as_ref().zip(proc_prep.as_ref()).map(|(ps, pp)| {
+        crate::exact::ProcStageSpec {
+            items: &pp.items,
+            currency: &pp.input.currency,
+            facility_counts: &pp.facility_counts,
+            module_levels: &pp.module_levels,
+            floors: ps.floors.clone(),
+            final_coins_per_sec: ps.final_coins_per_sec,
+            max_days: ps.max_days,
+        }
+    });
+    let Some(decoded) = crate::exact::decode_multi_stage_plans(
+        &specs,
+        proc_spec.as_ref(),
+        &parsed.initial_stock,
+        &result.values,
+        result.proven,
+        result.bound,
+    ) else {
+        return err_res("Failed to decode or validate multi-stage plans".to_string());
+    };
+
+    let mut stage_results = Vec::with_capacity(decoded.plans.len());
+    for (k, ((plan, prep), spec)) in decoded.plans.into_iter().zip(&preps).zip(&specs).enumerate() {
+        let carry_in = if k == 0 {
+            parsed.initial_stock.clone()
+        } else {
+            decoded.carry_out[k - 1].clone()
+        };
+        let mut cost = spec.rv_cost.clone();
+        cost.push(("coins".to_string(), spec.rv_and_upgrade_coins));
+        let lu = crate::exact::LevelUp {
+            cost,
+            stock: carry_in,
+            future_stock: Vec::new(),
+            no_sell_stock: true,
+            fixed_pace: Some(1.0 / spec.duration_days),
+        };
+        match finalize_exact_plan(prep, plan, Some(&lu), result.summary_only) {
+            Ok(mut js) => {
+                if js.level_up.is_none() && js.level_up_preview.is_some() {
+                    js.level_up = js.level_up_preview.clone();
+                }
+                stage_results.push(js);
+            }
+            Err(e) => return err_res(format!("Stage {k} failed check: {e}")),
+        }
+    }
+
+    serde_json::to_string(&JsMultiStagePlansResult {
+        success: true,
+        error: None,
+        stages: stage_results,
+        carry: decoded.carry_out,
+        proc_days: decoded.proc_days,
+        proc_stock: decoded.proc_stock,
+        objective_coins: decoded.objective_coins,
+        upper_bound_coins: decoded.upper_bound_coins,
+        proven: decoded.proven,
+    })
+    .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JsPricedStageInput {
+    input: serde_json::Value,
+    #[serde(default)]
+    floors: Vec<(String, f64)>,
+    #[serde(default = "default_coin_weight")]
+    coin_weight: f64,
+    #[serde(default)]
+    item_prices: Vec<(String, f64)>,
+    #[serde(default)]
+    item_caps: Vec<(String, f64)>,
+    #[serde(default)]
+    importable_items: Vec<String>,
+    #[serde(default)]
+    min_net_rates: Vec<(String, f64)>,
+}
+
+fn default_coin_weight() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Serialize)]
+struct JsPricedStageResult {
+    success: bool,
+    error: Option<String>,
+    plan: Option<JsProductionPlan>,
+    net_rates: Vec<(String, f64)>,
+    coins_per_sec: f64,
+    priced_objective: f64,
+    priced_upper_bound: f64,
+    proven: bool,
+}
+
+#[wasm_bindgen]
+pub fn exact_priced_stage_problem(input_json: &str) -> String {
+    let Ok(parsed) = serde_json::from_str::<JsPricedStageInput>(input_json) else {
+        return serde_json::to_string(&crate::exact::PricedStageLpProblem::default()).unwrap_or_default();
+    };
+    let Ok(prep) = PreparedInput::from_json(&parsed.input.to_string(), true) else {
+        return serde_json::to_string(&crate::exact::PricedStageLpProblem::default()).unwrap_or_default();
+    };
+    let spec = crate::exact::PricedStageSpec {
+        items: &prep.items,
+        currency: &prep.input.currency,
+        facility_counts: &prep.facility_counts,
+        module_levels: &prep.module_levels,
+        floors: parsed.floors,
+        coin_weight: parsed.coin_weight,
+        item_prices: parsed.item_prices,
+        item_caps: parsed.item_caps,
+        importable_items: parsed.importable_items,
+        min_net_rates: parsed.min_net_rates,
+    };
+    let prob = crate::exact::write_priced_stage_lp(&spec);
+    serde_json::to_string(&prob).unwrap_or_default()
+}
+
+#[wasm_bindgen]
+pub fn exact_priced_stage_plan(input_json: &str, solution_json: &str) -> String {
+    let err_res = |msg: String| {
+        serde_json::to_string(&JsPricedStageResult {
+            success: false,
+            error: Some(msg),
+            plan: None,
+            net_rates: Vec::new(),
+            coins_per_sec: 0.0,
+            priced_objective: 0.0,
+            priced_upper_bound: 0.0,
+            proven: false,
+        })
+        .unwrap_or_default()
+    };
+    let Ok(parsed) = serde_json::from_str::<JsPricedStageInput>(input_json) else {
+        return err_res("Invalid priced stage input".to_string());
+    };
+    let Ok(result) = serde_json::from_str::<JsSolverResult>(solution_json) else {
+        return err_res("Invalid priced stage solution".to_string());
+    };
+    let prep = match PreparedInput::from_json(&parsed.input.to_string(), true) {
+        Ok(p) => p,
+        Err(e) => return err_res(e),
+    };
+    let spec = crate::exact::PricedStageSpec {
+        items: &prep.items,
+        currency: &prep.input.currency,
+        facility_counts: &prep.facility_counts,
+        module_levels: &prep.module_levels,
+        floors: parsed.floors,
+        coin_weight: parsed.coin_weight,
+        item_prices: parsed.item_prices,
+        item_caps: parsed.item_caps,
+        importable_items: parsed.importable_items,
+        min_net_rates: parsed.min_net_rates,
+    };
+    let Some(decoded) = crate::exact::decode_priced_stage_plan(
+        &spec,
+        &result.values,
+        result.proven,
+        result.bound,
+    ) else {
+        return err_res("Failed to decode or validate priced stage plan".to_string());
+    };
+    let mut stock = Vec::new();
+    for (name, net) in &decoded.net_rates {
+        if *net < -1e-9 {
+            stock.push((name.clone(), (-*net) * crate::exact::PACE_UNIT + 1e-2));
+        }
+    }
+    let expense_per_sec = prep.facility_counts.daily_coin_expense() / crate::exact::PACE_UNIT;
+    if decoded.coins_per_sec < expense_per_sec - 1e-9 {
+        stock.push(("coins".to_string(), (expense_per_sec - decoded.coins_per_sec) * crate::exact::PACE_UNIT + 1e-2));
+    }
+    let lu = crate::exact::LevelUp {
+        cost: Vec::new(),
+        stock,
+        future_stock: Vec::new(),
+        no_sell_stock: true,
+        fixed_pace: Some(1.0),
+    };
+    match finalize_exact_plan(&prep, decoded.plan, Some(&lu), result.summary_only) {
+        Ok(js) => serde_json::to_string(&JsPricedStageResult {
+            success: true,
+            error: None,
+            plan: Some(js),
+            net_rates: decoded.net_rates,
+            coins_per_sec: decoded.coins_per_sec,
+            priced_objective: decoded.priced_objective,
+            priced_upper_bound: decoded.priced_upper_bound,
+            proven: decoded.proven,
+        })
+        .unwrap_or_default(),
+        Err(e) => err_res(format!("Priced stage failed check: {e}")),
+    }
 }
 
 /// How long the plan takes to cover each cost. An optimized level-up uses its solved pace,
@@ -2119,6 +2486,8 @@ fn level_up_report(
     });
     let level_up_item = |name: &str| {
         crate::models::BYPRODUCT_ITEMS.iter().any(|(_, item)| *item == name)
+            || level_up.stock.iter().any(|(n, _)| n == name)
+            || level_up.future_stock.iter().any(|(n, _)| n == name)
             || items.iter().any(|i| i.name == name && crate::exact::is_upgrade_material(i))
     };
     let mut names: Vec<&str> = net.keys().map(String::as_str).chain(level_up.stock.iter().map(|(n, _)| n.as_str())).collect();
@@ -2189,9 +2558,11 @@ impl PreparedInput {
         facility_counts.set_recipe_switching_relaxation(input.recipe_switching_relaxation);
         facility_counts.set_recipe_switching_facilities(input.recipe_switching_facilities.clone());
         facility_counts.set_relax_pair_coverage(input.relax_pair_coverage);
+        facility_counts.set_relax_work_posts(input.relax_work_posts);
         facility_counts.set_compact_dispatch(input.compact_dispatch);
         facility_counts.set_relax_min_reasons(input.relax_min_reasons);
         facility_counts.set_quest_income_per_day(&input.quest_income_per_day);
+        facility_counts.set_daily_coin_expense(input.daily_coin_expense);
         let module_levels = ModuleLevels {
             ecological_module: input.modules.ecological_module,
             kitchen_module: input.modules.kitchen_module,
@@ -2207,6 +2578,13 @@ impl PreparedInput {
             items.extend(season);
         }
         items.retain(|item| !input.exclude.iter().any(|name| name == crate::models::base_item_name(&item.name)));
+        if let Some(inc) = &input.include_recipes {
+            let allowed: std::collections::HashSet<&str> = inc
+                .iter()
+                .map(|s| crate::models::base_item_name(s))
+                .collect();
+            items.retain(|item| allowed.contains(crate::models::base_item_name(&item.name)));
+        }
         let setup = input
             .aniimo
             .as_deref()
@@ -2366,6 +2744,18 @@ impl PreparedInput {
         }
         if input.recipe_switching_normal_only && input.recipe_switching_relaxation {
             items.retain(|item| !facility_counts.takes_turns(item) || crate::power::electric_level(&item.name).is_none());
+        }
+        if let Some(allowed_variants) = &input.include_variants {
+            let allowed_set: std::collections::HashSet<&str> = allowed_variants
+                .iter()
+                .map(String::as_str)
+                .collect();
+            items.retain(|item| {
+                item.facility_level == u32::MAX
+                    || (item.crew.is_none() && crate::power::electric_level(&item.name).is_none())
+                    || crew.as_ref().and_then(|c| c.assumed_from).zip(item.crew).is_some_and(|(from, m)| m >= from)
+                    || allowed_set.contains(item.name.as_str())
+            });
         }
         if let Some(roster) = &input.roster { facility_counts.set_dispatch(roster.dispatch.clone(), &items); }
         Ok(PreparedInput { input, facility_counts, module_levels, items, setup, crew, requirements, grower_steps })
@@ -2735,6 +3125,12 @@ pub fn get_all_items() -> String {
         .collect();
 
     serde_json::to_string(&recipes).unwrap_or_default()
+}
+
+/// Returns all facility and module upgrade costs from `data/facility_upgrades.csv` as JSON.
+#[wasm_bindgen]
+pub fn facility_upgrades_json() -> String {
+    serde_json::to_string(&crate::data::load_facility_upgrades()).unwrap_or_else(|_| "[]".to_string())
 }
 
 #[cfg(test)]

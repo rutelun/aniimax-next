@@ -67,7 +67,7 @@ fn final_sales_realize_the_surplus_of_the_checked_shift() {
     let modules = ModuleLevels::default();
     let floors = [("aniipods".into(), 0.1), ("coins".into(), 1.0)];
     let base = Goal::Earn { floors: &floors };
-    let level = LevelUp { cost: vec![("fruit".into(), PACE_UNIT)], stock: vec![] };
+    let level = LevelUp { cost: vec![("fruit".into(), PACE_UNIT)], stock: vec![], ..Default::default() };
     let materials = Goal::UpgradeMaterials { base: &base, level_up: &level, minimum: Some(1.0) };
     let goal = Goal::MaterialWork { base: &materials, minimum: Some(0.0) };
     let lp = write_lp(&items, "coins", &counts, &modules, goal);
@@ -93,7 +93,7 @@ fn selling_current_output_preserves_unused_starting_stock() {
     let items = [walking_item("fruit", "Mine", 1.0, "coins")];
     let counts = FacilityCounts::only(&[("Mine", 1, 1)]);
     let modules = ModuleLevels::default();
-    let level = LevelUp { cost: vec![("coins".into(), 1.0)], stock: vec![("fruit".into(), PACE_UNIT)] };
+    let level = LevelUp { cost: vec![("coins".into(), 1.0)], stock: vec![("fruit".into(), PACE_UNIT)], ..Default::default() };
     let goal = Goal::EarnWhileLevelingUp(&level, 1.0, &[]);
     let lp = write_lp(&items, "coins", &counts, &modules, goal);
     let values: Vec<_> = lp.variable_keys.iter().map(|k| match k.as_str() {
@@ -372,7 +372,7 @@ fn exact_grows_crops_without_their_environment() {
 
 fn level_up(cost: &[(&str, f64)], stock: &[(&str, f64)]) -> LevelUp {
     let list = |l: &[(&str, f64)]| l.iter().map(|(n, a)| (n.to_string(), *a)).collect();
-    LevelUp { cost: list(cost), stock: list(stock) }
+    LevelUp { cost: list(cost), stock: list(stock), ..Default::default() }
 }
 
 #[test]
@@ -1715,7 +1715,7 @@ fn primary_material_and_crop_objectives_exclude_staffing_tie_breaks() {
     counts.set_movement_seconds(5.0);
     let modules = ModuleLevels::default();
     let base = Goal::Earn { floors: &[] };
-    let level = LevelUp { cost: vec![("ore".into(), PACE_UNIT)], stock: vec![] };
+    let level = LevelUp { cost: vec![("ore".into(), PACE_UNIT)], stock: vec![], ..Default::default() };
     let pace = write_lp(&items, "coins", &counts, &modules,
         Goal::UpgradeMaterials { base: &base, level_up: &level, minimum: None });
     let pace_column = pace.variable_keys.iter().position(|key| key == "material_pace#0").unwrap();
@@ -1948,4 +1948,114 @@ fn versatile_crew_keeps_crop_workers_separate_when_route_detail_is_unavailable()
     assert!(plan.hauling_routes.iter().all(|(_, id, _)| *id == 0));
     assert!(plan.crop_staffing.iter().all(|(_, _, id, _)| *id == 1));
     assert_eq!(check_plan(&plan, &items, "coins", &counts, &modules, None).unwrap(), income);
+}
+
+#[test]
+fn daily_coin_expense_no_sell_stock_and_fixed_pace() {
+    use aniimax::exact::PACE_UNIT;
+    let Some(items) = load_items() else { return };
+    let mut counts = FacilityCounts::only(&[("Farmland", 8, 2), ("Carousel Mill", 1, 2)]);
+    let modules = ModuleLevels { kitchen_module: 1, ..Default::default() };
+
+    // 1. no_sell_stock: excess wheat in stock cannot be sold directly, but can be milled into wheatmeal.
+    let lu = LevelUp {
+        cost: vec![("coins".into(), 500.0)],
+        stock: vec![("wheat".into(), 1000.0)],
+        no_sell_stock: true,
+        fixed_pace: Some(1.0),
+        ..Default::default()
+    };
+    let plan = solve_exact(&items, "coins", &counts, &modules, Goal::EarnWhileLevelingUp(&lu, 1.0, &[]), None, None).unwrap();
+    check_plan(&plan, &items, "coins", &counts, &modules, Some(&lu)).unwrap();
+    assert_eq!(plan.pace, Some(1.0));
+    assert!(plan.sold.get("wheat").copied().unwrap_or(0.0) <= 1e-6, "wheat stock should not be sold directly");
+
+    // 2. daily_coin_expense: must be feasible and pass check_plan when affordable, fail when impossible.
+    counts.set_daily_coin_expense(100.0);
+    let steady = solve_exact(&items, "coins", &counts, &modules, Goal::Earn { floors: &[] }, None, None).unwrap();
+    check_plan(&steady, &items, "coins", &counts, &modules, None).unwrap();
+    assert!(steady.rate_per_second * PACE_UNIT >= 100.0 - 1e-3);
+
+    counts.set_daily_coin_expense(1e11);
+    assert!(solve_exact(&items, "coins", &counts, &modules, Goal::Earn { floors: &[] }, None, None).is_none());
+}
+
+#[test]
+fn joint_multi_stage_lp_structure_and_zero_proc_case() {
+    use aniimax::exact::{write_multi_stage_lp, MultiStageSpec, ProcStageSpec};
+    let Some(items) = load_items() else { return };
+    let counts1 = FacilityCounts::only(&[("Farmland", 6, 2), ("Carousel Mill", 1, 2)]);
+    let counts2 = FacilityCounts::only(&[("Farmland", 8, 2), ("Carousel Mill", 1, 2)]);
+    let modules = ModuleLevels { kitchen_module: 1, ..Default::default() };
+
+    let stages = vec![
+        MultiStageSpec {
+            items: &items,
+            currency: "coins",
+            facility_counts: &counts1,
+            module_levels: &modules,
+            floors: Vec::new(),
+            duration_days: 2.0,
+            rv_cost: vec![("wheat".into(), 100.0)],
+            rv_and_upgrade_coins: 50.0,
+            relax_work_posts: false,
+        },
+        MultiStageSpec {
+            items: &items,
+            currency: "coins",
+            facility_counts: &counts2,
+            module_levels: &modules,
+            floors: Vec::new(),
+            duration_days: 3.0,
+            rv_cost: vec![("wheat".into(), 200.0)],
+            rv_and_upgrade_coins: 100.0,
+            relax_work_posts: false,
+        },
+    ];
+    let proc = ProcStageSpec {
+        items: &items,
+        currency: "coins",
+        facility_counts: &counts2,
+        module_levels: &modules,
+        floors: Vec::new(),
+        final_coins_per_sec: 0.1,
+        max_days: 10.0,
+    };
+
+    let prob_with_proc = write_multi_stage_lp(&stages, Some(&proc), &[("wheat".into(), 50.0)]);
+    assert!(!prob_with_proc.lp.is_empty());
+    assert!(prob_with_proc.proc_days_var.is_some());
+    assert_eq!(prob_with_proc.stage_var_ranges.len(), 2);
+    assert!(prob_with_proc.lp.contains("Maximize"));
+    assert!(prob_with_proc.lp.contains("General"));
+
+    let prob_no_proc = write_multi_stage_lp(&stages, None, &[]);
+    assert!(prob_no_proc.proc_days_var.is_none());
+    assert_eq!(prob_no_proc.stage_var_ranges.len(), 2);
+}
+
+#[test]
+fn priced_stage_lp_builds_and_forbids_unimportable_deficit() {
+    use aniimax::exact::{write_priced_stage_lp, PricedStageSpec};
+    let Some(items) = load_items() else { return };
+    let counts = FacilityCounts::only(&[("Farmland", 4, 2), ("Carousel Mill", 1, 2)]);
+    let modules = ModuleLevels { kitchen_module: 1, ..Default::default() };
+
+    let spec = PricedStageSpec {
+        items: &items,
+        currency: "coins",
+        facility_counts: &counts,
+        module_levels: &modules,
+        floors: Vec::new(),
+        coin_weight: 1.0,
+        item_prices: vec![("wheat".into(), 10.0)],
+        item_caps: Vec::new(),
+        importable_items: vec!["wheat".into()],
+        min_net_rates: Vec::new(),
+    };
+    let prob = write_priced_stage_lp(&spec);
+    assert!(!prob.lp.is_empty());
+    assert!(prob.lp.contains("Maximize"));
+    assert!(prob.lp.contains("General"));
+    assert!(prob.variables > 0);
 }

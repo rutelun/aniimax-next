@@ -1,4 +1,4 @@
-import { attachProductionFlow, flowBuildings } from './production-flow.js?v=ux-refresh-3';
+import { attachProductionFlow, flowBuildings } from './production-flow.js?v=ux-refresh-7';
 import {siteSchedule,scheduledRate,scheduledRates} from './recipe-timeline.js';
 import {elapsed as scheduleTime, facilitySchedule, renderRecipeSchedule} from './recipe-schedule-view.js?v=ux-refresh-3';
 import {switchingWorkshops} from './material-flow-schedule.js';
@@ -19,6 +19,12 @@ import { questIncome } from './quest-income.js';
 import { splitProductionSites } from './physical-production.js';
 import { cropPeakInput, selectCropPeakTeam, criticalCropJob } from './crop-peaks.js?v=team-support';
 import { withCropSupport } from './crop-support.js?v=team-support';
+import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-55';
+
+const multiStageUi = initMultiStageUi({
+    getHomeLevel: () => selectedHomeLevel(),
+    onChange: () => { markResultsStale(); renderPriorities(); },
+});
 
 import {
     FACILITIES, FACILITY_CATEGORIES, FACILITY_CATEGORY_BY_NAME, FACILITY_FOOTPRINTS, HOMELAND_PLOTS, HOMELAND_PLOT_SIZE,
@@ -120,7 +126,7 @@ function callWorker(type, payload, onProgress) {
     return new Promise((resolve, reject) => {
         if (!worker) initWorker();
         const id = ++nextRequestId;
-        const timer = type === 'find_plan' || type === 'mapped_material_plan' || type === 'compact_team' || type === 'get_version' ? null : setTimeout(() => {
+        const timer = type === 'find_plan' || type === 'multi_stage_plan' || type === 'mapped_material_plan' || type === 'compact_team' || type === 'get_version' ? null : setTimeout(() => {
             pendingWorkerRequests.delete(id);
             reject(new Error('This setup took too long. Try simplifying the priorities.'));
             if (!pendingWorkerRequests.size) restartWorker();
@@ -374,7 +380,7 @@ function switchAniimoSetup() {
 }
 
 // Shows the plan for the selected Aniimo setup, or a "still working" note if it isn't ready.
-function showSelectedPlan(keepLayout = false) {
+function showSelectedPlan(keepLayout = false, revealImmediately = false) {
     const setup = selectedAniimoSetup();
     stopRosterSwaps();
     document.querySelectorAll('[data-roster="from-best"], [data-roster="from-minimum"]').forEach(button => {
@@ -400,7 +406,7 @@ function showSelectedPlan(keepLayout = false) {
         reactiveDispatch = plan.roster_dispatch;
         plansBySetup[selectedAniimoSetup()] = plan;
     }
-    displayPlan(plan, keepLayout);
+    displayPlan(plan, keepLayout, revealImmediately);
     if (plan.success) {
         runTimeToGoal();
         // Opportunities wait until the layout and any travel refinements have finished.
@@ -822,6 +828,7 @@ function clearSavedInputs() {
 function performClearSavedInputs() {
     try {
         localStorage.removeItem(STORAGE_KEY);
+        multiStageUi.clearState();
     } catch (e) {
         console.warn('Could not clear saved inputs from localStorage:', e);
     }
@@ -833,13 +840,20 @@ let lastSolvedConfigJson = null;
 let undoToastAction = null;
 let undoToastTimer = null;
 
+function solvedConfigSnapshot() {
+    return JSON.stringify({
+        config: currentConfig(),
+        multiStage: multiStageUi?.getSolverOptions?.() ?? null,
+    });
+}
+
 function markResultsStale() {
     const banner = document.getElementById('results-stale-banner');
     const btn = document.getElementById('optimize-btn');
     if (!banner || !btn) return;
     const stale = Boolean(lastSolvedConfigJson && lastPlan?.success
         && document.getElementById('results-section')?.style.display !== 'none'
-        && JSON.stringify(currentConfig()) !== lastSolvedConfigJson);
+        && solvedConfigSnapshot() !== lastSolvedConfigJson);
     banner.hidden = !stale;
     btn.classList.toggle('is-dirty', stale);
     const btnText = btn.querySelector('.btn-text');
@@ -849,7 +863,7 @@ function markResultsStale() {
 }
 
 function clearResultsStale() {
-    try { lastSolvedConfigJson = JSON.stringify(currentConfig()); } catch (_) { lastSolvedConfigJson = null; }
+    try { lastSolvedConfigJson = solvedConfigSnapshot(); } catch (_) { lastSolvedConfigJson = null; }
     const banner = document.getElementById('results-stale-banner');
     if (banner) banner.hidden = true;
     const btn = document.getElementById('optimize-btn');
@@ -860,20 +874,150 @@ function clearResultsStale() {
     }
 }
 
+function invalidatePlanResults() {
+    const resultsVisible = document.getElementById('results-section')?.style.display !== 'none';
+    if (lastPlan?.success && resultsVisible) {
+        markResultsStale();
+        return;
+    }
+    if (lastPlanInput) clearPlanResults();
+}
+
+let activeResultsTab = 'do';
+let activeMultiStage = null;
+let activePrevStage = null;
+let globalRateMode = 'day';
+
+function currentUpgradeHorizonSec(plan = lastPlan) {
+    if (activeMultiStage) {
+        return Number.isFinite(activeMultiStage.days) && activeMultiStage.days > 0
+            ? activeMultiStage.days * 86400
+            : null;
+    }
+    return Number.isFinite(plan?.level_up?.seconds) && plan.level_up.seconds > 0
+        ? plan.level_up.seconds
+        : null;
+}
+
+function goToHomelandLayout() {
+    setResultsTab('layout');
+    scrollSmoothly(document.getElementById('layout-card'));
+}
+
+function getClimateGuideArticles({ itemName = '', climate = '' } = {}) {
+    const articles = [...document.querySelectorAll('#facility-plan-container .production-environment-grid > article')];
+    const qItem = String(itemName || '').trim().toLowerCase();
+    const qClim = String(climate || '').trim().toLowerCase();
+    let matches = qItem
+        ? articles.filter(a => (a.dataset.search || '').toLowerCase().includes(qItem))
+        : [];
+    if (!matches.length && qClim) {
+        matches = articles.filter(a => (a.dataset.search || '').toLowerCase().includes(qClim));
+    }
+    return matches;
+}
+
+function openClimateGuide({ itemName = '', climate = '' } = {}) {
+    const matches = getClimateGuideArticles({ itemName, climate });
+    const dlg = document.getElementById('climate-guide-dialog');
+    const titleEl = document.getElementById('climate-guide-title');
+    const bodyEl = document.getElementById('climate-guide-body');
+    if (matches.length && dlg && bodyEl) {
+        if (titleEl) {
+            titleEl.textContent = climate ? `${itemName} · ${translate(climate)}` : itemName;
+        }
+        bodyEl.innerHTML = '';
+        const grid = document.createElement('div');
+        grid.className = 'production-environment-grid';
+        for (const art of matches) {
+            grid.appendChild(art.cloneNode(true));
+        }
+        bodyEl.appendChild(grid);
+        if (typeof dlg.showModal === 'function') dlg.showModal();
+        else dlg.setAttribute('open', '');
+        return;
+    }
+    goToHomelandLayout();
+}
+
+function syncResultsRateToggle(mode = globalRateMode) {
+    const toggle = document.getElementById('results-rate-toggle');
+    if (!toggle) return;
+    const hasHorizon = currentUpgradeHorizonSec(lastPlan) !== null;
+    const rvBtn = toggle.querySelector('[data-results-rate="rv"]');
+    if (rvBtn) rvBtn.hidden = !hasHorizon;
+    if (mode === 'rv' && !hasHorizon) mode = document.getElementById('rate-unit')?.value === 'hour' ? 'hour' : 'day';
+    globalRateMode = mode === 'rv' ? 'rv' : (mode === 'hour' ? 'hour' : 'day');
+    for (const btn of toggle.querySelectorAll('[data-results-rate]')) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.resultsRate === globalRateMode));
+    }
+}
+
+function setResultsTab(tabId = 'do', { scroll = false } = {}) {
+    activeResultsTab = tabId === 'base' ? 'layout' : (tabId || 'do');
+    let selectedBtn = null;
+    for (const btn of document.querySelectorAll('#results-tabs [data-results-tab]')) {
+        const selected = btn.dataset.resultsTab === activeResultsTab;
+        btn.setAttribute('aria-selected', String(selected));
+        btn.tabIndex = selected ? 0 : -1;
+        if (selected) selectedBtn = btn;
+    }
+    let activePanel = null;
+    for (const panel of document.querySelectorAll('#results-content [data-results-panel]')) {
+        const isActive = panel.dataset.resultsPanel === activeResultsTab;
+        panel.hidden = !isActive;
+        if (isActive) activePanel = panel;
+    }
+    if (activeResultsTab === 'layout' && lastLayout?.plan === lastPlan) {
+        drawLayout(lastLayout);
+    }
+    if (scroll) {
+        const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        selectedBtn?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', inline: 'center', block: 'nearest' });
+        if (activePanel) {
+            const nav = document.getElementById('results-nav');
+            const navOffset = nav ? nav.getBoundingClientRect().height + 14 : 14;
+            const targetY = Math.max(0, window.scrollY + activePanel.getBoundingClientRect().top - navOffset);
+            window.scrollTo({ top: targetY, behavior: reduce ? 'auto' : 'smooth' });
+        }
+    }
+}
+
+function syncEconomyTabVisibility() {
+    const isCardVisible = (id) => {
+        const el = document.getElementById(id);
+        return Boolean(el && !el.hidden && el.style.display !== 'none');
+    };
+    const hasEcon = isCardVisible('improve-card') || isCardVisible('profit-card');
+    const econBtn = document.querySelector('#results-tabs [data-results-tab="econ"]');
+    if (econBtn) econBtn.hidden = !hasEcon;
+    if (!hasEcon && activeResultsTab === 'econ') {
+        setResultsTab('do');
+    }
+}
+
+function updateResultsTabsScrollCue() {
+    const nav = document.getElementById('results-nav');
+    const tabs = document.getElementById('results-tabs');
+    if (!nav || !tabs) return;
+    const canScroll = tabs.scrollWidth > tabs.clientWidth + 2;
+    nav.dataset.scrollLeft = (canScroll && tabs.scrollLeft > 4) ? '1' : '0';
+    nav.dataset.scrollRight = (canScroll && tabs.scrollLeft + tabs.clientWidth < tabs.scrollWidth - 4) ? '1' : '0';
+}
+
 function updateResultsNav() {
     const nav = document.getElementById('results-nav');
     if (!nav) return;
     const resultsContent = document.getElementById('results-content');
+    if (resultsContent) {
+        resultsContent.classList.toggle('is-multi-stage', Boolean(activeMultiStage));
+    }
     const visibleContent = resultsContent && resultsContent.style.display !== 'none'
         && !resultsContent.classList.contains('setup-only');
-    let shownLinks = 0;
-    for (const link of nav.querySelectorAll('[data-nav-target]')) {
-        const target = document.getElementById(link.dataset.navTarget);
-        const visible = Boolean(visibleContent && target && !target.hidden && target.style.display !== 'none');
-        link.hidden = !visible;
-        if (visible) shownLinks++;
-    }
-    nav.hidden = shownLinks < 2;
+    nav.hidden = !visibleContent;
+    syncEconomyTabVisibility();
+    syncResultsRateToggle(globalRateMode);
+    requestAnimationFrame(updateResultsTabsScrollCue);
 }
 
 function showUndoToast(message, onUndo) {
@@ -931,6 +1075,7 @@ async function initWasm() {
     try {
         const version = await callWorker('get_version');
         await loadRecipeIndex();
+        multiStageUi.setItemsData(recipeIndex);
         wasmReady = true;
         document.querySelector('#optimize-btn .btn-text').textContent = 'Find the best plan';
         resetPlanButton();
@@ -987,6 +1132,8 @@ function syncHomeLevelControls() {
     if (!input) return;
     const raw = String(input.value).trim();
     const current = raw ? clampHomeLevel(raw) : layoutHomeLevel(enteredInventory());
+    multiStageUi.setHomeLevel(current);
+    if (typeof priorityOrder !== 'undefined' && (document.getElementById('priority-list') || document.getElementById('goals-rv-tabs'))) renderPriorities();
     input.placeholder = customBuildings ? translate('Auto') : '';
     if (slider) slider.value = String(current);
     if (dec) dec.disabled = current <= 1;
@@ -1028,7 +1175,7 @@ function resetBuildingsToRvDefaults({ focusSummary = false } = {}) {
     fillBuildingInputs(selectedHomeLevel());
     refreshFacilityLevels();
     renderBuildingSettings();
-    if (lastPlanInput) clearPlanResults();
+    invalidatePlanResults();
     renderStrategy();
     saveInputsToStorage();
     if (focusSummary) document.getElementById('custom-buildings').querySelector('summary').focus();
@@ -1080,15 +1227,67 @@ function requestFindPlan() {
 function attachModeHandlers() {
     const rv = document.getElementById('home-level');
     const slider = document.getElementById('home-level-slider');
+    const popover = document.getElementById('home-level-popover');
+    if (popover && !popover.childElementCount) {
+        popover.innerHTML = Array.from({ length: MAX_HOME_LEVEL }, (_, i) => {
+            const level = i + 1;
+            return `<button type="button" class="rv-pick-btn" role="option" data-rv-pick="${level}" aria-selected="false">${level}</button>`;
+        }).join('');
+    }
+    const syncRvPopover = () => {
+        if (!popover) return;
+        const cur = selectedHomeLevel();
+        popover.querySelectorAll('[data-rv-pick]').forEach(btn => {
+            btn.setAttribute('aria-selected', String(Number(btn.dataset.rvPick) === cur));
+        });
+    };
+    const openRvPopover = () => {
+        if (!popover) return;
+        syncRvPopover();
+        popover.hidden = false;
+    };
+    const closeRvPopover = () => {
+        if (popover) popover.hidden = true;
+    };
     const applyRvChange = (value) => {
         if (value !== undefined) rv.value = String(clampHomeLevel(value));
         syncHomeLevelControls();
+        syncRvPopover();
         if (isSimpleMode()) fillBuildingInputs(selectedHomeLevel());
         refreshFacilityLevels();
-        if (lastPlanInput) clearPlanResults();
+        invalidatePlanResults();
         renderStrategy();
         saveInputsToStorage();
     };
+    rv.addEventListener('focus', () => {
+        rv.select();
+        openRvPopover();
+    });
+    rv.addEventListener('click', () => {
+        rv.select();
+        openRvPopover();
+    });
+    rv.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            closeRvPopover();
+            rv.blur();
+        } else if (e.key === 'Enter') {
+            applyRvChange(clampHomeLevel(rv.value.trim()));
+            closeRvPopover();
+            rv.blur();
+        }
+    });
+    popover?.addEventListener('mousedown', (e) => e.preventDefault());
+    popover?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-rv-pick]');
+        if (!btn) return;
+        applyRvChange(Number(btn.dataset.rvPick));
+        closeRvPopover();
+        rv.blur();
+    });
+    document.addEventListener('click', (e) => {
+        if (popover && !popover.hidden && !e.target.closest('.rv-picker-wrap')) closeRvPopover();
+    });
     rv.addEventListener('input', () => {
         const raw = rv.value.trim();
         if (!raw) {
@@ -3846,8 +4045,20 @@ function showSimClock(seconds) {
 // worker.js), then the layout and the opportunities.
 
 let progress = null;
+let progressTimer = null;
+
+function formatElapsed(ms) {
+    if (ms == null || ms < 0) return '';
+    if (ms < 1000) return `${Math.max(1, Math.round(ms))} ms`;
+    const totalSec = ms / 1000;
+    if (totalSec < 60) return `${totalSec.toFixed(1)} s`;
+    const mins = Math.floor(totalSec / 60);
+    const secs = Math.floor(totalSec % 60);
+    return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
 
 function startProgress(input, runId) {
+    if (progressTimer) { clearInterval(progressTimer); progressTimer = null; }
     const priorities = input.priorities || [];
     const seasonFirst = autoMaximizeSeasonPoints(input);
     const planting = input.crop_variety || input.season;
@@ -3868,8 +4079,91 @@ function startProgress(input, runId) {
         ...(isCustom && input.always_running ? [{ key: 'fit_roster', label: 'Fitting My Aniimo roster' }] : []),
         ...(isPowerTeam ? [{ key: 'power_team', label: 'E-mode and generator teams' }] : []),
     ];
-    progress = { runId, steps: steps.map(step => ({ ...step, state: 'pending' })) };
+    progress = { runId, startedAt: performance.now(), totalMs: null, steps: steps.map(step => ({ ...step, state: 'pending' })) };
+    progressTimer = setInterval(() => {
+        if (!progress || progress.runId !== planRunId) {
+            clearInterval(progressTimer); progressTimer = null; return;
+        }
+        updateProgressElapsed();
+    }, 250);
     renderProgress();
+}
+
+function isSolveStepKey(key) {
+    return key === 'plan' || key === 'season' || key === 'continuous' || key.startsWith('priority:') || key === 'backup';
+}
+
+function computeApproxProgress(now) {
+    if (!progress?.steps?.length) return 5;
+    let raw = 5;
+    if (progress.multiStage) {
+        const { done, total, stageStartedAt } = progress.multiStage;
+        const safeTotal = Math.max(1, total);
+        const partial = done < safeTotal && stageStartedAt
+            ? 0.85 * (1 - Math.exp(-(now - stageStartedAt) / 12000))
+            : 0;
+        const msPct = ((Math.min(done, safeTotal) + partial) / safeTotal) * 75;
+        const postSteps = progress.steps.filter(s => !isSolveStepKey(String(s.key || '')));
+        const postDone = postSteps.filter(s => s.state === 'done' || s.state === 'skipped').length;
+        const postRunning = postSteps.find(s => s.state === 'running');
+        const postPartial = postRunning?.started ? 0.85 * (1 - Math.exp(-(now - postRunning.started) / 6000)) : 0;
+        const postPct = postSteps.length ? ((postDone + postPartial) / postSteps.length) * 21 : 0;
+        raw = Math.round(msPct + postPct);
+    } else {
+        const solveSteps = progress.steps.filter(s => isSolveStepKey(String(s.key || '')));
+        const postSteps = progress.steps.filter(s => !isSolveStepKey(String(s.key || '')));
+        const solveDone = solveSteps.filter(s => s.state === 'done' || s.state === 'skipped').length;
+        const solveRunning = solveSteps.find(s => s.state === 'running');
+        const solvePartial = solveRunning?.started ? 0.85 * (1 - Math.exp(-(now - solveRunning.started) / 8000)) : 0;
+        const solvePct = solveSteps.length ? ((solveDone + solvePartial) / solveSteps.length) * 65 : 65;
+
+        const postDone = postSteps.filter(s => s.state === 'done' || s.state === 'skipped').length;
+        const postRunning = postSteps.find(s => s.state === 'running');
+        const postPartial = postRunning?.started ? 0.85 * (1 - Math.exp(-(now - postRunning.started) / 6000)) : 0;
+        const postPct = postSteps.length ? ((postDone + postPartial) / postSteps.length) * 31 : 0;
+        raw = Math.round(solvePct + postPct);
+    }
+    const clamped = Math.max(5, Math.min(96, raw));
+    progress.maxPct = Math.max(progress.maxPct || 5, clamped);
+    return progress.maxPct;
+}
+
+function simplePhaseLabel(running) {
+    if (progress?.multiStage && progress.multiStage.done < progress.multiStage.total) {
+        return translate('Calculating plan…');
+    }
+    if (!running) return translate('Calculating plan…');
+    const key = String(running.key || '').toLowerCase();
+    const lbl = String(running.label || '').toLowerCase();
+    if (key.includes('layout') || key.includes('deliver') || lbl.includes('layout') || lbl.includes('deliver')) {
+        return translate('Arranging homeland layout…');
+    }
+    if (key.includes('roster') || key.includes('team') || lbl.includes('aniimo') || lbl.includes('roster')) {
+        return translate('Assigning Aniimo team…');
+    }
+    return translate('Calculating plan…');
+}
+
+function updateProgressElapsed() {
+    if (!progress) return;
+    const card = document.getElementById('solve-progress');
+    if (!card) return;
+    const now = performance.now();
+    const totalEl = card.querySelector('[data-elapsed-total]');
+    if (totalEl && progress.startedAt != null) {
+        totalEl.textContent = formatElapsed(now - progress.startedAt);
+    }
+    const pct = computeApproxProgress(now);
+    const pctEl = card.querySelector('[data-progress-pct]');
+    if (pctEl) pctEl.textContent = `~${pct}%`;
+    const fillEl = card.querySelector('[data-progress-fill]');
+    if (fillEl) fillEl.style.width = `${pct}%`;
+    card.querySelectorAll('[data-elapsed-step]').forEach(el => {
+        const step = progress.steps.find(s => s.key === el.dataset.elapsedStep);
+        if (step?.state === 'running' && step.started) {
+            el.textContent = formatElapsed(now - step.started);
+        }
+    });
 }
 
 // The worker's solves that make up the card's 'plan' step; it's done once the plan is checked.
@@ -3950,30 +4244,53 @@ function renderProgress() {
         fail: '<span class="step-icon fail" aria-label="Failed">✕</span>',
         skipped: '<span class="step-icon skipped" aria-label="Skipped">–</span>',
     }[state] || '<span class="step-icon pending" aria-label="Waiting">•</span>');
-    const time = ms => ms == null ? '' : ms < 1000 ? `${Math.max(1, Math.round(ms))} ms` : `${(ms / 1000).toFixed(1)} s`;
+    const time = formatElapsed;
+    const now = performance.now();
     const listHtml = `<ol class="progress-steps">${progress.steps.map(step => {
         const finished = step.state === 'done' || step.state === 'fail';
-        const note = [step.detail, finished ? searchNote(step.proven) : '', finished ? time(step.ms) : ''].filter(Boolean).join(' · ');
+        const runningMs = step.state === 'running' && step.started ? now - step.started : null;
+        const stepTime = finished
+            ? time(step.ms)
+            : runningMs != null
+                ? `<span data-elapsed-step="${escapeText(step.key)}">${escapeText(time(runningMs))}</span>`
+                : '';
+        const note = [step.detail, finished ? searchNote(step.proven) : '', stepTime].filter(Boolean).join(' · ');
         return `
         <li class="progress-step ${step.state}">${icon(step.state)}<span class="step-label">${step.label}</span>
             <span class="step-note">${note}</span></li>`;
     }).join('')}</ol>`;
     const inFlight = planResultsDeferred || progress.steps.some(step => step.state === 'running' || step.state === 'pending');
     const failed = Boolean(progress.failed || progress.steps.some(step => step.state === 'fail'));
-    const wasOpen = card.querySelector('.solve-progress-details')?.open;
     if (!inFlight && !failed && !progress.cancelled && progress.steps.length) {
-        const doneCount = progress.steps.filter(s => s.state === 'done').length;
-        const totalMs = progress.steps.reduce((sum, s) => sum + (s.ms || 0), 0);
-        const totalNote = totalMs > 0 ? time(totalMs) : '';
-        card.classList.add('is-complete');
-        card.innerHTML = `<details class="solve-progress-details"${wasOpen ? ' open' : ''}>
-            <summary><span class="step-icon done" aria-hidden="true">✓</span><span class="solve-progress-summary-text">${escapeText(translate('Plan ready'))}</span>
-            <span class="step-note">${doneCount} ${escapeText(translate('steps'))}${totalNote ? ` · ${totalNote}` : ''}</span></summary>
-            ${listHtml}
-        </details>`;
-    } else {
+        if (progressTimer) { clearInterval(progressTimer); progressTimer = null; }
+        if (progress.totalMs == null && progress.startedAt != null) progress.totalMs = now - progress.startedAt;
+        card.style.display = 'none';
+        return;
+    } else if (!failed && !progress.cancelled) {
+        const barWrap = document.getElementById('progress-bar-container');
+        if (barWrap) barWrap.style.display = 'none';
+        const barCap = document.getElementById('progress-bar-caption');
+        if (barCap) barCap.style.display = 'none';
+        const pct = computeApproxProgress(now);
+        const runningStep = progress.steps.find(step => step.state === 'running');
+        const phase = simplePhaseLabel(runningStep);
+        const elapsedStr = progress.startedAt != null ? escapeText(time(now - progress.startedAt)) : '0.0 s';
         card.classList.remove('is-complete');
-        card.innerHTML = listHtml;
+        card.innerHTML = `
+            <div class="solve-simple-head">
+                <span class="solve-simple-left">
+                    <span class="step-spinner" aria-hidden="true"></span>
+                    <span>${escapeText(phase)}</span>
+                    <span class="solve-pct" data-progress-pct>~${pct}%</span>
+                </span>
+                <span class="step-note" data-elapsed-total>${elapsedStr}</span>
+            </div>
+            <div class="solve-bar"><div class="solve-bar-fill" data-progress-fill style="width:${pct}%"></div></div>`;
+    } else {
+        if (progressTimer) { clearInterval(progressTimer); progressTimer = null; }
+        const elapsedNote = progress.startedAt != null ? `<div class="step-note" style="margin-bottom:0.35rem;">Elapsed: <span data-elapsed-total>${escapeText(time(now - progress.startedAt))}</span></div>` : '';
+        card.classList.remove('is-complete');
+        card.innerHTML = elapsedNote + listHtml;
     }
     const running = progress.steps.find(step => step.state === 'running');
     if (running) announcePlanner(running.label);
@@ -4000,19 +4317,25 @@ function jumpToPlannerSection(id) {
 }
 
 function openPlannerEditor(panel) {
-    document.querySelectorAll('[data-planner-editor]').forEach(button => {
-        const expanded = button.dataset.plannerEditor === panel;
-        button.setAttribute('aria-expanded', String(expanded));
-        document.getElementById(button.getAttribute('aria-controls')).hidden = !expanded;
+    document.querySelectorAll('dialog.settings-dialog[open]').forEach(dlg => {
+        if (!panel || dlg.id !== `modal-${panel}`) dlg.close();
     });
-    if (panel === 'team' && selectedSetupTab() === 'custom') document.getElementById('roster-config').open = true;
+    if (panel) {
+        const dlg = document.getElementById(`modal-${panel}`);
+        if (dlg && !dlg.open) dlg.showModal();
+    }
+    if (panel === 'team' && selectedSetupTab() === 'custom') {
+        const rc = document.getElementById('roster-config');
+        if (rc) rc.open = true;
+    }
 }
 
 function attachPlannerEditor() {
-    document.querySelector('.planner-editor-options').addEventListener('click', event => {
-        const button = event.target.closest('[data-planner-editor]');
+    document.querySelector('.planner-editor')?.addEventListener('click', event => {
+        const button = event.target.closest('[data-open-modal], [data-planner-editor]');
         if (!button) return;
-        openPlannerEditor(button.getAttribute('aria-expanded') === 'true' ? null : button.dataset.plannerEditor);
+        const panel = button.dataset.openModal || button.dataset.plannerEditor;
+        if (panel) openPlannerEditor(panel);
     });
 }
 
@@ -4703,22 +5026,23 @@ function attachRosterHandlers() {
         if (event.target.matches?.('.roster-portrait-fill img, .roster-skill img')) event.target.hidden = true;
     }, true);
     editor.innerHTML = `<div class="roster-editor-layout">
-        <div class="roster-tools">
-            <div class="input-field"><label for="roster-filter">Filter your team</label>
-                <input id="roster-filter" type="search" autocomplete="off" placeholder="Name or ability"></div>
-            <label class="planner-checkbox"><input type="checkbox" id="roster-show-names"><span>Show names</span></label>
-            <div class="roster-actions">
-                <button type="button" class="skip-add-btn" data-roster="save-import" hidden>Save this roster</button>
-                <button type="button" class="skip-add-btn" data-roster="add-row">Add row</button>
-                <button type="button" class="skip-add-btn" data-roster="from-best" disabled>Start from Any Aniimo team</button>
-            </div>
-            <p class="hint small" id="roster-fill-status" role="status"></p>
-            <div class="roster-move-hint" data-roster-move-hint hidden>
-                <p class="hint small" role="status">Choose a destination slot. Occupied slots swap places.</p>
-                <button type="button" class="skip-add-btn" data-roster="cancel-move">Cancel</button>
-            </div>
+        <div class="roster-topbar">
+            <input id="roster-filter" type="search" autocomplete="off" placeholder="Filter by name or ability" aria-label="Filter your team">
+            <label class="roster-names-switch">
+                <span>Show names</span>
+                <span class="ux-switch"><input type="checkbox" id="roster-show-names"><span class="ux-switch-track" aria-hidden="true"></span></span>
+            </label>
+            <button type="button" class="skip-add-btn" data-roster="save-import" hidden>Save this roster</button>
+        </div>
+        <div class="roster-move-hint" data-roster-move-hint hidden>
+            <p class="hint small" role="status">Choose a destination slot. Occupied slots swap places.</p>
+            <button type="button" class="skip-add-btn" data-roster="cancel-move">Cancel</button>
         </div>
         <div class="roster-cards"></div>
+        <div class="roster-bottombar">
+            <button type="button" class="skip-add-btn" data-roster="add-row">+ Add row</button>
+            <p class="hint small" id="roster-fill-status" role="status"></p>
+        </div>
     </div>
     <dialog class="roster-dialog" id="roster-picker-dialog" aria-labelledby="roster-picker-title">
         <div class="roster-dialog-head"><h3 id="roster-picker-title">Add Aniimo</h3>
@@ -5398,10 +5722,11 @@ function renderAssignmentDetails(container, tile, maxTasks = Infinity) {
     }
 }
 
-function setAniimoExpanded(expanded) {
+function setAniimoExpanded(expanded = true) {
     const toggle = document.getElementById('aniimo-toggle');
-    toggle.setAttribute('aria-expanded', String(expanded));
-    document.getElementById('aniimo-body').hidden = !expanded;
+    toggle?.setAttribute('aria-expanded', 'true');
+    const body = document.getElementById('aniimo-body');
+    if (body) body.hidden = false;
 }
 
 let aniimoExpansionChosen = false;
@@ -5424,10 +5749,53 @@ function currentSeason() {
 // Kept apart so one event's budget is never read as another's: 500 Moonray Wheat isn't 500 Weird
 // Jelly Beans.
 let seasonBudgets = {};
+function renderBuildingsSummary() {
+    const summary = document.getElementById('planner-buildings-summary');
+    if (!summary) return;
+    const rv = selectedHomeLevel();
+    const defaults = simpleSetup(rv);
+    const parts = [];
+
+    const modDefs = [
+        ['ecological-module-level', 'ecological_module', 'Eco'],
+        ['kitchen-module-level', 'kitchen_module', 'Kitchen'],
+        ['resource-detector-level', 'resource_detector', 'Detector'],
+        ['crafting-module-level', 'crafting_module', 'Crafting'],
+    ];
+    const modDiffs = [];
+    for (const [id, key, short] of modDefs) {
+        const val = Number(document.getElementById(id)?.value) || 0;
+        const defVal = defaults.modules[key] || 0;
+        if (val !== defVal) modDiffs.push(`${translate(short)} Lv.${val}`);
+    }
+    if (modDiffs.length > 2) parts.push(translate('{n} modules').replace('{n}', String(modDiffs.length)));
+    else parts.push(...modDiffs);
+
+    if (customBuildings) {
+        let bldDiffs = 0;
+        for (const f of FACILITIES) {
+            const cur = (facilityTiers[f.name] || []).filter(t => t.count > 0);
+            const def = (defaults.facilities[f.name] || []).filter(t => t.count > 0);
+            const same = cur.length === def.length && cur.every((t, i) => t.count === def[i].count && t.level === def[i].level);
+            if (!same) bldDiffs++;
+        }
+        if (bldDiffs > 0) parts.push(translate('{n} buildings').replace('{n}', String(bldDiffs)));
+    }
+
+    const eModeEl = document.getElementById('electricity-on');
+    if (eModeEl && !eModeEl.checked && (!isSimpleMode() || rv >= 12)) {
+        parts.push(translate('E-mode off'));
+    }
+
+    summary.textContent = parts.length ? parts.join(' · ') : translate('Default');
+    summary.classList.toggle('modified', parts.length > 0);
+}
+
 function renderElectricity() {
     const available = !isSimpleMode() || selectedHomeLevel() >= 12;
     document.getElementById('electricity-section').hidden = !available;
     document.getElementById('electricity-best-minimum-note').hidden = !document.getElementById('electricity-on').checked;
+    renderBuildingsSummary();
 }
 
 function eModeRv(input) {
@@ -5439,8 +5807,10 @@ function eModeRv(input) {
 function attachElectricityHandlers() {
     document.getElementById('electricity-section').addEventListener('input', () => {
         renderElectricity();
-        if (lastPlanInput) clearPlanResults();
+        invalidatePlanResults();
     });
+    document.getElementById('modal-buildings')?.addEventListener('input', renderBuildingsSummary);
+    document.getElementById('modal-buildings')?.addEventListener('change', renderBuildingsSummary);
 }
 
 let seasonCropMinimums = {};
@@ -5461,28 +5831,37 @@ function renderSeasonCropMinimums() {
     const season = currentSeason();
     const crops = season ? seasonCrops(season) : [];
     document.getElementById('season-crop-minimums').hidden = crops.length === 0;
-    document.getElementById('season-crop-minimum-fields').innerHTML = crops.map(({ name }) => `
-        <div class="input-field">
+    document.getElementById('season-crop-minimum-fields').innerHTML = crops.map(({ name }) => {
+        const val = seasonCropMinimums[name] || 0;
+        return `
+        <div class="season-crop-card">
             <label for="season-minimum-${name}">${prettyItem(name)}</label>
-            <input type="number" id="season-minimum-${name}" data-crop="${name}"
-                min="0" max="${MAX_SEASON_PLOTS}" step="1" value="${seasonCropMinimums[name] || 0}">
-        </div>`).join('');
+            <div class="rv-stepper sm">
+                <button type="button" class="rv-step-btn" data-crop-step="-1" ${val <= 0 ? 'disabled' : ''} aria-label="Decrease">−</button>
+                <input type="number" class="rv-number" id="season-minimum-${name}" data-crop="${name}"
+                    min="0" max="${MAX_SEASON_PLOTS}" step="1" value="${val}">
+                <button type="button" class="rv-step-btn" data-crop-step="1" ${val >= MAX_SEASON_PLOTS ? 'disabled' : ''} aria-label="Increase">+</button>
+            </div>
+        </div>`;
+    }).join('');
     renderSeasonSummary();
 }
 
 function renderSeasonSummary() {
     const summary = document.getElementById('planner-season-summary');
+    if (!summary) return;
     const season = currentSeason();
     const button = summary.closest('button');
-    button.hidden = !seasonAvailable();
-    if (button.hidden && button.getAttribute('aria-expanded') === 'true') openPlannerEditor(null);
+    if (button) button.hidden = !seasonAvailable();
     if (!seasonActive()) {
-        summary.textContent = 'Off';
+        summary.textContent = translate('Off');
+        summary.classList.remove('modified');
         return;
     }
     const counts = seasonCrops(season).map(crop => seasonCropMinimums[crop.name] || 0).filter(Boolean);
     const plots = counts.length ? translate('{plots} plots').replace('{plots}', counts.join(' + ')) : '';
     summary.textContent = [translate(season.name), plots].filter(Boolean).join(' · ');
+    summary.classList.add('modified');
 }
 
 // The picked season's currency a day the player can spend on seeds, or `null` when blank (no limit).
@@ -5512,22 +5891,35 @@ function planSeason() {
     return seasonById(planContext?.season);
 }
 
+function renderSeasonModeTabs() {
+    const tabsEl = document.getElementById('season-mode-tabs');
+    if (!tabsEl) return;
+    const active = seasonActive() ? currentSeason()?.id : 'off';
+    const items = [
+        { id: 'off', label: translate('Off'), disabled: false },
+        ...SEASONS.map(s => ({ id: s.id, label: translate(s.name), disabled: !!s.over })),
+    ];
+    tabsEl.innerHTML = items.map(it =>
+        `<button type="button" data-season-mode="${escapeText(it.id)}" aria-pressed="${active === it.id}"${it.disabled ? ' disabled' : ''}>${escapeText(it.label)}</button>`
+    ).join('');
+}
+
 function renderSeason() {
     const season = currentSeason();
     document.getElementById('season-section').hidden = !seasonAvailable();
     document.getElementById('season-config').hidden = !seasonActive();
-    if (!season) {
-        renderSeasonSummary();
-        return;
-    }
+    renderSeasonModeTabs();
+    renderSeasonSummary();
+    if (!season) return;
     // A saved pick that has since ended left the selector blank; show the season it fell back to.
     const select = document.getElementById('season-event');
     if (select.value !== season.id) select.value = season.id;
     // The picker only matters with several events running at once.
     document.getElementById('season-event-row').hidden = RUNNING_SEASONS.length < 2;
     document.getElementById('season-title').textContent = season.name;
-    document.getElementById('season-hint').textContent = season.hint;
-    document.getElementById('season-currency-label').textContent = season.budgetLabel;
+    const hintEl = document.getElementById('season-hint');
+    if (hintEl) hintEl.textContent = season.hint;
+    document.getElementById('season-currency-label').textContent = `${translate(season.currency)} / ${translate('day')}`;
     const budget = document.getElementById('season-currency-per-day');
     const typed = String(seasonBudgets[season.id] ?? '');
     if (budget.value !== typed) budget.value = typed;
@@ -5548,11 +5940,42 @@ function initSeasonSelect() {
 
 function attachSeasonHandlers() {
     document.getElementById('season-on').addEventListener('change', renderStrategy);
+    document.getElementById('season-mode-tabs')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-season-mode]');
+        if (!btn || btn.disabled) return;
+        const val = btn.dataset.seasonMode;
+        const onEl = document.getElementById('season-on');
+        const selEl = document.getElementById('season-event');
+        if (val === 'off') {
+            onEl.checked = false;
+            onEl.dispatchEvent(new Event('change'));
+        } else {
+            const prev = selEl.value;
+            selEl.value = val;
+            onEl.checked = true;
+            if (prev !== val) selEl.dispatchEvent(new Event('change'));
+            else onEl.dispatchEvent(new Event('change'));
+        }
+    });
     // Another season changes its recipes, currency, budget and points, and so the priorities shown.
     // The plan on screen was made for the old one, so it goes rather than be read as the new one's.
     document.getElementById('season-event').addEventListener('change', () => {
-        clearPlanResults();
+        invalidatePlanResults();
         renderStrategy();
+    });
+    document.getElementById('season-crop-minimum-fields')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-crop-step]');
+        if (!btn) return;
+        const input = btn.closest('.rv-stepper')?.querySelector('input[data-crop]');
+        if (!input) return;
+        const next = Math.max(0, Math.min(MAX_SEASON_PLOTS, (Number(input.value) || 0) + Number(btn.dataset.cropStep)));
+        input.value = String(next);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        const stepper = btn.closest('.rv-stepper');
+        const dec = stepper?.querySelector('[data-crop-step="-1"]');
+        const inc = stepper?.querySelector('[data-crop-step="1"]');
+        if (dec) dec.disabled = next <= 0;
+        if (inc) inc.disabled = next >= MAX_SEASON_PLOTS;
     });
     document.getElementById('season-currency-per-day').addEventListener('input', (e) => {
         const season = currentSeason();
@@ -5563,12 +5986,12 @@ function attachSeasonHandlers() {
     document.getElementById('season-crop-minimum-fields').addEventListener('input', ({ target }) => {
         const crop = target.dataset.crop;
         if (!crop) return;
-        if (lastPlanInput) clearPlanResults();
         if (!target.validity.valid) return;
         const count = Number(target.value);
         if (count) seasonCropMinimums[crop] = count;
         else delete seasonCropMinimums[crop];
         renderSeasonSummary();
+        invalidatePlanResults();
         saveInputsToStorage();
     });
     document.getElementById('season-notes').addEventListener('change', (e) => {
@@ -5635,15 +6058,20 @@ async function loadRecipeIndex() {
     }
 }
 
-// The Recipes section's badge, e.g. "Custom buildings · 2 on · 3 skipped", so what's set shows while it's closed.
+// The Recipes section's badge, e.g. "2 on · 3 skipped", so what's set shows while it's closed.
 function renderRecipeCount() {
     const parts = [];
-    if (customBuildings) parts.push(translate('Custom buildings'));
     const on = [...unlockedSpecial].filter(name => SPECIAL_NAMES.has(name)
         || (seasonActive() && currentSeason()?.recipeNotes.some(recipe => recipe.name === name))).length;
     if (on) parts.push(translate('{n} on').replace('{n}', on));
     if (skippedRecipes.size) parts.push(translate('{n} skipped').replace('{n}', skippedRecipes.size));
-    document.getElementById('recipe-count').textContent = parts.length ? parts.join(' · ') : translate('All standard recipes');
+    if (wantsCropVariety()) parts.push(translate('Variety'));
+    const el = document.getElementById('recipe-count');
+    if (el) {
+        el.textContent = parts.length ? parts.join(' · ') : translate('Default');
+        el.classList.toggle('modified', parts.length > 0);
+    }
+    renderBuildingsSummary();
 }
 
 document.addEventListener('aniimax-language-change', renderRecipeCount);
@@ -5903,10 +6331,10 @@ const ITEM_NAMES = {
 // The plan optimizes each active priority in order, then earns coins with what's left (see
 // `JsPlanInput::priorities` in wasm.rs).
 const PRIORITY_TARGETS = [
+    { id: 'aniipods', label: 'Aniipods' },
+    { id: 'aniimo_exp', label: 'Aniimo EXP' },
     { id: 'level_up', label: 'Minimum level-up time' },
     { id: 'coins', label: 'Home Coins' },
-    { id: 'aniimo_exp', label: 'Aniimo EXP' },
-    { id: 'aniipods', label: 'Aniipods' },
     { id: 'Wood Blocks', label: 'Wood Blocks' },
     { id: 'Mineral Sand', label: 'Mineral Sand' },
     // The running season's points, named for whichever season is picked.
@@ -5934,7 +6362,11 @@ function shownPriorities() {
 }
 
 function activePriorities() {
-    return shownPriorities().filter(p => p.on).map(p => p.target);
+    const rank = new Map(PRIORITY_TARGETS.map((t, i) => [t.id, i]));
+    return shownPriorities()
+        .filter(p => p.on)
+        .map(p => p.target)
+        .sort((a, b) => (rank.get(a) ?? 99) - (rank.get(b) ?? 99));
 }
 
 function wantsAniipods() {
@@ -5948,97 +6380,46 @@ function priorityLabel(target, aniipod = bestAniipod()) {
 }
 
 function renderPriorities() {
-    const best = bestAniipod();
-    const shown = shownPriorities();
-    const active = shown.filter(p => p.on);
-    const inactive = shown.filter(p => !p.on);
-    document.getElementById('add-priority').innerHTML = '<option value="">+ Add priority</option>'
-        + inactive.map(p => `<option value="${escapeText(p.target)}">${escapeText(priorityLabel(p.target, best))}</option>`).join('');
-    document.getElementById('add-priority').disabled = !inactive.length;
-    const emptyHint = document.getElementById('priority-empty-hint');
-    if (emptyHint) emptyHint.hidden = active.length > 0;
-    document.getElementById('priority-list').innerHTML = active.map((p, at) => {
-        // Indices into `priorityOrder`, which also holds any priority that isn't shown.
-        const i = priorityOrder.indexOf(p);
-        const above = at > 0 ? priorityOrder.indexOf(active[at - 1]) : -1;
-        const below = at < active.length - 1 ? priorityOrder.indexOf(active[at + 1]) : -1;
-        const label = escapeText(priorityLabel(p.target, best));
-        const note = p.target === 'aniipods' && !best ? ' <span class="hint small">(no Aniipod Maker yet)</span>' : '';
-        return `
-        <li class="priority" draggable="true" data-index="${i}">
-            <span class="drag-handle" aria-hidden="true">⋮⋮</span>
-            <span class="priority-rank" aria-hidden="true">${at + 1}</span>
-            <span class="priority-name">${label}${note}</span>
-            <span class="priority-move">
-                <button type="button" data-move="${i}" data-to="${above}" data-by="-1" aria-label="Move ${label} up"${above < 0 ? ' disabled' : ''}>${ARROW_UP}</button>
-                <button type="button" data-move="${i}" data-to="${below}" data-by="1" aria-label="Move ${label} down"${below < 0 ? ' disabled' : ''}>${ARROW_DOWN}</button>
-                <button type="button" data-remove-priority="${i}" aria-label="${escapeText(translate('Remove {name}').replace('{name}', priorityLabel(p.target, best)))}">×</button>
-            </span>
-        </li>`;
-    }).join('');
-}
+    const curRv = selectedHomeLevel();
+    const lvEntry = priorityOrder.find(p => p.target === 'level_up');
+    if (lvEntry) lvEntry.on = curRv < MAX_HOME_LEVEL;
+    const coinsEntry = priorityOrder.find(p => p.target === 'coins');
+    if (coinsEntry) coinsEntry.on = true;
 
-function movePriority(from, to) {
-    if (to < 0 || to >= priorityOrder.length || from === to) return;
-    const [moved] = priorityOrder.splice(from, 1);
-    priorityOrder.splice(to, 0, moved);
-    renderPriorities();
-    saveInputsToStorage();
+    const setPill = (id, target) => {
+        const btn = document.getElementById(id);
+        if (!btn) return;
+        const on = !!priorityOrder.find(p => p.target === target)?.on;
+        btn.setAttribute('aria-pressed', String(on));
+        const mark = btn.querySelector('.goal-pill-mark');
+        if (mark) mark.textContent = on ? '✓' : '+';
+    };
+    setPill('goal-pill-aniipods', 'aniipods');
+    setPill('goal-pill-exp', 'aniimo_exp');
+
+    const spToggle = document.getElementById('season-points-toggle');
+    if (spToggle) spToggle.checked = !!priorityOrder.find(p => p.target === 'season_points')?.on;
+
+    multiStageUi.enhancePriorityList(document.getElementById('goals-rv-tabs'), curRv);
 }
 
 function attachPriorityHandlers() {
-    const list = document.getElementById('priority-list');
-    const add = document.getElementById('add-priority');
-    add.addEventListener('change', () => {
-        const from = priorityOrder.findIndex(p => p.target === add.value && !p.on);
-        if (from < 0) return;
-        const [priority] = priorityOrder.splice(from, 1);
-        priority.on = true;
-        priorityOrder.push(priority);
-        renderPriorities();
-        saveInputsToStorage();
-    });
-    list.addEventListener('click', (e) => {
-        const remove = e.target.closest('[data-remove-priority]');
-        if (remove) {
-            priorityOrder[Number(remove.dataset.removePriority)].on = false;
+    document.querySelectorAll('[data-goal-pill]').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const target = btn.dataset.goalPill;
+            const entry = priorityOrder.find(p => p.target === target);
+            if (!entry) return;
+            entry.on = !entry.on;
             renderPriorities();
             saveInputsToStorage();
-            add.focus();
-            return;
-        }
-        const button = e.target.closest('[data-move]');
-        if (!button) return;
-        const to = Number(button.dataset.to);
-        movePriority(Number(button.dataset.move), to);
-        const row = list.querySelector(`li[data-index="${to}"]`);
-        (row?.querySelector(`[data-by="${button.dataset.by}"]:enabled`) ?? row?.querySelector('button:enabled'))?.focus();
+        });
     });
-    let dragFrom = null;
-    list.addEventListener('dragstart', (e) => {
-        const item = e.target.closest('li[data-index]');
-        if (!item) return;
-        dragFrom = Number(item.dataset.index);
-        item.classList.add('dragging');
-        e.dataTransfer.effectAllowed = 'move';
-        e.dataTransfer.setData('text/plain', String(dragFrom));
-    });
-    list.addEventListener('dragover', (e) => {
-        if (dragFrom === null) return;
-        e.preventDefault();
-        const over = e.target.closest('li[data-index]');
-        list.querySelectorAll('.drop-target').forEach(el => el.classList.remove('drop-target'));
-        if (over) over.classList.add('drop-target');
-    });
-    list.addEventListener('drop', (e) => {
-        e.preventDefault();
-        const over = e.target.closest('li[data-index]');
-        if (dragFrom !== null && over) movePriority(dragFrom, Number(over.dataset.index));
-        dragFrom = null;
-    });
-    list.addEventListener('dragend', () => {
-        dragFrom = null;
+    document.getElementById('season-points-toggle')?.addEventListener('change', (e) => {
+        const entry = priorityOrder.find(p => p.target === 'season_points');
+        if (!entry) return;
+        entry.on = !!e.target.checked;
         renderPriorities();
+        saveInputsToStorage();
     });
 }
 
@@ -6096,7 +6477,7 @@ function attachStrategyHandlers() {
     amount.addEventListener('input', (e) => {
         questIncomePerDay[name]=e.target.value;
         renderQuestIncome(false);
-        if (lastPlanInput) clearPlanResults();
+        invalidatePlanResults();
         saveInputsToStorage();
     });
     amount.addEventListener('keypress', (e) => {
@@ -6142,8 +6523,19 @@ function renderLevelUp(plan) {
     const select = document.getElementById('rate-unit');
     const context = planContext;
     const metric = document.getElementById('level-up-metric');
-    card.hidden = metric.hidden = !context || Boolean(context.unavailable);
-    if (card.hidden) return;
+    const hasStageHorizon = activeMultiStage && Number.isFinite(activeMultiStage.days) && activeMultiStage.days > 0;
+    const stageLabelText = activeMultiStage?.kind === 'processing'
+        ? translate('Stockpile stage')
+        : translate('RV {level} upgrade').replace('{level}', String(activeMultiStage?.toRv ?? activeMultiStage?.rv ?? context?.target ?? ''));
+    card.hidden = !context || Boolean(context.unavailable);
+    metric.hidden = card.hidden && !hasStageHorizon;
+    if (card.hidden) {
+        if (hasStageHorizon) {
+            document.getElementById('level-up-label').textContent = stageLabelText;
+            document.getElementById('level-up-time').textContent = `in ${formatDuration(activeMultiStage.days * 86400)}`;
+        }
+        return;
+    }
     const bottleneck = document.getElementById('level-up-bottleneck');
     bottleneck.hidden = true;
     const time = document.getElementById('level-up-time');
@@ -6157,14 +6549,25 @@ function renderLevelUp(plan) {
         return;
     }
     if (!report) {
+        if (hasStageHorizon) {
+            const rvNum = activeMultiStage.toRv ?? activeMultiStage.rv;
+            document.getElementById('level-up-label').textContent = translate('RV {level} upgrade').replace('{level}', String(rvNum));
+            time.textContent = `in ${formatDuration(activeMultiStage.days * 86400)}`;
+        } else {
+            time.textContent = '-';
+        }
         const why = plan.level_up_note === 'unreachable'
             ? `These facilities can't make everything it costs.`
             : `The level-up couldn't be planned.`;
-        time.textContent = '-';
         lines.innerHTML = `<p class="level-up-note">${why}</p>`;
         return;
     }
-    time.textContent = report.seconds == null ? 'Not reached with this plan' : `in ${formatDuration(report.seconds)}`;
+    time.textContent = hasStageHorizon
+        ? `in ${formatDuration(activeMultiStage.days * 86400)}`
+        : (report.seconds == null ? 'Not reached with this plan' : `in ${formatDuration(report.seconds)}`);
+    if (hasStageHorizon) {
+        document.getElementById('level-up-label').textContent = stageLabelText;
+    }
     const { multiplier } = RATE_UNIT_SECONDS[select.value] || RATE_UNIT_SECONDS.second;
     const unitLabel = select.selectedOptions[0].textContent;
     const perUnit = perSecond => formatRate(perSecond * multiplier);
@@ -6204,53 +6607,305 @@ function renderLevelUp(plan) {
         ${coinsNote}`;
 }
 
-// A seed per planting of each Farmland and Woodland crop, and what it costs.
+function buildStageRecipeMeta(plan) {
+    const meta = {};
+    if (!plan?.coin_items?.length) return meta;
+    const setup = selectedSetupTab();
+    const recipesByName = new Map(recipeIndex.map(r => [r.name, r]));
+    const facilityByName = new Map(FACILITIES.map(f => [f.name, f]));
+    const bestShiftsByKey = new Map();
+    if (setup !== 'custom') {
+        try {
+            const { shifts } = bestPlanTeam(plan);
+            for (const shift of shifts || []) {
+                for (const job of shift.allocations || []) {
+                    if (!job.item || !(job.busy > 0)) continue;
+                    const key = `${job.facility}|${job.item}`;
+                    if (!bestShiftsByKey.has(key)) bestShiftsByKey.set(key, []);
+                    const baseName = shift.entry ? rosterFormName(shift.entry) : translate(job.ability || '');
+                    const facPers = useBestPersonalities() ? facilityByName.get(job.facility)?.personality : null;
+                    const trait = facPers ? personalityLetter(facPers) : '';
+                    const persLetters = shift.entry?.personalities?.length
+                        ? [...shift.entry.personalities].map(personalityLetter).filter(Boolean).join('')
+                        : trait;
+                    const label = persLetters ? `${baseName} (${persLetters})` : baseName;
+                    const portrait = aniimoPortrait(shift.entry?.id || null);
+                    const arr = bestShiftsByKey.get(key);
+                    if (label && !arr.some(w => w.name === label)) {
+                        arr.push({ name: label, portrait, ability: job.ability || '', trait });
+                    }
+                }
+            }
+        } catch (_) { /* ignore */ }
+    }
+
+    for (const s of plan.coin_items) {
+        if (s.status !== 'producing') continue;
+        const recipe = recipeIndex.find(r => r.name === s.item_name && r.facility === s.facility) || recipesByName.get(s.item_name);
+        const electric = s.electric_level != null;
+        const loadPct = s.facility_count > 0
+            ? Math.min(100, Math.round(((s.busy_units ?? s.facility_count) / s.facility_count) * 100))
+            : null;
+        let workers = [];
+        if (!electric) {
+            if (setup === 'custom') {
+                const crew = productionCrew(s, recipe, plan);
+                const facPers = facilityByName.get(s.facility)?.personality || null;
+                const seen = new Set();
+                for (const w of crew) {
+                    const m = roster[w.id];
+                    const letters = m?.personalities?.length
+                        ? [...m.personalities].map(personalityLetter).filter(Boolean).join('')
+                        : '';
+                    const trait = (facPers && m?.personalities?.includes(facPers)) ? personalityLetter(facPers) : '';
+                    const lbl = m ? (letters ? `${m.name} (${letters})` : m.name) : w.name;
+                    if (lbl && !seen.has(lbl)) {
+                        seen.add(lbl);
+                        workers.push({ name: lbl, portrait: aniimoPortrait(w.form), ability: w.ability || '', trait });
+                    }
+                }
+            } else {
+                workers = [...(bestShiftsByKey.get(`${s.facility}|${s.item_name}`) || [])];
+                if (!workers.length) {
+                    const crew = productionCrew(s, recipe, plan);
+                    const facPers = facilityByName.get(s.facility)?.personality || null;
+                    const seen = new Set();
+                    for (const w of crew) {
+                        const lbl = w.name;
+                        const trait = facPers ? personalityLetter(facPers) : '';
+                        if (lbl && !seen.has(lbl)) {
+                            seen.add(lbl);
+                            workers.push({ name: lbl, portrait: aniimoPortrait(w.form), ability: w.ability || '', trait });
+                        }
+                    }
+                }
+            }
+            if (!workers.length) {
+                const reqs = new Set();
+                const required = recipe?.aniimo ? [recipe.aniimo] : recipe?.jobs?.map(([, ability]) => [ability]);
+                for (const [ability] of (required?.length ? required : (s.aniimo_tasks || []).map(t => [t.ability]))) {
+                    if (ability) reqs.add(ability);
+                }
+                if (!reqs.size && s.aniimo?.ability) reqs.add(s.aniimo.ability);
+                for (const ability of reqs) {
+                    workers.push({
+                        name: translate(ability),
+                        portrait: gameAbilityIcon(ability) || null,
+                        ability,
+                        trait: '',
+                    });
+                }
+            }
+        }
+        const key = `${s.facility}|${s.item_name}`;
+        const busy = s.busy_units ?? s.facility_count ?? 1;
+        const modeKey = `${key}|${electric ? 'e' : 'w'}`;
+        if (electric) {
+            if (!meta[modeKey]) meta[modeKey] = { electric: true, loadPct, workers: [] };
+        } else {
+            const prevMode = meta[modeKey];
+            if (prevMode) {
+                const mergedMode = [...(prevMode.workers || [])];
+                for (const w of workers) {
+                    if (!mergedMode.some(m => m.name === w.name)) mergedMode.push(w);
+                }
+                meta[modeKey] = { electric: false, loadPct: prevMode.loadPct ?? loadPct, workers: mergedMode };
+            } else {
+                meta[modeKey] = { electric: false, loadPct, workers };
+            }
+        }
+        const prev = meta[key];
+        if (prev) {
+            const merged = [...(prev.workers || [])];
+            for (const w of workers) {
+                if (!merged.some(m => m.name === w.name)) merged.push(w);
+            }
+            meta[key] = {
+                electric: prev.electric && electric,
+                loadPct: prev.loadPct ?? loadPct,
+                workers: merged,
+                elecBusy: (prev.elecBusy || 0) + (electric ? busy : 0),
+                workerBusy: (prev.workerBusy || 0) + (!electric ? busy : 0),
+            };
+        } else {
+            meta[key] = {
+                electric,
+                loadPct,
+                workers,
+                elecBusy: electric ? busy : 0,
+                workerBusy: !electric ? busy : 0,
+            };
+        }
+        if (!meta[s.item_name]) meta[s.item_name] = meta[key];
+    }
+    return meta;
+}
+
+function buildFlowCarryInfo(plan, stage = activeMultiStage, prevStage = activePrevStage) {
+    const carryIn = new Map();
+    for (const r of (plan?.level_up?.requirements || [])) {
+        if (r?.name && r.name !== 'coins' && (r.have || 0) >= 1) {
+            carryIn.set(r.name, Math.round(r.have));
+        }
+    }
+    for (const [id, qty] of (prevStage?.carry || [])) {
+        if (id && id !== 'coins' && qty >= 1 && !carryIn.has(id)) {
+            carryIn.set(id, Math.round(qty));
+        }
+    }
+    const carryOut = new Map();
+    for (const [id, qty] of (stage?.carry || [])) {
+        if (id && id !== 'coins' && qty >= 1) {
+            carryOut.set(id, Math.round(qty));
+        }
+    }
+    return {
+        carryIn,
+        carryOut,
+        stageSeconds: currentUpgradeHorizonSec(plan),
+    };
+}
+
+function renderFlowCarryStrip(plan, stage = activeMultiStage, prevStage = activePrevStage) {
+    const el = document.getElementById('flow-carry-strip');
+    if (!el) return;
+    const carryInMap = new Map();
+    for (const r of (plan?.level_up?.requirements || [])) {
+        if (r?.name && r.name !== 'coins' && (r.have || 0) >= 1) {
+            carryInMap.set(r.name, Math.round(r.have));
+        }
+    }
+    for (const [id, qty] of (prevStage?.carry || [])) {
+        if (id && id !== 'coins' && qty >= 1 && !carryInMap.has(id)) {
+            carryInMap.set(id, Math.round(qty));
+        }
+    }
+    const carryOut = (stage?.carry || []).filter(([id, qty]) => id && id !== 'coins' && qty >= 1);
+    if (!carryInMap.size && !carryOut.length) {
+        el.hidden = true;
+        el.innerHTML = '';
+        return;
+    }
+    const pillHtml = (id, qty) =>
+        `<span class="flow-carry-pill">${escapeText(prettyItem(id))} <strong>×${Number(Math.round(qty)).toLocaleString()}</strong></span>`;
+    const parts = [];
+    if (carryInMap.size) {
+        parts.push(`<div class="flow-carry-group"><span class="flow-carry-label">${escapeText(translate('Used from stock'))}:</span>${[...carryInMap.entries()].map(([id, q]) => pillHtml(id, q)).join('')}</div>`);
+    }
+    if (carryOut.length) {
+        parts.push(`<div class="flow-carry-group"><span class="flow-carry-label">${escapeText(translate('Stockpiled for next stage'))}:</span>${carryOut.map(([id, q]) => pillHtml(id, q)).join('')}</div>`);
+    }
+    el.innerHTML = parts.join('');
+    el.hidden = false;
+}
+
+// A seed per planting of each Farmland and Woodland crop, bought for the whole stage (or 30 days if infinite).
 function renderSeedTable(plan) {
     const card = document.getElementById('seed-card');
     const metric = document.getElementById('seed-cost-metric');
-    const el = document.getElementById('seed-table');
-    const unit = document.getElementById('rate-unit');
-    const multiplier = (RATE_UNIT_SECONDS[unit.value] || RATE_UNIT_SECONDS.second).multiplier;
-    const rows = (plan.coin_items || [])
+    if (card) card.hidden = true;
+    if (metric) metric.hidden = true;
+
+    let horizonSec = 30 * 86400;
+    let isInfinite = true;
+    if (activeMultiStage) {
+        if (Number.isFinite(activeMultiStage.days) && activeMultiStage.days > 0) {
+            horizonSec = activeMultiStage.days * 86400;
+            isInfinite = false;
+        }
+    } else if (Number.isFinite(plan?.level_up?.seconds) && plan.level_up.seconds > 0) {
+        horizonSec = plan.level_up.seconds;
+        isInfinite = false;
+    }
+
+    const horizonLabel = isInfinite
+        ? translate('for 30 days')
+        : translate('for {time}').replace('{time}', formatDuration(horizonSec));
+    const currency = planSeason()?.currency || '';
+
+    const seeds = (plan.coin_items || [])
         .filter(s => (s.facility === 'Farmland' || s.facility === 'Woodland') && s.status === 'producing' && s.cycle_time > 0)
         .map(s => {
             const perSecond = (s.busy_units ?? s.facility_count) / s.cycle_time;
             const recipe = recipeIndex.find(r => r.name === s.item_name);
-            const cost = recipe?.cost || 0;
-            const seeds = perSecond * multiplier;
-            const wheat = seeds * (recipe?.seasonSeedCost || 0);
-            return { name: s.item_name, facility: s.facility, plots: s.facility_count, seeds, cost: seeds * cost, wheat };
+            const qty = Math.max(1, Math.ceil(perSecond * horizonSec));
+            const unitCoinCost = recipe?.cost || 0;
+            const unitSeasonCost = recipe?.seasonSeedCost || 0;
+            return {
+                id: s.item_name,
+                rawName: s.item_name,
+                name: prettyItem(s.item_name),
+                qty,
+                perSecond,
+                unitCoinCost,
+                unitSeasonCost,
+                coins: qty * unitCoinCost,
+                seasonCost: qty * unitSeasonCost,
+                seasonCurrency: currency,
+                climate: s.environment || recipe?.environment || null,
+            };
         })
-        .sort((a, b) => b.seeds - a.seeds);
-    card.hidden = metric.hidden = !rows.length;
-    if (card.hidden) return;
-    const amount = formatRate;
-    const totalCost = rows.reduce((sum, r) => sum + r.cost, 0);
-    const totalWheat = rows.reduce((sum, r) => sum + r.wheat, 0);
-    const currency = totalWheat > 0 ? planSeason().currency : '';
-    const costs = [
-        totalCost > 0 ? [totalCost, 'Home Coins'] : null,
-        totalWheat > 0 ? [totalWheat, currency] : null,
-    ].filter(Boolean);
-    const [first, second] = costs;
-    const extra = document.getElementById('seed-cost-extra');
-    const price = ([value, name]) => `${amount(value)} ${translate(name)}`;
-    document.getElementById('seed-cost-period').textContent = unit.selectedOptions[0].textContent;
-    document.getElementById('seed-cost-value').textContent = first ? amount(first[0]) : 'free';
-    extra.hidden = !first;
-    extra.textContent = first ? translate(first[1]) + (second ? ` + ${price(second)}` : '') : '';
-    el.innerHTML = `
-        <table>
-            <thead><tr><th>Crop</th><th>Plots</th><th>Seeds</th><th>Cost</th></tr></thead>
-            <tbody>${rows.map(r => `<tr>
-                <td>${prettyItem(r.name)}</td>
-                <td>${r.plots}</td>
-                <td>${amount(r.seeds)}</td>
-                <td>${r.wheat > 0 ? `${amount(r.wheat)} <span class="seed-cost-currency">${currency}</span>`
-                    : r.cost > 0 ? `${amount(r.cost)} <span class="seed-cost-currency">Home Coins</span>` : 'free'}</td>
-            </tr>`).join('')}</tbody>
-            ${costs.length ? `<tfoot><tr><th scope="row" colspan="2">Total</th><td colspan="2">${costs.map(cost => `<span>${price(cost)}</span>`).join(' + ')}</td></tr></tfoot>` : ''}
-        </table>`;
+        .sort((a, b) => b.qty - a.qty);
+
+    const seedCoinsPerSec = seeds.reduce((sum, s) => sum + s.perSecond * s.unitCoinCost, 0);
+    const seedSeasonPerSec = seeds.reduce((sum, s) => sum + s.perSecond * s.unitSeasonCost, 0);
+    if (metric && (seedCoinsPerSec > 0 || seedSeasonPerSec > 0)) {
+        const select = document.getElementById('rate-unit');
+        const rateHorizonSec = globalRateMode === 'rv' ? currentUpgradeHorizonSec(plan) : null;
+        const mult = rateHorizonSec !== null
+            ? rateHorizonSec
+            : (RATE_UNIT_SECONDS[select?.value] || RATE_UNIT_SECONDS.day).multiplier;
+        const unitLbl = rateHorizonSec !== null
+            ? translate('until next stage')
+            : (select?.selectedOptions?.[0]?.textContent || translate('per day'));
+        document.getElementById('seed-cost-period').textContent = unitLbl;
+        const seasonLabel = currency ? ` ${translate(currency)}` : '';
+        document.getElementById('seed-cost-value').textContent = seedCoinsPerSec > 0
+            ? formatRate(seedCoinsPerSec * mult)
+            : `${formatRate(seedSeasonPerSec * mult)}${seasonLabel}`;
+        const primaryRate = seedCoinsPerSec > 0 ? seedCoinsPerSec : seedSeasonPerSec;
+        const primarySuffix = seedCoinsPerSec > 0 ? '' : seasonLabel;
+        const hourLbl = translate('hour');
+        const dayLbl = translate('day');
+        const parts = [];
+        if (rateHorizonSec !== null) {
+            parts.push(`${formatRate(primaryRate * 3600)}${primarySuffix} / ${hourLbl} · ${formatRate(primaryRate * 86400)}${primarySuffix} / ${dayLbl}`);
+        } else if (select?.value === 'hour') {
+            parts.push(`${formatRate(primaryRate * 86400)}${primarySuffix} / ${dayLbl}`);
+        } else {
+            parts.push(`${formatRate(primaryRate * 3600)}${primarySuffix} / ${hourLbl}`);
+        }
+        if (seedCoinsPerSec > 0 && seedSeasonPerSec > 0) {
+            parts.push(`+ ${formatRate(seedSeasonPerSec * mult)}${seasonLabel}`);
+        }
+        const extraEl = document.getElementById('seed-cost-extra');
+        if (extraEl) {
+            extraEl.textContent = parts.join(' · ');
+            extraEl.hidden = false;
+        }
+        metric.hidden = false;
+    }
+
+    const recipeGroups = new Map();
+    for (const s of (plan?.coin_items || [])) {
+        if (s.status !== 'producing' || !s.item_name || !s.facility) continue;
+        const key = `${s.facility}|${s.item_name}`;
+        const prev = recipeGroups.get(key);
+        const cnt = Math.max(1, Math.round(s.facility_count || 1));
+        if (prev) prev.count += cnt;
+        else recipeGroups.set(key, { kind: 'add', facility: s.facility, toId: s.item_name, count: cnt });
+    }
+    const planRecipes = [...recipeGroups.values()];
+
+    multiStageUi.setStageSeeds({
+        seeds,
+        horizonLabel,
+        recipeMeta: buildStageRecipeMeta(plan),
+        planRecipes,
+        onGotoLayout: goToHomelandLayout,
+        onOpenClimateGuide: openClimateGuide,
+        getClimateDiagrams: getClimateGuideArticles,
+    });
 }
 
 // What each product sold earns in a level-up plan, per hour and by the time the level-up is
@@ -6261,9 +6916,11 @@ function renderProfitBreakdown(plan) {
     const streams = (plan.income_streams || []).filter(s => s.units_per_second > 0);
     if (!report || streams.length === 0) {
         card.style.display = 'none';
+        syncEconomyTabVisibility();
         return;
     }
     card.style.display = 'block';
+    syncEconomyTabVisibility();
     const total = streams.reduce((sum, s) => sum + s.rate_per_second, 0);
     const rows = [...streams]
         .sort((a, b) => b.rate_per_second - a.rate_per_second)
@@ -6392,6 +7049,7 @@ function showError(message) {
 // current choice when the new plan still has it.
 function renderGoalTargets(plan) {
     const select = document.getElementById('goal-target');
+    if (!select) return;
     const previous = select.value;
     const rows = priorityRows(plan);
     select.innerHTML = rows.map(r => `<option value="${r.target}">${goalName(r)}</option>`).join('');
@@ -6881,18 +7539,15 @@ function bestRosterMember(shift) {
 }
 
 function assignmentGroupsHtml(container, groups, renderTile) {
-    const closedGroups = new Set([...container.querySelectorAll('details[data-assignment-group]:not([open])')]
-        .map(group => group.dataset.assignmentGroup));
     return groups.map(([label, members]) => `
-        <details class="aniimo-assignment-group" data-assignment-group="${escapeText(label)}"${closedGroups.has(label) ? '' : ' open'}>
-            <summary>
+        <section class="aniimo-assignment-group" data-assignment-group="${escapeText(label)}">
+            <div class="aniimo-assignment-group-head">
                 <span>${escapeText(translate(label))}</span>
                 <span class="aniimo-assignment-count">${formatNumber(members.length)}</span>
-                <span class="aniimo-assignment-chevron" aria-hidden="true"></span>
-            </summary>
+            </div>
             <div class="aniimo-assignment-portraits">${members.map(member =>
                 `<div class="roster-slot">${renderTile(member)}</div>`).join('')}</div>
-        </details>`).join('');
+        </section>`).join('');
 }
 
 function renderBestTeam(plan, routeStatus = translate('Calculating…')) {
@@ -7113,7 +7768,8 @@ function productionFlowBuildings(plan) {
 }
 
 function renderAniimoSummary(plan) {
-    renderProductionFlow(plan, planContext, recipeIndex.length ? recipeTerms : null, lastPlanInput, () => productionFlowBuildings(plan));
+    if (plan?.success) multiStageUi.setStageRecipeMeta?.(buildStageRecipeMeta(plan));
+    renderProductionFlow(plan, planContext, recipeIndex.length ? recipeTerms : null, lastPlanInput, () => productionFlowBuildings(plan), buildFlowCarryInfo(plan));
     const setup = selectedSetupTab();
     const custom = setup === 'custom';
     const workloadNote = document.getElementById('aniimo-workload-note');
@@ -7667,15 +8323,82 @@ function updateRateDisplay(pickUnit = false) {
         if (!next) break;
         select.value = next;
     }
-    const { multiplier } = RATE_UNIT_SECONDS[select.value] || RATE_UNIT_SECONDS.second;
-    const unitLabel = select.selectedOptions[0].textContent;
+    const horizonSec = globalRateMode === 'rv' ? currentUpgradeHorizonSec(lastPlan) : null;
+    const multiplier = horizonSec !== null
+        ? horizonSec
+        : (RATE_UNIT_SECONDS[select.value] || RATE_UNIT_SECONDS.second).multiplier;
+    const unitLabel = horizonSec !== null
+        ? translate('until next stage')
+        : select.selectedOptions[0].textContent;
     document.getElementById('plan-rate').textContent = formatRate(lastPlan.rate_per_second * multiplier);
     document.getElementById('plan-rate-period').textContent = unitLabel;
+    const upgradeSec = currentUpgradeHorizonSec(lastPlan) ??
+        (Number.isFinite(lastPlan?.level_up_preview?.seconds) && lastPlan.level_up_preview.seconds > 0
+            ? lastPlan.level_up_preview.seconds
+            : null);
+    const hourLbl = translate('hour');
+    const dayLbl = translate('day');
+    const totalLbl = translate('total');
+    const altRateText = (perSec) => {
+        if (horizonSec !== null) {
+            return `${formatRate(perSec * 3600)} / ${hourLbl} · ${formatRate(perSec * 86400)} / ${dayLbl}`;
+        }
+        const base = select.value === 'hour'
+            ? `${formatRate(perSec * 86400)} / ${dayLbl}`
+            : `${formatRate(perSec * 3600)} / ${hourLbl}`;
+        return upgradeSec !== null ? `${base} · ${totalLbl} ${formatRate(perSec * upgradeSec)}` : base;
+    };
+    const rateSubEl = document.getElementById('plan-rate-sub');
+    if (rateSubEl) {
+        if (lastPlan.rate_per_second > 0) {
+            rateSubEl.textContent = altRateText(lastPlan.rate_per_second);
+            rateSubEl.hidden = false;
+        } else {
+            rateSubEl.textContent = '';
+            rateSubEl.hidden = true;
+        }
+    }
     const gapEl = document.getElementById('plan-rate-gap');
     if (gapEl) {
         gapEl.textContent = '';
         gapEl.title = '';
         gapEl.hidden = true;
+    }
+    const topMetric = document.getElementById('top-earner-metric');
+    if (topMetric) {
+        const streams = (lastPlan.income_streams || [])
+            .filter(s => (s.rate_per_second || 0) > 1e-9)
+            .sort((a, b) => b.rate_per_second - a.rate_per_second);
+        if (streams.length) {
+            const top = streams[0];
+            const totalStreamRate = streams.reduce((sum, s) => sum + s.rate_per_second, 0);
+            const share = totalStreamRate > 0 ? Math.round((top.rate_per_second / totalStreamRate) * 100) : 0;
+            document.getElementById('top-earner-name').textContent = translate(prettyItem(top.item_name));
+            const detailEl = document.getElementById('top-earner-detail');
+            if (detailEl) {
+                const more = streams.length > 1 ? ` · +${streams.length - 1}` : '';
+                detailEl.textContent = `${share}% · ${formatRate(top.rate_per_second * 3600)} / ${hourLbl}${more}`;
+                detailEl.hidden = false;
+            }
+            topMetric.hidden = false;
+        } else {
+            topMetric.hidden = true;
+        }
+    }
+    const metricsContainer = document.querySelector('#plan-overview .plan-result-metrics');
+    if (metricsContainer) {
+        for (const el of metricsContainer.querySelectorAll('[data-priority-metric]')) el.remove();
+        for (const r of rows) {
+            if (r.target === 'coins' || r.target === 'level_up' || !(r.perSecond > 1e-9)) continue;
+            const card = document.createElement('div');
+            card.className = 'plan-result-metric';
+            card.setAttribute('data-priority-metric', r.target);
+            card.innerHTML = `
+                <span class="plan-result-label">${escapeText(translate(r.label))} ${escapeText(unitLabel)}</span>
+                <strong>${escapeText(formatRate(r.perSecond * multiplier))}</strong>
+                <span class="plan-result-label plan-result-sub">${escapeText(altRateText(r.perSecond))}</span>`;
+            metricsContainer.appendChild(card);
+        }
     }
     // Priorities: one row each, in the player's order, at the selected unit.
     const amount = formatRate;
@@ -7733,9 +8456,11 @@ function priorityRows(plan, includeTime = false) {
 // Profit column) from the already-computed `lastPlan`/`lastGoalResult`; the `#rate-unit` change
 // listener target, so switching units never needs a re-solve.
 function updateRateUnitDisplays() {
+    syncResultsRateToggle(globalRateMode);
+    multiStageUi.setRateUnit(globalRateMode);
     updateRateDisplay();
     rerenderRosterSwaps();
-    renderProductionFlow.syncPeriod?.(document.getElementById('rate-unit')?.value || 'day');
+    renderProductionFlow.syncPeriod?.(globalRateMode);
     renderImprovements();
     if (lastPlan && lastPlan.success) {
         renderSeedTable(lastPlan);
@@ -7788,15 +8513,18 @@ function revealPlanResults(plan = lastPlan) {
         resultsContent.classList.remove('setup-only');
     }
     if (resultsSection) resultsSection.style.display = 'block';
+    setResultsTab(activeResultsTab);
     renderAniimoSummary(plan);
     updateResultsNav();
     clearResultsStale();
-    if (wasDeferred && lastLayout?.plan === plan) drawLayout(lastLayout);
+    if (wasDeferred && activeResultsTab === 'base' && lastLayout?.plan === plan) drawLayout(lastLayout);
     if (wasDeferred) announcePlanner('Plan ready. Use Results to jump to a section.');
     if (shouldScroll) {
-        const target = document.getElementById('results-nav')?.hidden === false
-            ? document.getElementById('results-nav')
-            : document.getElementById('plan-overview');
+        const msCard = document.getElementById('multi-stage-card');
+        const nav = document.getElementById('results-nav');
+        const target = (msCard && !msCard.hidden)
+            ? msCard
+            : (nav && !nav.hidden ? nav : document.getElementById('plan-overview'));
         scrollSmoothly(target);
     }
 }
@@ -7804,7 +8532,7 @@ function revealPlanResults(plan = lastPlan) {
 // Render a successfully computed plan: rate summary + facility plan table. Goal-independent,
 // called once per Calculate click (or facility/currency/module change), not on every goal
 // keystroke.
-function displayPlan(plan, keepLayout = false) {
+function displayPlan(plan, keepLayout = false, revealImmediately = false) {
     const scheduleCard=document.getElementById('recipe-schedule-container');
     scheduleCard.innerHTML=renderRecipeSchedule(plan.recipe_schedule,{
         itemName:prettyItem,
@@ -7823,7 +8551,7 @@ function displayPlan(plan, keepLayout = false) {
         planResultsDeferred = false;
         pendingPlanScroll = false;
         resultsSection.style.display = 'block';
-        goalSection.style.display = 'none';
+        if (goalSection) goalSection.style.display = 'none';
         if (selectedSetupTab() === 'custom') {
             showRosterShortfall();
             errorEl.textContent = plan.error || 'No plan found with these Aniimo.';
@@ -7845,11 +8573,11 @@ function displayPlan(plan, keepLayout = false) {
     }
     resultsContent.classList.remove('setup-only');
     // A level-up plan's own card says how long it takes; the goal is for coin plans.
-    goalSection.style.display = plan.level_up ? 'none' : 'block';
+    if (goalSection) goalSection.style.display = plan.level_up ? 'none' : 'block';
 
     // Wait for layout, delivery refinement, roster fitting, and E-mode power search
     // before showing the plan results.
-    const waitsForLayout = Boolean(lastPlanInput);
+    const waitsForLayout = Boolean(lastPlanInput) && !revealImmediately;
     if (waitsForLayout) {
         hidePlanResults();
     } else {
@@ -7858,7 +8586,8 @@ function displayPlan(plan, keepLayout = false) {
     }
 
     updateRateDisplay(!rateUnitChosen);
-    renderProductionFlow.syncPeriod?.(document.getElementById('rate-unit')?.value || 'day');
+    renderProductionFlow.syncPeriod?.(globalRateMode);
+    renderFlowCarryStrip(plan, activeMultiStage, activePrevStage);
     renderGoalTargets(plan);
     renderHomelandLayout(plan, keepLayout);
     if (!planResultsDeferred) {
@@ -7942,10 +8671,12 @@ async function runFindPlan() {
     haulingSeconds = {};
     haulingDefaultSeconds = 0;
     haulingRefinements = 0;
-    const invalid = document.querySelector('#planner-settings input:invalid');
+    const invalid = document.querySelector('#planner-settings input:invalid, dialog.settings-dialog input:invalid');
     if (invalid) {
+        const dlg = invalid.closest('dialog.settings-dialog');
+        if (dlg && !dlg.open) dlg.showModal();
         const panel = invalid.closest('.planner-editor-panel');
-        if (panel) {
+        if (panel && !dlg) {
             const trigger = document.querySelector(`[aria-controls="${panel.id}"]`);
             if (trigger?.dataset.plannerEditor) openPlannerEditor(trigger.dataset.plannerEditor);
         }
@@ -8023,6 +8754,127 @@ async function runFindPlan() {
         Object.assign(input, aniimoInput(bestSetup, input));
         const stage1Templates = bestSetup.startsWith('roster') ? { ...lastStage1Templates } : null;
         startProgress(input, runId);
+        if (multiStageUi.isMultiStageActive(input, selectedHomeLevel())) {
+            const msJson = await callWorker('multi_stage_plan', JSON.stringify({
+                baseInput: { ...input, aniimo: bestSetup },
+                ...multiStageUi.getSolverOptions(),
+            }), (count) => {
+                if (count?.multiStage) {
+                    if (progress) {
+                        const sameStage = progress.multiStage?.done === count.multiStage.done;
+                        progress.multiStage = {
+                            done: count.multiStage.done,
+                            total: Math.max(1, count.multiStage.total),
+                            label: count.multiStage.label,
+                            stageStartedAt: sameStage ? progress.multiStage.stageStartedAt : performance.now(),
+                        };
+                    }
+                    setStep('plan', 'start', `${count.multiStage.label} (${Math.min(count.multiStage.done + 1, count.multiStage.total)}/${count.multiStage.total})`);
+                } else if (typeof count === 'object' && count.step) {
+                    setStep(count.step, count.state, undefined, count.proven);
+                }
+            });
+            if (progress?.multiStage) progress.multiStage.done = progress.multiStage.total;
+            if (runId !== planRunId) return;
+            setStep('plan', 'done', undefined, true);
+            finishSolveSteps();
+            const parsedMs = JSON.parse(msJson);
+            mainSolve = null;
+            if (parsedMs.success) {
+                if (!bestSetup.startsWith('roster') && Array.isArray(parsedMs.stages)) {
+                    const teamMapOf = (plan) => {
+                        const counts = new Map();
+                        if (!plan?.success) return counts;
+                        try {
+                            const { shifts } = bestPlanTeam(plan);
+                            for (const shift of shifts || []) {
+                                const importantTraits = [];
+                                const member = bestRosterMember({ ...shift, personalities: new Set(importantTraits) });
+                                const name = member?.name || translate('Assumed Aniimo');
+                                const portrait = aniimoPortrait(shift.entry?.id || null);
+                                let facility = '';
+                                let bestBusy = -1;
+                                for (const alloc of shift.allocations || []) {
+                                    const b = alloc.busy ?? 0;
+                                    if (alloc.facility && b > bestBusy) {
+                                        bestBusy = b;
+                                        facility = alloc.facility;
+                                    }
+                                }
+                                const mapKey = `${facility}\0${name}`;
+                                const prev = counts.get(mapKey);
+                                if (prev) prev.count += 1;
+                                else counts.set(mapKey, { facility, name, portrait, count: 1 });
+                            }
+                        } catch (_) { /* ignore */ }
+                        return counts;
+                    };
+                    let prevTeamMap = new Map();
+                    for (const st of parsedMs.stages) {
+                        const currTeamMap = teamMapOf(st.plan);
+                        const removedByFac = new Map();
+                        const addedByFac = new Map();
+                        for (const [k, entry] of [...prevTeamMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+                            const d = entry.count - (currTeamMap.get(k)?.count || 0);
+                            if (d <= 0) continue;
+                            if (!removedByFac.has(entry.facility)) removedByFac.set(entry.facility, []);
+                            for (let k2 = 0; k2 < d; k2++) removedByFac.get(entry.facility).push({ name: entry.name, portrait: entry.portrait });
+                        }
+                        for (const [k, entry] of [...currTeamMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+                            const d = entry.count - (prevTeamMap.get(k)?.count || 0);
+                            if (d <= 0) continue;
+                            if (!addedByFac.has(entry.facility)) addedByFac.set(entry.facility, []);
+                            for (let k2 = 0; k2 < d; k2++) addedByFac.get(entry.facility).push({ name: entry.name, portrait: entry.portrait });
+                        }
+                        const removes = [];
+                        const swaps = [];
+                        const adds = [];
+                        const allFacs = new Set([...removedByFac.keys(), ...addedByFac.keys()]);
+                        for (const facility of [...allFacs].sort()) {
+                            const remList = removedByFac.get(facility) || [];
+                            const addList = addedByFac.get(facility) || [];
+                            const swapN = facility ? Math.min(remList.length, addList.length) : 0;
+                            for (let k = 0; k < swapN; k++) {
+                                swaps.push({ kind: 'swap', from: remList[k].name, to: addList[k].name, fromPortrait: remList[k].portrait, toPortrait: addList[k].portrait, facility });
+                            }
+                            for (let k = swapN; k < remList.length; k++) {
+                                removes.push({ kind: 'remove', from: remList[k].name, fromPortrait: remList[k].portrait, facility });
+                            }
+                            for (let k = swapN; k < addList.length; k++) {
+                                adds.push({ kind: 'add', to: addList[k].name, toPortrait: addList[k].portrait, facility });
+                            }
+                        }
+                        const rawTeam = [...removes, ...swaps, ...adds];
+                        const grouped = new Map();
+                        for (const item of rawTeam) {
+                            const gk = `${item.kind}|${item.from || ''}|${item.to || ''}|${item.facility || ''}`;
+                            const prev = grouped.get(gk);
+                            if (prev) prev.count = (prev.count || 1) + 1;
+                            else grouped.set(gk, { ...item });
+                        }
+                        st.diff = { ...(st.diff || {}), team: [...grouped.values()] };
+                        prevTeamMap = currTeamMap;
+                    }
+                }
+                multiStageUi.renderMultiStageResult(parsedMs, (stage, idx) => {
+                    activeMultiStage = stage;
+                    activePrevStage = idx > 0 ? (parsedMs.stages[idx - 1] || null) : null;
+                    plansBySetup[bestSetup] = stage.plan;
+                    planContext.homeLevel = stage.fromRv ?? stage.rv ?? selectedHomeLevel();
+                    showSelectedPlan(false, !planResultsDeferred);
+                });
+            } else {
+                activeMultiStage = null;
+                activePrevStage = null;
+                multiStageUi.hideMultiStageResult();
+                plansBySetup[bestSetup] = parsedMs;
+                showSelectedPlan();
+            }
+            return;
+        }
+        activeMultiStage = null;
+        activePrevStage = null;
+        multiStageUi.hideMultiStageResult();
         const bestJson = await callWorker('find_plan', JSON.stringify({ ...input, aniimo: bestSetup,
             map_dispatch_pending:bestSetup.startsWith('roster') }), (count) => {
             // The exact planner reports each solve; the backup planner counts its trials.
@@ -8126,8 +8978,10 @@ function clearPlanResults() {
 // keystroke of the goal-amount fields. No-op until a plan exists.
 async function runTimeToGoal() {
     if (!lastPlan || !lastPlan.success) return;
+    const goalTargetEl = document.getElementById('goal-target');
+    if (!goalTargetEl) return;
     const rows = priorityRows(lastPlan);
-    const chosen = rows.find(r => r.target === document.getElementById('goal-target').value) || rows[0];
+    const chosen = rows.find(r => r.target === goalTargetEl.value) || rows[0];
     const name = goalName(chosen);
     document.getElementById('target-amount-label').textContent = `Target ${name}`;
     document.getElementById('current-amount-label').textContent = `Current ${name}`;
@@ -8480,7 +9334,12 @@ async function initApp() {
 
     document.getElementById('optimize-btn').addEventListener('click', () => wasmLoadFailed ? initWasm() : requestFindPlan());
     document.getElementById('cancel-solve-btn')?.addEventListener('click', cancelActiveSolve);
-    document.getElementById('recalculate-stale-btn')?.addEventListener('click', requestFindPlan);
+    document.getElementById('recalculate-stale-btn')?.addEventListener('click', () => {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        requestFindPlan();
+    });
+    document.getElementById('results-tabs')?.addEventListener('scroll', updateResultsTabsScrollCue, { passive: true });
+    window.addEventListener('resize', updateResultsTabsScrollCue, { passive: true });
     document.getElementById('confirm-custom-buildings-keep')?.addEventListener('click', () => {
         document.getElementById('confirm-custom-buildings-dialog')?.close();
         runFindPlan();
@@ -8564,17 +9423,55 @@ async function initApp() {
         jumpToPlannerSection('roster-config');
     }
     document.getElementById('rate-unit').addEventListener('change', () => {
+        const val = document.getElementById('rate-unit')?.value || 'day';
+        globalRateMode = val === 'hour' ? 'hour' : 'day';
         rateUnitChosen = true;
         updateRateUnitDisplays();
     });
+    document.getElementById('results-tabs')?.addEventListener('click', (event) => {
+        const btn = event.target.closest('[data-results-tab]');
+        if (!btn) return;
+        setResultsTab(btn.dataset.resultsTab, { scroll: true });
+    });
+    document.getElementById('results-tabs')?.addEventListener('keydown', (event) => {
+        const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+        if (!keys.includes(event.key)) return;
+        const tabs = [...document.querySelectorAll('#results-tabs [data-results-tab]')].filter(b => !b.hidden);
+        if (!tabs.length) return;
+        const idx = tabs.indexOf(document.activeElement);
+        let nextIdx = idx >= 0 ? idx : 0;
+        if (event.key === 'ArrowRight') nextIdx = (nextIdx + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft') nextIdx = (nextIdx - 1 + tabs.length) % tabs.length;
+        else if (event.key === 'Home') nextIdx = 0;
+        else if (event.key === 'End') nextIdx = tabs.length - 1;
+        event.preventDefault();
+        tabs[nextIdx].focus();
+        setResultsTab(tabs[nextIdx].dataset.resultsTab, { scroll: true });
+    });
+    document.getElementById('results-rate-toggle')?.addEventListener('click', (event) => {
+        const btn = event.target.closest('[data-results-rate]');
+        if (!btn) return;
+        const mode = btn.dataset.resultsRate;
+        globalRateMode = mode === 'rv' ? 'rv' : (mode === 'hour' ? 'hour' : 'day');
+        if (globalRateMode !== 'rv') {
+            const sel = document.getElementById('rate-unit');
+            if (sel) sel.value = globalRateMode;
+        }
+        rateUnitChosen = true;
+        saveInputsToStorage({ displayOnly: true });
+        updateRateUnitDisplays();
+    });
+    globalRateMode = document.getElementById('rate-unit')?.value === 'hour' ? 'hour' : 'day';
+    syncResultsRateToggle(globalRateMode);
+    multiStageUi.setRateUnit(globalRateMode);
     ['aniimo-best', 'aniimo-custom', 'aniimo-best-personalities'].forEach(id =>
         document.getElementById(id)?.addEventListener('change', () => {
             saveInputsToStorage();
             showAniimoSetup();
         }));
-    document.getElementById('aniimo-toggle').addEventListener('click', () => {
+    document.getElementById('aniimo-toggle')?.addEventListener('click', () => {
         aniimoExpansionChosen = true;
-        setAniimoExpanded(document.getElementById('aniimo-body').hidden);
+        setAniimoExpanded(true);
     });
     // Any Aniimo's level buttons are named `level-<ability>`; the roster editor handles its own.
     document.getElementById('ability-level-settings').addEventListener('change', event => {
@@ -8618,9 +9515,9 @@ async function initApp() {
 
     // Goal fields update live; no need to re-run the facility-allocation solve just because the
     // goal amount changed.
-    document.getElementById('target-amount').addEventListener('input', runTimeToGoal);
-    document.getElementById('current-amount').addEventListener('input', runTimeToGoal);
-    document.getElementById('goal-target').addEventListener('change', runTimeToGoal);
+    document.getElementById('target-amount')?.addEventListener('input', runTimeToGoal);
+    document.getElementById('current-amount')?.addEventListener('input', runTimeToGoal);
+    document.getElementById('goal-target')?.addEventListener('change', runTimeToGoal);
 
     // Allow Enter key to trigger a full plan recalculation; but not in the goal fields, which
     // already update live on every keystroke via the listeners above. Facility tier inputs are
@@ -8718,6 +9615,9 @@ function hideTip() {
 
 document.addEventListener('aniimax-language-change', hideTip);
 document.addEventListener('aniimax-language-change', rerenderRosterSwaps);
+document.addEventListener('aniimax-language-change', () => {
+    if (lastPlan?.success) updateRateUnitDisplays();
+});
 
 // Above the point, centered on it and kept on screen; below it where there's no room above.
 function placeTip(x, y, below = y) {

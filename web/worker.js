@@ -16,6 +16,7 @@ import {searchRecipeSwitches,validateWorkshopCapacity} from './recipe-switch-sea
 import {refineStaffing, refineClimate} from './staffing-search.js';
 import {economicWorkers} from './economic-parallel.js';
 import {comparePlans} from './opportunity-comparison.js';
+import {planMultiStage, defaultSolveSingleStage, applyFutureRvProcessing} from './multi-stage-plan.js?v=multi-stage-131';
 
 const plannerWorkerUrl = import.meta.url;
 const load = new URL(plannerWorkerUrl).search;
@@ -1213,6 +1214,56 @@ self.onmessage = async (event) => {
             self.postMessage({ id, ok: true, result: null });
             return;
         }
+        if (type === 'solve_single_stage') {
+            const parsed = JSON.parse(payload);
+            const stageInput = parsed?.input ?? parsed;
+            const opts = parsed?.input ? parsed.opts : undefined;
+            const highs = await newHighs();
+            const plan = await defaultSolveSingleStage(pkg, highs, stageInput, opts);
+            self.postMessage({ id, ok: true, result: JSON.stringify(plan) });
+            return;
+        }
+        if (type === 'multi_stage_plan') {
+            const input = JSON.parse(payload);
+            const highs = await newHighs();
+            const solveParallel = (typeof Worker === 'function' && (globalThis.navigator?.hardwareConcurrency ?? 1) >= 4)
+                ? (stageInput, opts) => new Promise((resolve) => {
+                    let subWorker = null;
+                    try {
+                        subWorker = new Worker(plannerWorkerUrl, { type: 'module' });
+                    } catch (_) {
+                        resolve(null);
+                        return;
+                    }
+                    let settled = false;
+                    const finish = (val) => {
+                        if (settled) return;
+                        settled = true;
+                        try { subWorker.terminate(); } catch (_) {}
+                        resolve(val);
+                    };
+                    subWorker.onmessage = (ev) => {
+                        const msg = ev.data;
+                        if (msg?.type === 'progress' || msg?.type === 'ready') return;
+                        if (msg?.ok && msg.result) {
+                            try { finish(JSON.parse(msg.result)); return; } catch (_) {}
+                        }
+                        finish(null);
+                    };
+                    subWorker.onerror = subWorker.onmessageerror = () => finish(null);
+                    subWorker.postMessage({ id: 1, type: 'solve_single_stage', payload: JSON.stringify({ input: stageInput, opts }) });
+                })
+                : null;
+            const result = await planMultiStage({
+                pkg,
+                highs,
+                ...input,
+                solveParallel,
+                onProgress: (info) => self.postMessage({ id, type: 'progress', count: { multiStage: info } }),
+            });
+            self.postMessage({ id, ok: true, result: JSON.stringify(result) });
+            return;
+        }
         if (type === 'find_plan') {
             let result = null;
             let fallbackReason = null;
@@ -1278,6 +1329,18 @@ self.onmessage = async (event) => {
                 }
                 const selected=await withRecipeSwitches(pkg,switchingInput,ordinary,step,false,workshopProof);
                 result=JSON.stringify(selected);
+            }
+            if (switchingInput.home_level >= 22 && !switchingInput.level_up && !switchingInput.level_up_preview && !switchingInput.prioritize_byproducts) {
+                try {
+                    const parsed = JSON.parse(result);
+                    if (parsed?.success) {
+                        const prodNames = new Set((parsed.coin_items || []).filter(s => s.status === 'producing').map(s => s.item_name));
+                        if (!prodNames.has('densified_timber_component') || !prodNames.has('microcrystalline_ore_plate')) {
+                            const upgraded = applyFutureRvProcessing(pkg, await newHighs(), switchingInput, parsed, 22);
+                            if (upgraded !== parsed) result = JSON.stringify(upgraded);
+                        }
+                    }
+                } catch (_) { /* keep baseline result */ }
             }
             self.postMessage({ id, ok: true, result });
             return;

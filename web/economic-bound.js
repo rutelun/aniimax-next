@@ -122,12 +122,10 @@ export function solveEconomicBound(highs, problem, {seed, scope = [], timeLimit 
         // (still a valid upper-bound relaxation) with presolve enabled before
         // falling back to presolve:'off'.
         if(!useFloor && model.getModelStatus()===statuses.infeasible){
-            if(!discovery){
-                model.clearSolver();
-                model.options.set({primal_feasibility_tolerance:1e-7, mip_feasibility_tolerance:1e-7});
-                run();
-            }
-            if(model.getModelStatus()===statuses.infeasible){
+            model.clearSolver();
+            model.options.set({primal_feasibility_tolerance:1e-7, mip_feasibility_tolerance:1e-7});
+            run();
+            if(!discovery && model.getModelStatus()===statuses.infeasible){
                 model.clearSolver();
                 model.options.set({presolve:'off'});
                 run();

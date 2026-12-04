@@ -66,12 +66,13 @@ function siteCounts(problem,values) {
 // model accounts for every remaining unit. Its priority floors still apply.
 const restoreLpCache = new WeakMap();
 
-export async function restoreCatalogue(highs,solveModel,problem,seed,{allowPairRelax=true}={}) {
+export async function restoreCatalogue(highs,solveModel,problem,seed,{allowPairRelax=true,fixRates=true}={}) {
     const previous=new Map(seed.keys.map((key,v)=>[key,seed.values[v]]));
     const fixedEntries=[];
+    const fixedKeyPattern=fixRates?/^(rate:|units:|continuous_site:|pace#|material_pace#)/:/^(units:|continuous_site:)/;
     for(let v=0;v<problem.variables;v++){
         const key=problem.variable_keys[v];
-        if(!/^(rate:|units:|continuous_site:|pace#|material_pace#)/.test(key))continue;
+        if(!fixedKeyPattern.test(key))continue;
         const value=previous.get(key)??0;
         if(!Number.isFinite(value))return null;
         fixedEntries.push([v,Math.max(0,value)]);
@@ -327,12 +328,15 @@ function fixPhysical(problem,warm,recipeSitesOnly=false) {
     return addRows(problem,rows);
 }
 
-async function tryPriorityPlanOnce(pkg,input,options={},meta) {
-    const paceProof={};
+async function tryPriorityPlanOnce(pkg,input,options={},meta,prefixCache) {
+    const paceProof=prefixCache?.refined ? {...prefixCache.refined} : {};
     const plan=await searchPriorityPlan(pkg,input,options,paceProof,meta);
     if(plan)return plan;
     const refined=paceProof.refinePrefix?.();
-    if(refined)return searchPriorityPlan(pkg,input,options,refined,meta);
+    if(refined){
+        if(prefixCache)prefixCache.refined=refined;
+        return searchPriorityPlan(pkg,input,options,refined,meta);
+    }
     const attainable=paceProof.attainable??paceProof.refine?.();
     return attainable==null ? null : searchPriorityPlan(pkg,input,options,{attainable},meta);
 }
@@ -340,28 +344,29 @@ async function tryPriorityPlanOnce(pkg,input,options={},meta) {
 export async function tryPriorityPlan(pkg,input,options={}) {
     const compactInput=input.compact_dispatch ? input : {...input,compact_dispatch:true};
     let fastIncumbent=null;
-    if(!compactInput.relax_pair_coverage) {
+    const prefixCache={};
+    if(!compactInput.relax_pair_coverage && (compactInput.roster || compactInput.level_up || compactInput.level_up_preview)) {
         const meta={usedPairRelax:false};
         const fast=await tryPriorityPlanOnce(pkg,{...compactInput,relax_pair_coverage:true},
-            {...options,onIncumbent:options.onIncumbent ? p=>{fastIncumbent=p;} : undefined},meta);
+            {...options,onIncumbent:options.onIncumbent ? p=>{fastIncumbent=p;} : undefined},meta,prefixCache);
         if(fast)return fast;
         // Relaxed pair coverage is a strict relaxation of exact pair coverage.
         // If no solve ever used a relaxed pair variable (pair_relax = 0),
         // retrying with 400+ exact pair variables cannot succeed or tighten bounds.
-        if(!meta.usedPairRelax){
+        if(!meta.usedPairRelax && (compactInput.level_up || compactInput.level_up_preview)){
             if(fastIncumbent)options.onIncumbent?.(fastIncumbent);
             return null;
         }
     }
     let exactIncumbent=null;
     const exact=await tryPriorityPlanOnce(pkg,compactInput,
-        {...options,onIncumbent:options.onIncumbent ? p=>{exactIncumbent=p;options.onIncumbent(p);} : undefined});
+        {...options,onIncumbent:options.onIncumbent ? p=>{exactIncumbent=p;options.onIncumbent(p);} : undefined},undefined,prefixCache);
     if(!exact && !exactIncumbent && fastIncumbent)options.onIncumbent?.(fastIncumbent);
     return exact;
 }
 
 async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=()=>{},initialWitness,
-    evaluateBound,evaluateCounts,evaluateSolve,parallelWorkers=0,onIncumbent,workshopProof},paceProof,meta) {
+    evaluateBound,evaluateCounts,evaluateSolve,parallelWorkers=0,onIncumbent,workshopProof,skipStaffingRefine=false},paceProof,meta) {
     const currency=input.currency||'coins', priorities=[...(input.priorities??[])];
     if(!priorities.includes(currency))priorities.push(currency);
     const pos=priorities.indexOf(currency);
@@ -447,9 +452,12 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
                 }
             }finally{cm.dispose();}
         }else{
-            let solution=highs.solve(lp,{mip_rel_gap:0,mip_abs_gap:0,mip_feasibility_tolerance:1e-9});
+            const prefixOpts = input.roster
+                ? {mip_rel_gap:1e-4,mip_abs_gap:0,mip_feasibility_tolerance:1e-7}
+                : {mip_rel_gap:0,mip_abs_gap:0,mip_feasibility_tolerance:1e-9};
+            let solution=highs.solve(lp,prefixOpts);
             if(solution.Status==='Infeasible')
-                solution=highs.solve(lp,{presolve:'off',mip_rel_gap:0,mip_abs_gap:0,mip_feasibility_tolerance:1e-9});
+                solution=highs.solve(lp,{presolve:'off',...prefixOpts});
             status=solution.Status;
             value=solution.ObjectiveValue;
             if(solution.Columns && input.relax_pair_coverage && meta && !meta.usedPairRelax){
@@ -1585,9 +1593,12 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
         }
         const r0=siteRound0Job;
         siteRound0Job=null;
+        const isStepB = Boolean((skipStaffingRefine || activeInput.roster) && (activeInput.level_up || activeInput.level_up_preview));
+        const relaxFast = Boolean(activeInput.relax_pair_coverage && (skipStaffingRefine || activeInput.roster));
         siteSearch=shared ?? await searchProductionSites(highs,raw,fullIncome,scopedModel,solve,
-            {relativeGap:CURRENCY_RELATIVE_GAP, initialFloor:best?.objective??0, initialUpper:upper,
-                initialRound0:r0});
+            {relativeGap: isStepB ? 0.005 : CURRENCY_RELATIVE_GAP, initialFloor:best?.objective??0, initialUpper:upper,
+                initialRound0:r0, maxNodesCap: relaxFast ? 256 : null,
+                stopOnDualStall:Boolean(isStepB || relaxFast)});
         if(r0 && !r0.ctrl.signal.aborted)r0.ctrl.abort();
         if (siteSearch) {
             if (siteSearch.best) {
@@ -1599,8 +1610,10 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
             upper=Math.min(upper,siteSearch.upper);
         }
     };
+    const isStepBRoster = Boolean(activeInput.roster && (activeInput.level_up || activeInput.level_up_preview));
+    const stepBGapFactor = isStepBRoster ? 1.01 : CURRENCY_GAP_FACTOR;
     if (generatedSites && !input.season && workshopProof && compactSwitch) await priceSitePatterns();
-    const siteSearchClosed = siteSearch && best && siteSearch.upper <= best.objective * CURRENCY_GAP_FACTOR + 1e-7;
+    const siteSearchClosed = siteSearch && best && siteSearch.upper <= best.objective * stepBGapFactor + 1e-7;
     if (!siteSearchClosed) {
         const initialModel=scope.length ? priority(payloadFor(scope),currencyStage,currency) : raw;
         const discovery=scope.length>0 && !witnessSeed;
@@ -1653,7 +1666,7 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
             // economicRecipeCounts is a valid relaxation of the whole-site model.
             // If it proves infeasible while an unrefined LP pace ceiling is active,
             // bail immediately so tryPriorityPlanOnce refines the integer pace.
-            if(counts?.infeasible && paceProof.refine){
+            if(counts?.infeasible && (paceProof.refine || paceProof.refinePrefix)){
                 if(siteRound0Job && !siteRound0Job.ctrl.signal.aborted)siteRound0Job.ctrl.abort();
                 return null;
             }
@@ -1764,7 +1777,7 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
             }
         }
         const pricedWithinGap = (!dispatched || priceSitesFirst || generatedSites) && best && upper >= best.objective-1e-7
-            && upper <= best.objective*CURRENCY_GAP_FACTOR;
+            && upper <= best.objective*stepBGapFactor;
         if ((measuredClosed || preparingMap || pricedWithinGap) && pendingCtrl && !pendingCtrl.signal.aborted) {
             pendingCtrl.abort();
             pending = null;
@@ -1774,6 +1787,7 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
             await checkedCandidate(best,false);
             if (!close(upper,best.objective)) await repairModes();
         }
+        let prevRoundUpper = upper;
         for(let round=0;!measuredClosed && !preparingMap && !pricedWithinGap && round<3;round++){
             const model=pending?.model??(round?scopedModel(scope):initialModel);
             const result=pending?await pending.result:await bound(model,round?{seed:best??witnessSeed,scope,timeLimit:5}:masterOptions);
@@ -1803,12 +1817,15 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
             if((!best || upper-best.objective>(dispatched?1e-7:CURRENCY_RELATIVE_GAP*best.objective))&&round===0)await checkedCandidate(best??result??witnessSeed,false);
             if(best&&close(upper,best.objective))break;
             if(nearFloorOnly&&next.length===scope.length)break;
-            if(!dispatched&&best&&upper<=best.objective*CURRENCY_GAP_FACTOR)break;
+            if(!dispatched&&best&&upper<=best.objective*stepBGapFactor)break;
+            if(isStepBRoster && best && upper<=best.objective*1.02)break;
+            if(isStepBRoster && round>=1 && best && Number.isFinite(prevRoundUpper) && upper >= prevRoundUpper*0.999)break;
+            prevRoundUpper = upper;
             // Crop reservations often close on the first pricing round. If they
             // leave a material gap, price complete site patterns before widening.
             if(!round && generatedSites && !sitesAttempted){
                 await priceSitePatterns();
-                if(best && upper<=best.objective*CURRENCY_GAP_FACTOR)break;
+                if(best && upper<=best.objective*stepBGapFactor)break;
             }
             if(!result?.values || (round&&next.length===scope.length))break;
             scope=next;
@@ -1838,13 +1855,21 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
         const exactInput={...activeInput,relax_pair_coverage:false};
         const exactFullPayload=JSON.stringify({...exactInput,always_running_recipes:undefined,restrict_to_checked_recipes:false});
         const exactFullIncome=priority(exactFullPayload,currencyStage,currency);
-        const exactActual=exactFullIncome?.lp ? await restoreCatalogue(highs,solveModel,exactFullIncome,restored) : null;
-        if(!exactActual?.values)return null;
-        const exactObj=sum(exactFullIncome.primary_objective,exactActual.values);
-        const compatible=ceilings.filter(ceiling=>ceiling>=exactObj-1e-7);
-        if(!compatible.length)return null;
-        const exactUpper=Math.max(exactObj,Math.min(...compatible));
-        if(exactUpper>exactObj*CURRENCY_GAP_FACTOR)return null;
+        const acceptExact=(actual)=>{
+            if(!actual?.values)return null;
+            const exactObj=sum(exactFullIncome.primary_objective,actual.values);
+            const compatible=ceilings.filter(ceiling=>ceiling>=exactObj-1e-7);
+            if(!compatible.length)return null;
+            const exactUpper=Math.max(exactObj,Math.min(...compatible));
+            if(exactUpper>exactObj*CURRENCY_GAP_FACTOR)return null;
+            return {actual,exactObj,exactUpper};
+        };
+        let accepted=exactFullIncome?.lp?acceptExact(await restoreCatalogue(highs,solveModel,exactFullIncome,restored)):null;
+        if(!accepted && exactFullIncome?.lp){
+            accepted=acceptExact(await restoreCatalogue(highs,solveModel,exactFullIncome,restored,{fixRates:false}));
+        }
+        if(!accepted)return null;
+        const {actual:exactActual,exactObj,exactUpper}=accepted;
         activeInput=exactInput;
         payloadFor=(scope,restricted=false,counts)=>JSON.stringify({...activeInput,always_running_recipes:[...scope],
             recipe_site_limits:counts && Object.fromEntries(counts),restrict_to_checked_recipes:restricted});
@@ -1858,7 +1883,7 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
     // The provisional map will be measured and solved again. On the final
     // map, compare the restored shift against this map's own income ceiling.
     const routeDraft=input.map_dispatch_pending && input.roster && !dispatched && !initialWitness;
-    let needsWiderSearch=!routeDraft && upper>best.objective*CURRENCY_GAP_FACTOR;
+    let needsWiderSearch=!routeDraft && upper>best.objective*((activeInput.roster && (activeInput.level_up || activeInput.level_up_preview)) ? 1.01 : CURRENCY_GAP_FACTOR);
     // The wider search can start with this shift once all remaining
     // priorities and the full catalogue have been checked below.
     if(needsWiderSearch && !onIncumbent)return null;
@@ -2045,7 +2070,7 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
             JSON.stringify({values,proven:false,bound:upper,verify_only:true,summary_only:summaryOnly})));
         const sr=last.r;
         if(sr?.values){
-            let sRefined=await refineStaffing(scopedLocal,sr,solveModel,
+            let sRefined=skipStaffingRefine ? sr : await refineStaffing(scopedLocal,sr,solveModel,
                 {pkg,input,highs,evaluateSolve,report:values=>scopedAudit(values,true)});
             if(sRefined!==sr && sRefined?.values)sRefined=polishSolution(highs,scopedLocal,sRefined);
             // Preserve the refined staffing and E-mode choices (posts, climate staff,
@@ -2089,7 +2114,7 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
     if(!r?.values){
         r=await liftToFull(compactSeed);
         if(!r?.values)return null;
-        refined=await refineStaffing(local,r,solveModel,{pkg,input,highs,evaluateSolve,report:values=>audit(values,true)});
+        refined=skipStaffingRefine ? r : await refineStaffing(local,r,solveModel,{pkg,input,highs,evaluateSolve,report:values=>audit(values,true)});
     }
     if(request.maximize_material_work && !routeDraft){
         materialWork=sum(p.primary_objective,r.values);

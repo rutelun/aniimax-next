@@ -12,34 +12,38 @@
             if (preferLight) document.documentElement.classList.add('light');
         } catch (_) { /* Storage unavailable */ }
     </script>
-    <link rel="stylesheet" href="style.css?v=ux-refresh-3">
+    <link rel="stylesheet" href="style.css?v=multi-stage-90">
 </head>
 <body>
     <a class="skip-to-planner" href="#planner-heading">Skip to planner</a>
-    <header>
-        <div class="brand">
-            <h1>aniimax</h1>
-            <p class="subtitle">aniimo homeland production optimizer</p>
-        </div>
-        <div class="header-buttons">
-            <select id="language-switch" class="toggle-button header-select" aria-label="Language"></select>
-            <button type="button" class="toggle-button" id="facilitiesToggle">facilities</button>
-            <button type="button" class="toggle-button" id="mathToggle">math</button>
-            <button type="button" class="toggle-button" id="helpToggle">help</button>
-            <button type="button" class="toggle-button" id="themeToggle" aria-label="Toggle color theme" aria-pressed="false">light</button>
-        </div>
-    </header>
-    <p class="disclaimer"><span class="disclaimer-icon" aria-hidden="true">⚠</span>A few recipes, facility levels and counts haven't been confirmed in game yet; they're marked where they're used.</p>
 
     <div class="container">
 
         <main class="planner-workspace">
             <section class="card config-section" id="planner-settings" aria-labelledby="planner-heading">
-                <div class="card-head">
-                    <h2 id="planner-heading" tabindex="-1">Plan setup</h2>
+                <div class="card-head setup-card-head">
+                    <div class="setup-head-left">
+                        <button type="button" id="share-config-btn" class="toggle-button small header-pill-btn">
+                            <svg class="header-pill-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5l-6 6M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                            <span>Share</span>
+                        </button>
+                        <button type="button" id="clear-saved-btn" class="toggle-button small danger-link header-pill-btn" title="Your inputs are saved in this browser automatically.">
+                            <svg class="header-pill-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 5.5A5 5 0 1 1 3.1 9.2M3.5 2.5v3h3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                            <span>Reset</span>
+                        </button>
+                    </div>
+                    <h1 id="planner-heading" class="setup-brand-word" tabindex="-1">aniimax<sup class="setup-brand-sup">next</sup></h1>
                     <div class="config-actions">
-                        <button type="button" id="share-config-btn" class="toggle-button small">Share setup</button>
-                        <button type="button" id="clear-saved-btn" class="toggle-button small danger-link" title="Your inputs are saved in this browser automatically.">Clear saved values</button>
+                        <select id="language-switch" hidden aria-hidden="true"></select>
+                        <div class="tabs compact" id="lang-toggle-tabs" role="group" aria-label="Language">
+                            <button type="button" data-lang="en" aria-pressed="true">EN</button>
+                            <button type="button" data-lang="ru" aria-pressed="false">RU</button>
+                            <button type="button" data-lang="zh-TW" aria-pressed="false">繁</button>
+                        </div>
+                        <div class="tabs compact" id="theme-toggle-tabs" role="group" aria-label="Color theme">
+                            <button type="button" data-theme="light" aria-label="Light theme" aria-pressed="false">☀</button>
+                            <button type="button" data-theme="dark" aria-label="Dark theme" aria-pressed="true">☾</button>
+                        </div>
                     </div>
                 </div>
                 <div id="share-config-result" class="share-config-result" hidden>
@@ -52,230 +56,109 @@
                 </div>
                 <p id="share-config-status" class="hint small" role="status" aria-live="polite"></p>
 
-                <div class="planner-rv-settings">
-                    <div class="planner-rv input-field">
-                        <label for="home-level">RV level</label>
-                        <div class="rv-picker">
-                            <div class="rv-stepper">
-                                <button type="button" class="rv-step-btn" id="home-level-dec" aria-label="Decrease RV level">−</button>
-                                <input type="number" id="home-level" class="rv-number" min="1" max="22" step="1" inputmode="numeric" value="22">
-                                <button type="button" class="rv-step-btn" id="home-level-inc" aria-label="Increase RV level">+</button>
-                            </div>
-                            <div class="rv-slider-wrap">
-                                <input type="range" id="home-level-slider" class="rv-slider" min="1" max="22" step="1" value="22" aria-label="RV level">
-                                <div class="rv-slider-ticks" aria-hidden="true">
-                                    <span>1</span><span>8</span><span>15</span><span>22</span>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
                 <div class="planner-setup-grid">
-                    <section class="planner-priorities" id="priorities-config" aria-labelledby="planner-priorities-heading">
-                        <h3 id="planner-priorities-heading">Priorities</h3>
-                        <ol class="priority-list" id="priority-list"></ol>
-                        <p id="priority-empty-hint" class="hint small" hidden>No priorities selected — the plan will maximize Home Coins.</p>
-                        <div class="planner-priority-add">
-                            <label class="visually-hidden" for="add-priority">Add priority</label>
-                            <select id="add-priority"></select>
-                            <label class="planner-checkbox"><input type="checkbox" id="crop-variety"><span>Crop and Tree Variety</span></label>
+                    <div class="goals-col">
+                        <section class="ux-box" id="priorities-config" aria-label="Plan goals">
+                            <div class="ux-row ux-route-row">
+                                <div class="ux-route-from">
+                                    <label class="ux-field-lbl" for="home-level">Level up from</label>
+                                    <div class="rv-picker-wrap">
+                                        <div class="rv-stepper">
+                                            <button type="button" class="rv-step-btn" id="home-level-dec" aria-label="Decrease RV level">−</button>
+                                            <input type="number" id="home-level" class="rv-number" min="1" max="22" step="1" inputmode="numeric" value="22">
+                                            <button type="button" class="rv-step-btn" id="home-level-inc" aria-label="Increase RV level">+</button>
+                                        </div>
+                                        <div class="rv-picker-popover" id="home-level-popover" role="listbox" aria-label="Select RV level" hidden></div>
+                                    </div>
+                                </div>
+                                <div class="ux-route-to">
+                                    <span class="ux-route-sep">to</span>
+                                    <div class="tabs compact" id="goals-rv-tabs" role="group" aria-label="Level up to"></div>
+                                </div>
+                            </div>
+                            <div class="ux-dashed">
+                                <label class="ux-switch-row">
+                                    <span class="ux-switch-text">
+                                        <span class="ux-switch-title" id="ms-c6-title">Stockpile for new recipes</span>
+                                        <span class="ux-switch-sub" id="ms-c6-sub">Earns more coins after leveling up</span>
+                                    </span>
+                                    <span class="ux-switch">
+                                        <input type="checkbox" id="ms-c6-toggle">
+                                        <span class="ux-switch-track" aria-hidden="true"></span>
+                                    </span>
+                                </label>
+                            </div>
+                            <div class="ux-divider ux-row">
+                                <span class="ux-field-lbl">Extra</span>
+                                <div style="display:flex;flex-wrap:wrap;gap:0.45rem;">
+                                    <button type="button" class="ux-pill-toggle" id="goal-pill-aniipods" data-goal-pill="aniipods" aria-pressed="false">
+                                        <span class="goal-pill-mark">+</span>
+                                        <span class="pill-sprite" style="background-position:-126px 0px;" aria-hidden="true"></span>
+                                        <span>Aniipods</span>
+                                    </button>
+                                    <button type="button" class="ux-pill-toggle" id="goal-pill-exp" data-goal-pill="aniimo_exp" aria-pressed="false">
+                                        <span class="goal-pill-mark">+</span>
+                                        <span class="pill-sprite" style="background-position:-270px -90px;" aria-hidden="true"></span>
+                                        <span>Aniimo EXP</span>
+                                    </button>
+                                </div>
+                            </div>
+                        </section>
+
+                        <div class="planner-submit-actions" style="display:flex;gap:0.5rem;">
+                            <button id="cancel-solve-btn" type="button" class="skip-add-btn" hidden>Cancel</button>
+                            <button id="optimize-btn" type="button" class="optimize-btn" style="flex:1;width:100%;" disabled>
+                                <span class="btn-text">Loading optimizer…</span>
+                                <span class="btn-loading" style="display: none;">Solving...</span>
+                            </button>
                         </div>
-                        <p id="crop-variety-config" class="hint small" hidden>Grow as many different resources as possible at each owned Farmland and Woodland level, then apply your priorities. An active season gets space for its crops first.</p>
-                    </section>
+                        <div id="progress-bar-container" class="progress-bar-container" style="display: none;">
+                            <div id="progress-bar-fill" class="progress-bar-fill"></div>
+                        </div>
+                        <p id="progress-bar-caption" class="hint small" style="display: none;"></p>
+                        <div class="card solve-progress" id="solve-progress" style="display: none;"></div>
+                    </div>
+
                     <aside class="planner-editor" aria-label="Plan settings">
-                        <div class="planner-editor-options">
-                            <div class="planner-editor-item">
-                                <button type="button" data-planner-editor="quests" aria-expanded="false" aria-controls="planner-edit-quests">
-                                    <strong>Quest resources</strong><span id="quest-income-summary"></span>
-                                </button>
-                                <div id="planner-edit-quests" class="planner-editor-panel" hidden>
-                                    <p class="hint small">Average daily rewards. Processing uses your buildings and Aniimo.</p>
-                                    <div class="quest-income-fields">
-                                        <div class="input-field">
-                                            <label for="quest-wood_block">Wood Blocks / day</label>
-                                            <input id="quest-wood_block" type="number" min="0" max="1000000000" value="0" step="1" inputmode="numeric">
-                                        </div>
-                                        <div class="input-field">
-                                            <label for="quest-mineral_sand">Mineral Sand / day</label>
-                                            <input id="quest-mineral_sand" type="number" min="0" max="1000000000" value="0" step="1" inputmode="numeric">
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                            <div class="planner-editor-item">
-                                <button type="button" data-planner-editor="team" aria-expanded="false" aria-controls="planner-edit-team">
-                                    <strong>Team</strong><span id="planner-team-summary"></span>
-                                </button>
-                                <div id="planner-edit-team" class="planner-editor-panel" hidden>
-                                    <div class="planner-team-settings">
-                                        <h3 id="planner-team-label">Plan with</h3>
-                                        <div class="tabs planner-team-options" role="radiogroup" aria-labelledby="planner-team-label" aria-describedby="aniimo-setup-hint">
-                                            <label><input type="radio" name="aniimo-setup" id="aniimo-custom" value="custom"> My Aniimo</label>
-                                            <label><input type="radio" name="aniimo-setup" id="aniimo-best" value="best" checked> Any Aniimo</label>
-                                        </div>
-                                        <div class="aniimo-setup-panel" id="aniimo-setup-panel">
-                                            <p class="hint small" id="aniimo-setup-hint"></p>
-                                            <div class="ability-level-settings" id="ability-level-settings">
-                                                <label class="planner-checkbox best-personalities-toggle"><input type="checkbox" id="aniimo-best-personalities" checked><span>Use best personalities</span></label>
-                                                <div class="ability-levels-head">
-                                                    <span class="ability-levels-title">Ability levels</span>
-                                                    <div class="ability-level-presets" id="ability-level-presets" role="group" aria-label="Set all ability levels">
-                                                        <button type="button" data-ability-preset="1">1</button>
-                                                        <button type="button" data-ability-preset="2">2</button>
-                                                        <button type="button" data-ability-preset="3">3</button>
-                                                        <button type="button" data-ability-preset="max">Max</button>
-                                                    </div>
-                                                </div>
-                                                <div class="ability-levels" id="ability-levels"></div>
-                                            </div>
-                                            <details id="roster-config" class="explain roster-config" open hidden>
-                                                <summary>My Aniimo <span id="roster-config-count"></span></summary>
-                                                <div class="roster-editor" id="roster-editor"></div>
-                                            </details>
-                                        </div>
-                                    </div>
-
-                                </div>
-                            </div>
-                            <div class="planner-editor-item">
-                                <button type="button" data-planner-editor="season" aria-expanded="false" aria-controls="planner-edit-season">
-                                    <strong>Season</strong><span id="planner-season-summary"></span>
-                                </button>
-                                <div id="planner-edit-season" class="planner-editor-panel" hidden>
-                                    <div class="season planner-season" id="season-section" hidden>
-                                        <label class="priority-switch season-switch">
-                                            <input type="checkbox" role="switch" id="season-on">
-                                            <span class="switch-track" aria-hidden="true"></span>
-                                            <span class="season-title" id="season-title">Seasonal event</span>
-                                        </label>
-                                        <div id="season-config" hidden>
-                                            <div class="input-field" id="season-event-row">
-                                                <label for="season-event">Event</label>
-                                                <select id="season-event"></select>
-                                            </div>
-                                            <p class="hint" id="season-hint"></p>
-                                            <div class="input-field season-budget">
-                                                <label for="season-currency-per-day" id="season-currency-label"></label>
-                                                <input type="number" id="season-currency-per-day" min="0" placeholder="No limit">
-                                            </div>
-                                            <div id="season-crop-minimums" hidden>
-                                                <p class="assume-title">Minimum Plots per Event Crop</p>
-                                                <p class="hint small">The plan grows these crops on at least this many plots. A tight seed budget can reduce the harvest rate. To maximize event points, select them under Priorities.</p>
-                                                <div class="stock-grid" id="season-crop-minimum-fields"></div>
-                                            </div>
-                                            <p class="assume-title">Recipe Notes</p>
-                                            <div class="special-grid" id="season-notes"></div>
-                                        </div>
-                                    </div>
-
-
-                                </div>
-                            </div>
-                            <div class="planner-editor-item">
-                                <button type="button" data-planner-editor="recipes" aria-expanded="false" aria-controls="planner-edit-recipes">
-                                    <strong>Recipes &amp; stock</strong><span id="recipe-count" class="skip-count"></span>
-                                </button>
-                                <div id="planner-edit-recipes" class="planner-editor-panel" hidden>
-                                    <section class="recipes-section" id="recipes-section" aria-label="Recipes">
-                                        <p class="assume-title">Special recipes</p>
-                                        <p class="hint small">These take a rare currency to unlock. Plans only use the ones you tick.</p>
-                                        <div class="special-grid" id="special-grid"></div>
-                                        <p class="assume-title">Recipes to skip</p>
-                                        <p class="hint small">Plans won't use these, e.g. recipes behind unlocks you don't have yet. You can also skip a recipe from its production card.</p>
-                                        <div class="skip-add">
-                                            <input type="text" id="skip-input" list="skip-options" placeholder="Search recipes" autocomplete="off" aria-label="Recipe to skip">
-                                            <button type="button" id="skip-add-btn" class="skip-add-btn">Skip</button>
-                                        </div>
-                                        <datalist id="skip-options"></datalist>
-                                        <div class="skip-chips" id="skip-chips"></div>
-                                    </section>
-
-                                    <section aria-labelledby="building-setup-heading" class="planner-building-settings">
-                                        <h3 id="building-setup-heading">Buildings</h3>
-                                        <p class="hint small" id="building-setup-note">Uses all buildings and upgrades available at your RV level.</p>
-                                        <details class="explain" id="custom-buildings">
-                                            <summary>Edit building counts and modules</summary>
-                                            <button type="button" class="skip-add-btn" id="reset-buildings" hidden>Use RV defaults</button>
-                                            <div id="advanced-config">
-                                                <div id="advanced-facility-settings">
-                                                <h4>Facilities</h4>
-                                                <div class="input-field facility-search">
-                                                    <label for="facility-search">Find a facility</label>
-                                                    <input id="facility-search" type="search" placeholder="Search by building name" autocomplete="off">
-                                                </div>
-                                                <p id="facility-search-empty" class="hint small" hidden>No matching facilities.</p>
-                                                <!-- Facility cards are generated dynamically by app.js from the FACILITIES config,
-                                                     grouped into category sections (Materials / Environment / Materials
-                                                     Processing), so new facilities can be added without editing this file. -->
-                                                <div class="facilities-container" id="facilities-grid"></div>
-                                                </div>
-
-                                                <h4>Item Upgrade Modules</h4>
-                                                <p class="hint">Set the level for each upgrade module you have unlocked (0 = not unlocked).</p>
-
-                                                <div class="modules-grid">
-                                                    <div class="module-card">
-                                                        <h5>Ecological Module <button type="button" class="info-icon" data-tip="Ecological Module" data-tip-detail="Lv.1: Quick Wheat&#10;Lv.2: Quick Bamboo&#10;Lv.3: Quick Potato&#10;Lv.4: Quick Lemon&#10;Lv.5: Quick Rice&#10;Lv.6: Quick Maple Syrup&#10;Lv.7: Quick Strawberry&#10;Lv.8: Quick Coconut&#10;Lv.9: Quick Agave" aria-label="Ecological Module unlocks">?</button></h5>
-                                                        <div class="input-field">
-                                                            <label for="ecological-module-level">Level</label>
-                                                            <input type="number" id="ecological-module-level" value="0" min="0" max="10">
-                                                        </div>
-                                                    </div>
-
-                                                    <div class="module-card">
-                                                        <h5>Kitchen Module <button type="button" class="info-icon" data-tip="Kitchen Module" data-tip-detail="Lv.2: Premium Bread&#10;Lv.3: Premium Potato Soup&#10;Lv.4: Premium Sweet Rice Wine&#10;Lv.5: Premium Salted Lemon&#10;Lv.6: Premium Jello&#10;Lv.7: Premium Berry Chocolate Coconut Pudding" aria-label="Kitchen Module unlocks">?</button></h5>
-                                                        <div class="input-field">
-                                                            <label for="kitchen-module-level">Level</label>
-                                                            <input type="number" id="kitchen-module-level" value="0" min="0" max="10">
-                                                        </div>
-                                                    </div>
-
-                                                    <div class="module-card">
-                                                        <h5>Resource Detector <button type="button" class="info-icon" data-tip="Resource Detector" data-tip-detail="Lv.1: Quick Well Water&#10;Lv.2: Quick Sea Salt&#10;Lv.3: Quick Aromathyst&#10;Lv.4: Quick Fresh Water&#10;Lv.5: Quick Wool&#10;Lv.6: Quick Deep Rock Spring Water&#10;Lv.7: Quick Natural Mineral Spring Water&#10;Lv.8: Quick Scales&#10;Lv.9: Quick Pearl&#10;Lv.10: Quick Snowmelt Cold Spring" aria-label="Resource Detector unlocks">?</button></h5>
-                                                        <div class="input-field">
-                                                            <label for="resource-detector-level">Level</label>
-                                                            <input type="number" id="resource-detector-level" value="0" min="0" max="10">
-                                                        </div>
-                                                    </div>
-
-                                                    <div class="module-card">
-                                                        <h5>Crafting Module <button type="button" class="info-icon" data-tip="Crafting Module" data-tip-detail="Lv.1: Premium River-Washed Stones&#10;Lv.2: Premium Rose Freshener&#10;Lv.3: Advanced Lemon Incense&#10;Lv.4: Advanced Wind Chime&#10;Lv.5: Premium Soap&#10;Lv.6: Advanced Gemstone Dust&#10;Lv.7: Premium Mixed Perfume&#10;Lv.8: Premium Quicksilver Springstone" aria-label="Crafting Module unlocks">?</button></h5>
-                                                        <div class="input-field">
-                                                            <label for="crafting-module-level">Level</label>
-                                                            <input type="number" id="crafting-module-level" value="0" min="0" max="10">
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                            </div>
-                                        </details>
-                                    </section>
-                                </div>
-                            </div>
+                        <div class="settings-list">
+                            <button type="button" class="settings-row" data-open-modal="team" data-planner-editor="team">
+                                <span class="settings-row-title">Team</span>
+                                <span class="settings-row-right">
+                                    <span class="acc-summary" id="planner-team-summary"></span>
+                                    <span style="color:var(--muted);" aria-hidden="true">›</span>
+                                </span>
+                            </button>
+                            <button type="button" class="settings-row" data-open-modal="season" data-planner-editor="season">
+                                <span class="settings-row-title">Season</span>
+                                <span class="settings-row-right">
+                                    <span class="acc-summary" id="planner-season-summary">Off</span>
+                                    <span style="color:var(--muted);" aria-hidden="true">›</span>
+                                </span>
+                            </button>
+                            <button type="button" class="settings-row" data-open-modal="stock" data-planner-editor="stock">
+                                <span class="settings-row-title">Stock &amp; income</span>
+                                <span class="settings-row-right">
+                                    <span class="acc-summary" id="ms-stock-summary">Empty</span>
+                                    <span style="color:var(--muted);" aria-hidden="true">›</span>
+                                </span>
+                            </button>
+                            <button type="button" class="settings-row" data-open-modal="buildings" data-planner-editor="buildings">
+                                <span class="settings-row-title">Buildings &amp; modules</span>
+                                <span class="settings-row-right">
+                                    <span class="acc-summary" id="planner-buildings-summary">Default</span>
+                                    <span style="color:var(--muted);" aria-hidden="true">›</span>
+                                </span>
+                            </button>
+                            <button type="button" class="settings-row" data-open-modal="recipes" data-planner-editor="recipes">
+                                <span class="settings-row-title">Recipes</span>
+                                <span class="settings-row-right">
+                                    <span class="acc-summary" id="recipe-count">Default</span>
+                                    <span style="color:var(--muted);" aria-hidden="true">›</span>
+                                </span>
+                            </button>
                         </div>
                     </aside>
                 </div>
-
-                <div class="planner-submit">
-                <div class="season" id="electricity-section">
-                    <label class="planner-checkbox"><input type="checkbox" id="electricity-on" checked><span>E-mode</span></label>
-                    <p class="hint small" id="electricity-short-hint">Power workshops with Generators and Poles instead of workers.</p>
-                    <p class="hint small" id="electricity-best-minimum-note" hidden>Any Aniimo compares E-mode with normal production and counts the Lightning Aniimo needed to run the generators.</p>
-                </div>
-
-                    <div class="planner-submit-actions">
-                        <button id="cancel-solve-btn" type="button" class="skip-add-btn" hidden>Cancel</button>
-                        <button id="optimize-btn" type="button" class="optimize-btn" disabled>
-                            <span class="btn-text">Loading optimizer…</span>
-                            <span class="btn-loading" style="display: none;">Solving...</span>
-                        </button>
-                    </div>
-                </div>
-                <div id="progress-bar-container" class="progress-bar-container" style="display: none;">
-                    <div id="progress-bar-fill" class="progress-bar-fill"></div>
-                </div>
-                <p id="progress-bar-caption" class="hint small" style="display: none;"></p>
-                <div class="card solve-progress" id="solve-progress" style="display: none;"></div>
                 <p id="planner-status" class="visually-hidden" role="status"></p>
             </section>
 
@@ -284,59 +167,34 @@
                     <span>Setup changed since this plan was calculated.</span>
                     <button type="button" id="recalculate-stale-btn" class="skip-add-btn">Recalculate plan</button>
                 </div>
-                <nav class="results-nav" id="results-nav" aria-label="Results sections" hidden>
-                    <a href="#plan-overview" data-nav-target="plan-overview">Results</a>
-                    <a href="#aniimo-card" data-nav-target="aniimo-card">Team</a>
-                    <a href="#product-flow-card" data-nav-target="product-flow-card">Flow map</a>
-                    <a href="#improve-card" data-nav-target="improve-card" hidden>Opportunities</a>
-                    <a href="#profit-card" data-nav-target="profit-card">Profit</a>
-                    <a href="#facility-plan-card" data-nav-target="facility-plan-card">Facilities</a>
-                    <a href="#layout-card" data-nav-target="layout-card">Layout</a>
-                    <a href="#goal-section" data-nav-target="goal-section">Goal</a>
-                    <a href="#planner-settings" class="results-nav-top">↑ Setup</a>
-                </nav>
                 <div id="error-message" class="card error-message" style="display: none;" role="alert" tabindex="-1"></div>
 
                 <div id="results-content">
-                    <p class="hint small" id="power-used" hidden></p>
-                    <div class="card aniimo-card" id="aniimo-card">
+                    <section class="card plan-output-card" id="multi-stage-card" hidden aria-labelledby="ms-output-heading">
                         <div class="card-head">
-                            <h2>
-                                <button type="button" class="collapse-toggle" id="aniimo-toggle" aria-expanded="false" aria-controls="aniimo-body">
-                                    <span class="chevron" aria-hidden="true"></span>
-                                    <span>Aniimo Team</span>
-                                </button>
-                            </h2>
-                            <button type="button" class="toggle-button small" id="edit-roster-btn" hidden>Edit My Aniimo</button>
+                            <h2 id="ms-output-heading">Plan (<span id="ms-route-label"></span>)</h2>
                         </div>
-                        <p class="aniimo-count" id="aniimo-count" hidden><span id="aniimo-count-have">0</span><span class="aniimo-count-of" id="aniimo-count-of"></span></p>
-                        <p class="collapsed-summary" id="aniimo-collapsed-summary"></p>
-                        <div class="ability-strip" id="aniimo-abilities" aria-label="Aniimo needed per ability"></div>
-                        <p class="hint small" id="aniimo-pending" style="display: none;">Still working this setup out...</p>
-                        <div id="aniimo-body" hidden>
-                            <div id="roster-summary" hidden></div>
-                            <dialog class="roster-dialog roster-edit-dialog" id="aniimo-work-dialog" aria-labelledby="aniimo-work-title">
-                                <div class="roster-dialog-head">
-                                    <h3 id="aniimo-work-title"></h3>
-                                    <button type="button" class="roster-x" aria-label="Close">✕</button>
-                                </div>
-                                <div class="roster-work-details"></div>
-                            </dialog>
-                            <div id="aniimo-summary"></div>
-                            <details class="explain">
-                                <summary>How the team is worked out</summary>
-                                <p>Workload is the average per assigned Aniimo. Dedicated posts count as full shifts.</p>
-                                <p id="aniimo-workload-note" hidden></p>
-                                <p><strong>Best</strong>: the best Aniimo you have of each ability, with each facility's personality. Choose their levels in the setup. <strong>My Aniimo</strong>: the Aniimo you list; each works what its abilities allow, for the hours it has. <strong>Minimum</strong>: the lowest ability level each recipe accepts, with no personality bonus. The plan follows whichever is picked.</p>
-                                <p>An Aniimo can take any job needing its ability at or below its level while it has hours to spare, as long as no two of its facilities want opposite personalities. It has four personalities, one from each pair, shown as letters over its portrait: Instinctive or Energetic (I/E), Nimble or Practical (N/S), Faithful or Tenacious (F/T), Playful or Judicious (P/J). Facilities with a resident Aniimo (Sandcastle, Dewy House and the like) need one each, and so does each Heat Furnace (Fire), Cooling Unit (Ice) and Sunlamp (Light) in use. With My Aniimo, crop jobs share the workers' available time; the plan includes walking between workplaces. Not yet checked in game: each recipe's minimum ability level, the Farmland and Woodland jobs, and whether an environment building's Aniimo level or personality matters.</p>
-                            </details>
+                        <div class="p9-kpis" id="ms-kpis"></div>
+                        <div class="p1-tabs" id="ms-stage-tabs" role="tablist"></div>
+                    </section>
+                    <p class="hint small" id="power-used" hidden></p>
+
+                    <div class="results-tabs-bar" id="results-nav" hidden>
+                        <div class="results-tabs" id="results-tabs" role="tablist" aria-label="Results sections">
+                            <button type="button" class="results-tab" data-results-tab="do" role="tab" aria-selected="true" tabindex="0">What to do</button>
+                            <button type="button" class="results-tab" data-results-tab="flow" role="tab" aria-selected="false" tabindex="-1">Production flow</button>
+                            <button type="button" class="results-tab" data-results-tab="team" role="tab" aria-selected="false" tabindex="-1">Team</button>
+                            <button type="button" class="results-tab" data-results-tab="layout" role="tab" aria-selected="false" tabindex="-1">Layout</button>
+                            <button type="button" class="results-tab" data-results-tab="econ" role="tab" aria-selected="false" tabindex="-1">Economy</button>
+                            <button type="button" class="results-tab" data-results-tab="details" role="tab" aria-selected="false" tabindex="-1">Details</button>
                         </div>
                     </div>
 
+                    <div class="results-panel" data-results-panel="do">
                     <section class="card rate-card" id="plan-overview" aria-labelledby="plan-results-heading" tabindex="-1">
-                        <header class="plan-results-header">
+                        <header class="plan-results-header" hidden>
                             <h2 id="plan-results-heading">Plan results</h2>
-                            <label class="plan-rate-picker">Show rates
+                            <label class="plan-rate-picker" hidden>Show rates
                                 <select id="rate-unit" class="rate-unit-select">
                                     <option value="second">per second</option>
                                     <option value="minute">per minute</option>
@@ -349,6 +207,7 @@
                             <div class="plan-result-metric">
                                 <span class="plan-result-label"><span>Home Coins</span> <span id="plan-rate-period"></span></span>
                                 <strong id="plan-rate"></strong>
+                                <span class="plan-result-label plan-result-sub" id="plan-rate-sub" hidden></span>
                                 <span class="plan-result-label plan-rate-gap" id="plan-rate-gap" hidden></span>
                             </div>
                             <div class="plan-result-metric" id="level-up-metric" hidden>
@@ -359,10 +218,15 @@
                             <div class="plan-result-metric" id="seed-cost-metric" hidden>
                                 <span class="plan-result-label"><span>Seed cost</span> <span id="seed-cost-period"></span></span>
                                 <strong id="seed-cost-value"></strong>
-                                <span class="plan-result-label" id="seed-cost-extra" hidden></span>
+                                <span class="plan-result-label plan-result-sub" id="seed-cost-extra" hidden></span>
+                            </div>
+                            <div class="plan-result-metric" id="top-earner-metric" hidden>
+                                <span class="plan-result-label">Top earner</span>
+                                <strong id="top-earner-name"></strong>
+                                <span class="plan-result-label plan-result-sub" id="top-earner-detail" hidden></span>
                             </div>
                         </div>
-                        <div class="plan-results-columns">
+                        <div class="plan-results-columns" hidden>
                             <section id="seed-card" aria-labelledby="seed-results-heading" hidden>
                                 <h3 id="seed-results-heading">Seeds to Plant</h3>
                                 <div class="seed-table" id="seed-table"></div>
@@ -390,13 +254,35 @@
                         <p class="plan-skipped" id="plan-skipped" style="display: none;"></p>
                     </section>
 
+                    <section class="card plan-output-card" id="ms-stage-changes-card" hidden aria-labelledby="ms-stage-changes-heading">
+                        <div class="card-head wtd-card-head">
+                            <div class="wtd-head-left">
+                                <h2 id="ms-stage-changes-heading">What to do</h2>
+                                <span class="wtd-progress-badge" id="wtd-progress-badge" hidden></span>
+                                <span class="hint small" id="ms-seeds-horizon" hidden></span>
+                            </div>
+                            <div class="wtd-head-right">
+                                <label class="wtd-hide-toggle" id="wtd-hide-done-wrap">
+                                    <span id="wtd-hide-done-label">Hide done</span>
+                                    <span class="ux-switch">
+                                        <input type="checkbox" id="wtd-hide-done">
+                                        <span class="ux-switch-track" aria-hidden="true"></span>
+                                    </span>
+                                </label>
+                                <div class="tabs compact wtd-filter-bar" id="wtd-filter-bar" role="group" aria-label="Filter actions" hidden></div>
+                            </div>
+                        </div>
+                        <div id="ms-stage-diffs"></div>
+                        <div class="climate-note" id="ms-climate-note" hidden></div>
+                        <div class="stage-prod-box" id="ms-stage-prod" hidden></div>
+                    </section>
+
+                    </div>
+
+                    <div class="results-panel" data-results-panel="flow" hidden>
                     <section class="card production-steps" id="product-flow-card" aria-labelledby="product-flow-title">
                         <header class="plan-results-header">
-                            <h2 id="product-flow-title">
-                                <button type="button" class="collapse-toggle" aria-expanded="true" aria-controls="product-flow-periods product-flow-body">
-                                    <span class="chevron" aria-hidden="true"></span><span>Production flow map</span>
-                                </button>
-                            </h2>
+                            <h2 id="product-flow-title">Production flow map</h2>
                             <div id="product-flow-periods" class="product-flow-periods" role="group" aria-label="Map period">
                                 <button type="button" class="skip-add-btn" data-flow-period="hour" aria-pressed="true">Per hour</button>
                                 <button type="button" class="skip-add-btn" data-flow-period="day" aria-pressed="false">Per day</button>
@@ -405,10 +291,104 @@
                         </header>
                         <div id="product-flow-body">
                             <p class="hint small product-flow-note" role="status"></p>
+                            <div id="flow-carry-strip" class="flow-carry-strip" hidden></div>
                             <div class="product-flow-content"></div>
                         </div>
                     </section>
+                    </div>
 
+                    <div class="results-panel" data-results-panel="team" hidden>
+                        <div class="card aniimo-card" id="aniimo-card">
+                            <div class="card-head">
+                                <h2>Aniimo Team</h2>
+                                <button type="button" class="toggle-button small" id="edit-roster-btn" hidden>Edit My Aniimo</button>
+                            </div>
+                            <p class="aniimo-count" id="aniimo-count" hidden><span id="aniimo-count-have">0</span><span class="aniimo-count-of" id="aniimo-count-of"></span></p>
+                            <p class="collapsed-summary" id="aniimo-collapsed-summary"></p>
+                            <div class="ability-strip" id="aniimo-abilities" aria-label="Aniimo needed per ability"></div>
+                            <p class="hint small" id="aniimo-pending" style="display: none;">Still working this setup out...</p>
+                            <div id="aniimo-body">
+                                <div id="roster-summary" hidden></div>
+                                <dialog class="roster-dialog roster-edit-dialog" id="aniimo-work-dialog" aria-labelledby="aniimo-work-title">
+                                    <div class="roster-dialog-head">
+                                        <h3 id="aniimo-work-title"></h3>
+                                        <button type="button" class="roster-x" aria-label="Close">✕</button>
+                                    </div>
+                                    <div class="roster-work-details"></div>
+                                </dialog>
+                                <div id="aniimo-summary"></div>
+                                <details class="explain">
+                                    <summary>How the team is worked out</summary>
+                                    <p>Workload is the average per assigned Aniimo. Dedicated posts count as full shifts.</p>
+                                    <p id="aniimo-workload-note" hidden></p>
+                                    <p><strong>Best</strong>: the best Aniimo you have of each ability, with each facility's personality. Choose their levels in the setup. <strong>My Aniimo</strong>: the Aniimo you list; each works what its abilities allow, for the hours it has. <strong>Minimum</strong>: the lowest ability level each recipe accepts, with no personality bonus. The plan follows whichever is picked.</p>
+                                    <p>An Aniimo can take any job needing its ability at or below its level while it has hours to spare, as long as no two of its facilities want opposite personalities. It has four personalities, one from each pair, shown as letters over its portrait: Instinctive or Energetic (I/E), Nimble or Practical (N/S), Faithful or Tenacious (F/T), Playful or Judicious (P/J). Facilities with a resident Aniimo (Sandcastle, Dewy House and the like) need one each, and so does each Heat Furnace (Fire), Cooling Unit (Ice) and Sunlamp (Light) in use. With My Aniimo, crop jobs share the workers' available time; the plan includes walking between workplaces. Not yet checked in game: each recipe's minimum ability level, the Farmland and Woodland jobs, and whether an environment building's Aniimo level or personality matters.</p>
+                                </details>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="results-panel" data-results-panel="layout" hidden>
+                        <div class="card production-steps" id="layout-card" style="display: none;" tabindex="-1">
+                            <h2>Homeland Layout</h2>
+                            <p class="hint" id="layout-summary"></p>
+                            <details class="explain">
+                                <summary>How it's laid out</summary>
+                                <p>Facilities deliver to their nearest Storage Unit (SU). The layout places facilities and storage together to reduce trips per hour multiplied by straight-line distance.</p>
+                                <p>Leave the storage count empty to use up to your RV level's placement limit, or enter how many you own. All facilities stay inside the open plots and keep their planned growing environments.</p>
+                                <p>Storage Units share the Home warehouse. The animation shows deliveries to the nearest unit and recipes waiting for ingredients. Carrying time is illustrative. The layout is a heuristic arrangement.</p>
+                                <p>⚡ marks E-mode buildings. Yellow lines show the power grid; G marks a generator and numbered bolts mark poles. Generator coverage is 11×11 tiles and pole coverage is 7×7. Red badges mean a connection was not found. Pole placement follows the RV limit.</p>
+                            </details>
+                            <div class="layout-arrangement" id="layout-arrangement">
+                                <div class="input-field">
+                                    <label for="layout-style">Map style</label>
+                                    <select id="layout-style">
+                                        <option value="delivery" selected>Shortest deliveries</option>
+                                        <option value="groups">Production groups</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <p class="hint small layout-group-notice" id="layout-group-notice" role="status" hidden></p>
+                            <p class="hint small" id="layout-group-hint" hidden>Compact production groups with optimized deliveries. Workshops follow alphabetical order; gaps are available for the power grid.</p>
+                            <div class="layout-controls">
+                                <div class="input-field layout-storage-config">
+                                    <label for="layout-storage-count">Storage Units available</label>
+                                    <input type="number" id="layout-storage-count" min="0" step="1" aria-describedby="layout-storage-limit">
+                                    <span class="hint small" id="layout-storage-limit"></span>
+                                </div>
+                                <div class="layout-primary-toggles">
+                                    <label class="layout-whole"><input type="checkbox" id="layout-sim-on" checked> Simulate</label>
+                                    <span class="layout-sim" id="layout-sim" hidden><span id="layout-clock">0h 00m</span><button type="button" class="toggle-button small" id="layout-replay">Replay</button></span>
+                                    <details class="layout-options-menu">
+                                        <summary>Display options</summary>
+                                        <div class="layout-toggles">
+                                            <label class="layout-whole"><input type="checkbox" id="layout-whole"> Show the whole homeland</label>
+                                            <label class="layout-whole"><input type="checkbox" id="layout-icons" checked> Show building icons</label>
+                                            <label class="layout-whole"><input type="checkbox" id="layout-recipes"> Show recipe</label>
+                                            <label class="layout-whole"><input type="checkbox" id="layout-workers" checked> Show workers</label>
+                                        </div>
+                                    </details>
+                                </div>
+                            </div>
+                            <div class="layout-zoom-controls" id="layout-zoom-controls" hidden>
+                                <span class="hint small">Use + / − or Ctrl + scroll to zoom; drag to pan.</span>
+                                <div role="group" aria-label="Map zoom">
+                                    <button type="button" class="skip-add-btn" data-map-zoom="out" aria-label="Zoom out" disabled>−</button>
+                                    <button type="button" class="skip-add-btn" data-map-zoom="in" aria-label="Zoom in">+</button>
+                                    <button type="button" class="skip-add-btn" data-map-zoom="fit" aria-label="Fit map to view" disabled>Fit</button>
+                                </div>
+                            </div>
+                            <ul class="layout-group-legend" id="layout-group-legend" aria-label="Storage groups" hidden></ul>
+                            <details class="explain" id="layout-building-index" hidden>
+                                <summary>Buildings A–Z</summary>
+                                <p class="hint small" id="layout-index-nearest" hidden>Listed by nearest Storage Unit on this map.</p>
+                                <div id="layout-building-index-list"></div>
+                            </details>
+                            <div class="layout-diagram" id="layout-diagram"></div>
+                        </div>
+                    </div>
+
+                    <div class="results-panel" data-results-panel="econ" hidden>
                     <div class="card production-steps" id="improve-card" style="display: none;" hidden>
                         <h2>Opportunities</h2>
                         <div class="opportunity-tabs" role="group" aria-label="Opportunity type">
@@ -430,7 +410,9 @@
                         <p class="hint">Net of seed costs.</p>
                         <div id="profit-breakdown"></div>
                     </div>
+                    </div>
 
+                    <div class="results-panel" data-results-panel="details" hidden>
                     <div class="card production-steps" id="facility-plan-card" tabindex="-1">
                         <h2>What Each Facility Should Do</h2>
                         <div class="production-filters">
@@ -447,142 +429,19 @@
                         <div id="recipe-schedule-container"></div>
                         <div id="facility-plan-container" class="facilities-container"></div>
                     </div>
-
-                    <div class="card production-steps" id="layout-card" style="display: none;" tabindex="-1">
-                        <h2>Homeland Layout</h2>
-                        <p class="hint" id="layout-summary"></p>
-                        <details class="explain">
-                            <summary>How it's laid out</summary>
-                            <p>Facilities deliver to their nearest Storage Unit (SU). The layout places facilities and storage together to reduce trips per hour multiplied by straight-line distance.</p>
-                            <p>Leave the storage count empty to use up to your RV level's placement limit, or enter how many you own. All facilities stay inside the open plots and keep their planned growing environments.</p>
-                            <p>Storage Units share the Home warehouse. The animation shows deliveries to the nearest unit and recipes waiting for ingredients. Carrying time is illustrative. The layout is a heuristic arrangement.</p>
-                            <p>⚡ marks E-mode buildings. Yellow lines show the power grid; G marks a generator and numbered bolts mark poles. Generator coverage is 11×11 tiles and pole coverage is 7×7. Red badges mean a connection was not found. Pole placement follows the RV limit.</p>
-                        </details>
-                        <div class="layout-arrangement" id="layout-arrangement">
-                            <div class="input-field">
-                                <label for="layout-style">Map style</label>
-                                <select id="layout-style">
-                                    <option value="delivery" selected>Shortest deliveries</option>
-                                    <option value="groups">Production groups</option>
-                                </select>
-                            </div>
-                        </div>
-                        <p class="hint small layout-group-notice" id="layout-group-notice" role="status" hidden></p>
-                        <p class="hint small" id="layout-group-hint" hidden>Compact production groups with optimized deliveries. Workshops follow alphabetical order; gaps are available for the power grid.</p>
-                        <div class="layout-controls">
-                            <div class="input-field layout-storage-config">
-                                <label for="layout-storage-count">Storage Units available</label>
-                                <input type="number" id="layout-storage-count" min="0" step="1" aria-describedby="layout-storage-limit">
-                                <span class="hint small" id="layout-storage-limit"></span>
-                            </div>
-                            <div class="layout-primary-toggles">
-                                <label class="layout-whole"><input type="checkbox" id="layout-sim-on" checked> Simulate</label>
-                                <span class="layout-sim" id="layout-sim" hidden><span id="layout-clock">0h 00m</span><button type="button" class="toggle-button small" id="layout-replay">Replay</button></span>
-                                <details class="layout-options-menu">
-                                    <summary>Display options</summary>
-                                    <div class="layout-toggles">
-                                        <label class="layout-whole"><input type="checkbox" id="layout-whole"> Show the whole homeland</label>
-                                        <label class="layout-whole"><input type="checkbox" id="layout-icons" checked> Show building icons</label>
-                                        <label class="layout-whole"><input type="checkbox" id="layout-recipes"> Show recipe</label>
-                                        <label class="layout-whole"><input type="checkbox" id="layout-workers" checked> Show workers</label>
-                                    </div>
-                                </details>
-                            </div>
-                        </div>
-                        <div class="layout-zoom-controls" id="layout-zoom-controls" hidden>
-                            <span class="hint small">Use + / − or Ctrl + scroll to zoom; drag to pan.</span>
-                            <div role="group" aria-label="Map zoom">
-                                <button type="button" class="skip-add-btn" data-map-zoom="out" aria-label="Zoom out" disabled>−</button>
-                                <button type="button" class="skip-add-btn" data-map-zoom="in" aria-label="Zoom in">+</button>
-                                <button type="button" class="skip-add-btn" data-map-zoom="fit" aria-label="Fit map to view" disabled>Fit</button>
-                            </div>
-                        </div>
-                        <ul class="layout-group-legend" id="layout-group-legend" aria-label="Storage groups" hidden></ul>
-                        <details class="explain" id="layout-building-index" hidden>
-                            <summary>Buildings A–Z</summary>
-                            <p class="hint small" id="layout-index-nearest" hidden>Listed by nearest Storage Unit on this map.</p>
-                            <div id="layout-building-index-list"></div>
-                        </details>
-                        <div class="layout-diagram" id="layout-diagram"></div>
                     </div>
 
-                    <div class="card production-steps" id="goal-section">
-                        <h2>Set a Goal</h2>
-                        <p class="hint">Updates instantly from the plan above.</p>
-                        <div class="config-group">
-                            <div class="input-row">
-                                <div class="input-field">
-                                    <label for="goal-target">Goal</label>
-                                    <select id="goal-target"></select>
-                                </div>
-                                <div class="input-field">
-                                    <label for="target-amount" id="target-amount-label">Target Home Coins</label>
-                                    <input type="number" id="target-amount" value="1000" min="0">
-                                </div>
-                                <div class="input-field">
-                                    <label for="current-amount" id="current-amount-label">Current Home Coins</label>
-                                    <input type="number" id="current-amount" value="0" min="0">
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="result-summary">
-                            <div class="summary-grid">
-                                <div class="summary-item">
-                                    <span class="summary-label">Total Time</span>
-                                    <span class="summary-value" id="total-time">-</span>
-                                </div>
-                                <div class="summary-item">
-                                    <span class="summary-label" id="amount-produced-label">Home Coins Produced</span>
-                                    <span class="summary-value" id="amount-produced">-</span>
-                                </div>
-                            </div>
-                        </div>
-                        <p class="level-up-coins" id="goal-also" style="display: none;"></p>
-
-                        <div class="production-steps" id="product-breakdown-section" style="display: none;">
-                            <h3>Product Breakdown</h3>
-                            <div class="table-wrapper">
-                                <table id="product-breakdown-table">
-                                    <thead>
-                                        <tr>
-                                            <th>Item</th>
-                                            <th>Facility</th>
-                                            <th>Amount</th>
-                                            <th id="product-breakdown-rate-header">Profit</th>
-                                            <th>Worth <span class="th-unit">Home Coins</span></th>
-                                            <th id="product-breakdown-points-header" hidden>Season Points</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody id="product-breakdown-tbody"></tbody>
-                                </table>
-                            </div>
-                        </div>
-
-                        <div class="production-steps" id="seeds-needed-section" style="display: none;">
-                            <h3>Seeds Needed</h3>
-                            <div class="table-wrapper">
-                                <table id="seeds-needed-table">
-                                    <thead>
-                                        <tr>
-                                            <th>Crop</th>
-                                            <th>Facility</th>
-                                            <th>Plots</th>
-                                            <th>Plantings/Plot</th>
-                                            <th>Total Seeds</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody id="seeds-needed-tbody"></tbody>
-                                </table>
-                            </div>
-                        </div>
-                    </div>
                 </div>
             </section>
         </main>
 
         <footer>
-            <p>aniimax v<span id="version">-</span> | <a href="https://github.com/ae-bii/aniimax" target="_blank" rel="noopener noreferrer">github</a></p>
+            <div class="footer-links">
+                <button type="button" class="toggle-button" id="facilitiesToggle">facilities</button>
+                <button type="button" class="toggle-button" id="mathToggle">math</button>
+                <button type="button" class="toggle-button" id="helpToggle">help</button>
+            </div>
+            <p>aniimax-next v<span id="version">-</span> | <a href="https://github.com/rutelun/aniimax-next" target="_blank" rel="noopener noreferrer">github</a> | <span>fork of</span> <a href="https://github.com/ae-bii/aniimax" target="_blank" rel="noopener noreferrer">ae-bii/aniimax</a></p>
             <p class="footer-note">Unofficial fan-made tool. Not affiliated with or endorsed by the makers of Aniimo.</p>
             <p class="footer-note">Your inputs are saved in your browser and never sent anywhere.</p>
         </footer>
@@ -596,38 +455,44 @@
         </div>
     </div>
 
-    <dialog id="confirm-clear-dialog" class="roster-dialog confirm-dialog" aria-labelledby="confirm-clear-title">
-        <div class="roster-dialog-head">
-            <h3 id="confirm-clear-title">Clear saved values?</h3>
+    <dialog id="confirm-clear-dialog" class="settings-dialog confirm-dialog" aria-labelledby="confirm-clear-title">
+        <div class="dlg-head">
+            <h3 class="dlg-title" id="confirm-clear-title">Clear saved values?</h3>
             <button type="button" class="roster-x" data-close-dialog aria-label="Close">✕</button>
         </div>
-        <p class="hint">This resets all settings, priorities, custom buildings, and your saved My Aniimo roster in this browser.</p>
-        <div class="roster-dialog-foot">
+        <div class="dlg-body">
+            <p class="hint">This resets all settings, priorities, custom buildings, and your saved My Aniimo roster in this browser.</p>
+        </div>
+        <div class="dlg-foot">
             <button type="button" class="skip-add-btn" data-close-dialog>Cancel</button>
             <button type="button" class="skip-add-btn confirm-danger-btn" id="confirm-clear-accept">Clear everything</button>
         </div>
     </dialog>
 
-    <dialog id="confirm-custom-buildings-dialog" class="roster-dialog confirm-dialog" aria-labelledby="confirm-custom-buildings-title">
-        <div class="roster-dialog-head">
-            <h3 id="confirm-custom-buildings-title">Custom buildings are active</h3>
+    <dialog id="confirm-custom-buildings-dialog" class="settings-dialog confirm-dialog" aria-labelledby="confirm-custom-buildings-title">
+        <div class="dlg-head">
+            <h3 class="dlg-title" id="confirm-custom-buildings-title">Custom buildings are active</h3>
             <button type="button" class="roster-x" data-close-dialog aria-label="Close">✕</button>
         </div>
-        <p class="hint" id="confirm-custom-buildings-note"></p>
-        <ul class="custom-buildings-diff" id="confirm-custom-buildings-diff" hidden></ul>
-        <div class="roster-dialog-foot">
+        <div class="dlg-body">
+            <p class="hint" id="confirm-custom-buildings-note"></p>
+            <ul class="custom-buildings-diff" id="confirm-custom-buildings-diff" hidden></ul>
+        </div>
+        <div class="dlg-foot">
             <button type="button" class="skip-add-btn" id="confirm-custom-buildings-keep">Keep custom</button>
             <button type="button" class="skip-add-btn confirm-primary-btn" id="confirm-custom-buildings-reset">Use RV defaults</button>
         </div>
     </dialog>
 
-    <dialog id="roster-swap-dialog" class="roster-dialog confirm-dialog" aria-labelledby="roster-swap-dialog-title">
-        <div class="roster-dialog-head">
-            <h3 id="roster-swap-dialog-title">Apply roster swap?</h3>
+    <dialog id="roster-swap-dialog" class="settings-dialog confirm-dialog" aria-labelledby="roster-swap-dialog-title">
+        <div class="dlg-head">
+            <h3 class="dlg-title" id="roster-swap-dialog-title">Apply roster swap?</h3>
             <button type="button" class="roster-x" data-close-dialog aria-label="Close">✕</button>
         </div>
-        <div id="roster-swap-dialog-body" class="roster-swap-dialog-body"></div>
-        <div class="roster-dialog-foot">
+        <div class="dlg-body">
+            <div id="roster-swap-dialog-body" class="roster-swap-dialog-body"></div>
+        </div>
+        <div class="dlg-foot">
             <button type="button" class="skip-add-btn" data-close-dialog>Cancel</button>
             <button type="button" class="skip-add-btn confirm-primary-btn" id="roster-swap-apply">Apply &amp; recalculate</button>
         </div>
@@ -766,14 +631,23 @@
 
         function syncThemeButton() {
             const isLight = document.documentElement.classList.contains('light');
-            const button = document.getElementById('themeToggle');
-            if (!button) return;
-            button.textContent = isLight ? 'dark' : 'light';
-            button.setAttribute('aria-pressed', String(isLight));
+            document.querySelectorAll('#theme-toggle-tabs button[data-theme]').forEach(btn => {
+                btn.setAttribute('aria-pressed', String(btn.dataset.theme === (isLight ? 'light' : 'dark')));
+            });
         }
 
-        window.toggleTheme = function() {
-            const isLight = document.documentElement.classList.toggle('light');
+        function syncLangTabs() {
+            const sel = document.getElementById('language-switch');
+            const cur = sel?.value || document.documentElement.lang || 'en';
+            document.querySelectorAll('#lang-toggle-tabs button[data-lang]').forEach(btn => {
+                btn.setAttribute('aria-pressed', String(btn.dataset.lang === cur));
+            });
+        }
+
+        window.toggleTheme = function(forceLight) {
+            const isLight = typeof forceLight === 'boolean'
+                ? (document.documentElement.classList.toggle('light', forceLight), forceLight)
+                : document.documentElement.classList.toggle('light');
             document.body.classList.toggle('light', isLight);
             try { localStorage.setItem('aniimax-theme', isLight ? 'light' : 'dark'); } catch (_) {}
             syncThemeButton();
@@ -803,14 +677,37 @@
         // Sync initial theme button & wire header buttons and native dialog backdrop/close buttons.
         if (document.documentElement.classList.contains('light')) document.body.classList.add('light');
         syncThemeButton();
-        document.getElementById('themeToggle')?.addEventListener('click', () => window.toggleTheme());
+        syncLangTabs();
+        document.getElementById('theme-toggle-tabs')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-theme]');
+            if (btn) window.toggleTheme(btn.dataset.theme === 'light');
+        });
+        document.getElementById('lang-toggle-tabs')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-lang]');
+            const sel = document.getElementById('language-switch');
+            if (!btn || !sel) return;
+            sel.value = btn.dataset.lang;
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+            syncLangTabs();
+        });
+        document.addEventListener('aniimax-language-change', syncLangTabs);
         document.getElementById('helpToggle')?.addEventListener('click', () => window.showHelp());
         document.getElementById('mathToggle')?.addEventListener('click', () => window.showMath());
         document.getElementById('facilitiesToggle')?.addEventListener('click', () => window.showFacilities?.());
-        document.querySelectorAll('dialog.modal-dialog, dialog#confirm-clear-dialog, dialog#confirm-custom-buildings-dialog, dialog#roster-swap-dialog').forEach(dialog => {
-            dialog.addEventListener('click', event => {
-                if (event.target === dialog || event.target.closest('[data-close-dialog]')) dialog.close();
-            });
+        document.addEventListener('click', event => {
+            const closeBtn = event.target.closest('[data-close-dialog]');
+            if (closeBtn) {
+                const dialog = closeBtn.closest('dialog');
+                if (dialog?.open) dialog.close();
+                return;
+            }
+            if (event.target instanceof HTMLDialogElement && event.target.open) {
+                if (event.target.id === 'ms-backpack-dialog') {
+                    const tt = document.getElementById('ms-modal-tooltip');
+                    if (tt) tt.hidden = true;
+                }
+                event.target.close();
+            }
         });
     </script>
     <svg class="roster-svg-defs" width="0" height="0" aria-hidden="true">
@@ -826,6 +723,259 @@
             </linearGradient>
         </defs>
     </svg>
-    <script type="module" src="app.js?v=ux-refresh-3"></script>
+    <div class="item-tooltip" id="ms-main-tooltip" hidden></div>
+
+    <!-- Settings Modals (5 sections) -->
+    <dialog id="modal-team" class="settings-dialog" aria-labelledby="modal-team-title">
+        <div class="dlg-head">
+            <div class="dlg-head-left">
+                <h2 class="dlg-title" id="modal-team-title">Team</h2>
+                <div class="tabs compact planner-team-options" role="radiogroup" aria-labelledby="modal-team-title" aria-describedby="aniimo-setup-hint">
+                    <label><input type="radio" name="aniimo-setup" id="aniimo-custom" value="custom"> My Aniimo</label>
+                    <label><input type="radio" name="aniimo-setup" id="aniimo-best" value="best" checked> Any Aniimo</label>
+                </div>
+            </div>
+            <button type="button" class="roster-x" data-close-dialog aria-label="Close">✕</button>
+        </div>
+        <div class="dlg-body">
+            <div id="planner-edit-team" class="planner-editor-panel">
+                <div class="planner-team-settings">
+                    <div class="aniimo-setup-panel" id="aniimo-setup-panel">
+                        <p class="hint small" id="aniimo-setup-hint"></p>
+                        <div class="ability-level-settings" id="ability-level-settings">
+                            <label class="planner-checkbox best-personalities-toggle"><input type="checkbox" id="aniimo-best-personalities" checked><span>Use best personalities</span></label>
+                            <div class="ability-levels-head">
+                                <span class="ability-levels-title">Ability levels</span>
+                                <div class="ability-level-presets" id="ability-level-presets" role="group" aria-label="Set all ability levels">
+                                    <button type="button" data-ability-preset="1">1</button>
+                                    <button type="button" data-ability-preset="2">2</button>
+                                    <button type="button" data-ability-preset="3">3</button>
+                                    <button type="button" data-ability-preset="max">Max</button>
+                                </div>
+                            </div>
+                            <div class="ability-levels" id="ability-levels"></div>
+                        </div>
+                        <details id="roster-config" class="explain roster-config" open hidden>
+                            <summary>My Aniimo <span id="roster-config-count"></span></summary>
+                            <div class="roster-editor" id="roster-editor"></div>
+                        </details>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+    </dialog>
+
+    <dialog id="modal-season" class="settings-dialog" aria-labelledby="modal-season-title">
+        <div class="dlg-head">
+            <h2 class="dlg-title" id="modal-season-title">Season</h2>
+            <button type="button" class="roster-x" data-close-dialog aria-label="Close">✕</button>
+        </div>
+        <div class="dlg-body">
+            <div id="planner-edit-season" class="planner-editor-panel">
+                <div class="season planner-season" id="season-section">
+                    <div class="tabs compact" id="season-mode-tabs" role="group" aria-label="Active event" style="margin-bottom:0.65rem;"></div>
+                    <label class="priority-switch season-switch" hidden>
+                        <input type="checkbox" role="switch" id="season-on">
+                        <span class="switch-track" aria-hidden="true"></span>
+                        <span class="season-title" id="season-title">Seasonal event</span>
+                    </label>
+                    <div id="season-config" class="season-sections" hidden>
+                        <div class="input-field" id="season-event-row" hidden>
+                            <label for="season-event">Event</label>
+                            <select id="season-event"></select>
+                        </div>
+                        <div class="dlg-section">
+                            <div class="ux-row">
+                                <label class="ux-field-lbl" for="season-currency-per-day" id="season-currency-label"></label>
+                                <input type="number" class="s-num-input" id="season-currency-per-day" min="0" placeholder="No limit">
+                            </div>
+                        </div>
+                        <div class="dlg-section" id="season-crop-minimums" hidden>
+                            <p class="dlg-sec-title">Minimum plots</p>
+                            <div class="dlg-grid-2" id="season-crop-minimum-fields"></div>
+                        </div>
+                        <div class="dlg-section">
+                            <p class="dlg-sec-title">Recipe notes</p>
+                            <div class="season-notes-grid" id="season-notes"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+    </dialog>
+
+    <dialog id="modal-stock" class="settings-dialog" aria-labelledby="modal-stock-title">
+        <div class="dlg-head">
+            <h2 class="dlg-title" id="modal-stock-title">Stock &amp; income</h2>
+            <button type="button" class="roster-x" data-close-dialog aria-label="Close">✕</button>
+        </div>
+        <div class="dlg-body">
+            <div id="planner-edit-stock" class="planner-editor-panel stock-sections">
+                <div class="dlg-section">
+                    <label class="ux-row" style="cursor:pointer;">
+                        <span class="coin-label"><img src="./home-coin.webp" alt=""><span>Coins</span></span>
+                        <input type="number" class="s-num-input" id="ms-coins-have" min="0" value="0">
+                    </label>
+                    <label class="ux-dashed ux-row" style="cursor:pointer;">
+                        <span class="coin-label"><img src="./home-coin.webp" alt=""><span>Daily coin expenses</span></span>
+                        <input type="number" class="s-num-input" id="ms-coins-expense" min="0" value="0">
+                    </label>
+                </div>
+                <div id="planner-edit-quests" class="dlg-section">
+                    <p class="dlg-sec-title">Quest resources <span id="quest-income-summary" class="hint small" style="text-transform:none;font-weight:400;"></span></p>
+                    <div class="dlg-grid-2">
+                        <label class="quest-item" for="quest-wood_block">
+                            <span class="core-item-head"><span class="pill-sprite" style="background-position:-252px -252px;" aria-hidden="true"></span><span>Wood Blocks / day</span></span>
+                            <input id="quest-wood_block" class="s-num-input" type="number" min="0" max="1000000000" value="0" step="1" inputmode="numeric">
+                        </label>
+                        <label class="quest-item" for="quest-mineral_sand">
+                            <span class="core-item-head"><span class="pill-sprite" style="background-position:-198px -126px;" aria-hidden="true"></span><span>Mineral Sand / day</span></span>
+                            <input id="quest-mineral_sand" class="s-num-input" type="number" min="0" max="1000000000" value="0" step="1" inputmode="numeric">
+                        </label>
+                    </div>
+                </div>
+                <div class="dlg-section">
+                    <div class="s-section-head">
+                        <p class="dlg-sec-title">Resource stock</p>
+                        <button type="button" class="icon-clear-btn" id="ms-clear-stock" hidden aria-label="Clear stock" title="Clear stock">
+                            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M12.5 4.5l-.6 8.5a1 1 0 0 1-1 .9H5.1a1 1 0 0 1-1-.9l-.6-8.5"/>
+                            </svg>
+                        </button>
+                    </div>
+                    <div id="ms-inv-categories"></div>
+                </div>
+            </div>
+        </div>
+
+    </dialog>
+
+    <dialog id="modal-buildings" class="settings-dialog" aria-labelledby="modal-buildings-title">
+        <div class="dlg-head">
+            <h2 class="dlg-title" id="modal-buildings-title">Buildings &amp; modules</h2>
+            <button type="button" class="roster-x" data-close-dialog aria-label="Close">✕</button>
+        </div>
+        <div class="dlg-body">
+            <div class="season" id="electricity-section" style="margin-bottom:0.35rem;">
+                <label class="planner-checkbox"><input type="checkbox" id="electricity-on" checked><span>E-mode</span></label>
+                <p class="hint small" id="electricity-short-hint">Power workshops with Generators and Poles instead of workers.</p>
+                <p class="hint small" id="electricity-best-minimum-note" hidden>Any Aniimo compares E-mode with normal production and counts the Lightning Aniimo needed to run the generators.</p>
+            </div>
+            <section aria-labelledby="building-setup-heading" class="planner-building-settings">
+                <h3 id="building-setup-heading">Buildings</h3>
+                <p class="hint small" id="building-setup-note">Uses all buildings and upgrades available at your RV level.</p>
+                <details class="explain" id="custom-buildings" open>
+                    <summary>Edit building counts and modules</summary>
+                    <button type="button" class="skip-add-btn" id="reset-buildings" hidden>Use RV defaults</button>
+                    <div id="advanced-config">
+                        <h4>Item Upgrade Modules</h4>
+                        <p class="hint">Set the level for each upgrade module you have unlocked (0 = not unlocked).</p>
+                        <div class="modules-grid">
+                            <div class="module-card">
+                                <h5>Ecological Module <button type="button" class="info-icon" data-tip="Ecological Module" data-tip-detail="Lv.1: Quick Wheat&#10;Lv.2: Quick Bamboo&#10;Lv.3: Quick Potato&#10;Lv.4: Quick Lemon&#10;Lv.5: Quick Rice&#10;Lv.6: Quick Maple Syrup&#10;Lv.7: Quick Strawberry&#10;Lv.8: Quick Coconut&#10;Lv.9: Quick Agave" aria-label="Ecological Module unlocks">?</button></h5>
+                                <div class="input-field">
+                                    <label for="ecological-module-level">Level</label>
+                                    <input type="number" id="ecological-module-level" value="0" min="0" max="10">
+                                </div>
+                            </div>
+                            <div class="module-card">
+                                <h5>Kitchen Module <button type="button" class="info-icon" data-tip="Kitchen Module" data-tip-detail="Lv.2: Premium Bread&#10;Lv.3: Premium Potato Soup&#10;Lv.4: Premium Sweet Rice Wine&#10;Lv.5: Premium Salted Lemon&#10;Lv.6: Premium Jello&#10;Lv.7: Premium Berry Chocolate Coconut Pudding" aria-label="Kitchen Module unlocks">?</button></h5>
+                                <div class="input-field">
+                                    <label for="kitchen-module-level">Level</label>
+                                    <input type="number" id="kitchen-module-level" value="0" min="0" max="10">
+                                </div>
+                            </div>
+                            <div class="module-card">
+                                <h5>Resource Detector <button type="button" class="info-icon" data-tip="Resource Detector" data-tip-detail="Lv.1: Quick Well Water&#10;Lv.2: Quick Sea Salt&#10;Lv.3: Quick Aromathyst&#10;Lv.4: Quick Fresh Water&#10;Lv.5: Quick Wool&#10;Lv.6: Quick Deep Rock Spring Water&#10;Lv.7: Quick Natural Mineral Spring Water&#10;Lv.8: Quick Scales&#10;Lv.9: Quick Pearl&#10;Lv.10: Quick Snowmelt Cold Spring" aria-label="Resource Detector unlocks">?</button></h5>
+                                <div class="input-field">
+                                    <label for="resource-detector-level">Level</label>
+                                    <input type="number" id="resource-detector-level" value="0" min="0" max="10">
+                                </div>
+                            </div>
+                            <div class="module-card">
+                                <h5>Crafting Module <button type="button" class="info-icon" data-tip="Crafting Module" data-tip-detail="Lv.1: Premium River-Washed Stones&#10;Lv.2: Premium Rose Freshener&#10;Lv.3: Advanced Lemon Incense&#10;Lv.4: Advanced Wind Chime&#10;Lv.5: Premium Soap&#10;Lv.6: Advanced Gemstone Dust&#10;Lv.7: Premium Mixed Perfume&#10;Lv.8: Premium Quicksilver Springstone" aria-label="Crafting Module unlocks">?</button></h5>
+                                <div class="input-field">
+                                    <label for="crafting-module-level">Level</label>
+                                    <input type="number" id="crafting-module-level" value="0" min="0" max="10">
+                                </div>
+                            </div>
+                        </div>
+
+                        <div id="advanced-facility-settings" style="margin-top:0.85rem;">
+                            <h4>Facilities</h4>
+                            <div class="input-field facility-search">
+                                <label for="facility-search">Find a facility</label>
+                                <input id="facility-search" type="search" placeholder="Search by building name" autocomplete="off">
+                            </div>
+                            <p id="facility-search-empty" class="hint small" hidden>No matching facilities.</p>
+                            <div class="facilities-container" id="facilities-grid"></div>
+                        </div>
+                    </div>
+                </details>
+            </section>
+        </div>
+
+    </dialog>
+
+    <dialog id="modal-recipes" class="settings-dialog" aria-labelledby="modal-recipes-title">
+        <div class="dlg-head">
+            <h2 class="dlg-title" id="modal-recipes-title">Recipes</h2>
+            <button type="button" class="roster-x" data-close-dialog aria-label="Close">✕</button>
+        </div>
+        <div class="dlg-body">
+            <div id="planner-edit-recipes" class="planner-editor-panel">
+                <section class="recipes-section" id="recipes-section" aria-label="Recipes">
+                    <p class="assume-title">Special recipes</p>
+                    <p class="hint small">These take a rare currency to unlock. Plans only use the ones you tick.</p>
+                    <div class="special-grid" id="special-grid"></div>
+                    <p class="assume-title">Recipes to skip</p>
+                    <p class="hint small">Plans won't use these, e.g. recipes behind unlocks you don't have yet. You can also skip a recipe from its production card.</p>
+                    <div class="skip-add">
+                        <input type="text" id="skip-input" list="skip-options" placeholder="Search recipes" autocomplete="off" aria-label="Recipe to skip">
+                        <button type="button" id="skip-add-btn" class="skip-add-btn">Skip</button>
+                    </div>
+                    <datalist id="skip-options"></datalist>
+                    <div class="skip-chips" id="skip-chips"></div>
+                </section>
+                <div style="margin-top:0.75rem;padding-top:0.75rem;border-top:1px solid var(--border);">
+                    <label class="planner-checkbox"><input type="checkbox" id="crop-variety"><span>Crop and Tree Variety</span></label>
+                    <p id="crop-variety-config" class="hint small" hidden>Grow as many different resources as possible at each owned Farmland and Woodland level, then apply your priorities. An active season gets space for its crops first.</p>
+                </div>
+            </div>
+        </div>
+
+    </dialog>
+
+    <dialog class="backpack-modal" id="ms-backpack-dialog">
+        <div class="modal-head">
+            <h3>Add to stock</h3>
+            <button type="button" class="toggle-button small" id="ms-bp-close" aria-label="Close">✕</button>
+        </div>
+        <input type="search" class="s-input" id="ms-bp-search" placeholder="Search items (wood, salt, wheat)..." autocomplete="off">
+        <div class="bp-cats" id="ms-bp-cats"></div>
+        <div class="bp-scroll" id="ms-bp-scroll"></div>
+        <div class="item-tooltip" id="ms-modal-tooltip" hidden></div>
+    </dialog>
+
+    <dialog class="confirm-dialog" id="ms-clear-confirm-dialog">
+        <h3>Clear all stock?</h3>
+        <p>All added items will be removed from your stock list.</p>
+        <div class="confirm-actions">
+            <button type="button" class="confirm-btn" id="ms-clear-cancel">Cancel</button>
+            <button type="button" class="confirm-btn danger" id="ms-clear-confirm">Clear</button>
+        </div>
+    </dialog>
+
+    <dialog class="settings-dialog" id="climate-guide-dialog" aria-labelledby="climate-guide-title">
+        <div class="dlg-head">
+            <h2 class="dlg-title" id="climate-guide-title"></h2>
+            <button type="button" class="roster-x" data-close-dialog aria-label="Close">✕</button>
+        </div>
+        <div class="dlg-body" id="climate-guide-body"></div>
+    </dialog>
+
+    <script type="module" src="app.js?v=multi-stage-58"></script>
 </body>
 </html>

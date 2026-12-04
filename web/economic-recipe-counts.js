@@ -28,9 +28,8 @@ function dispatchShares(parsed,recipes,original,mapped) {
 // The best LP value for each proposed worker pool is an upper bound on its
 // use even when routes, measured dispatch or crop jobs change. Reuse one
 // simplex basis while pricing all pools. A timeout simply drops that row.
-function workerPoolBounds(highs, problem, pools) {
+function pricePoolsOnLp(highs, lp, pools) {
     if (!pools.length) return;
-    const lp = problem.lp.replace(/\nGeneral\n[\s\S]*?\nEnd/,'\nEnd');
     const model = highs.createModel({format:'lp',data:lp});
     try {
         const count = model.getDimensions().numCols;
@@ -54,10 +53,54 @@ function workerPoolBounds(highs, problem, pools) {
     }
 }
 
+function workerPoolBounds(highs, problem, pools, parsed = null) {
+    if (!pools.length) return;
+    const ranges = problem.stage_var_ranges;
+    if (ranges?.length > 1 && parsed) {
+        const byStage = new Map();
+        const globalPools = [];
+        for (const pool of pools) {
+            const k = pool.stageIdx ?? -1;
+            if (k >= 0 && k < ranges.length) {
+                if (!byStage.has(k)) byStage.set(k, []);
+                byStage.get(k).push(pool);
+            } else {
+                globalPools.push(pool);
+            }
+        }
+        for (const [k, sPools] of byStage) {
+            const [lo, hi] = ranges[k];
+            const rLines = [];
+            for (let r = 0; r < parsed.rows.length; r++) {
+                const {coefficients, lo: rLo, hi: rHi} = parsed.rows[r];
+                if (!coefficients.length || !coefficients.every(([v]) => v >= lo && v < hi)) continue;
+                const lhs = coefficients.map(([v, c]) => `${c < 0 ? '-' : '+'} ${Math.abs(c)} x${v}`).join(' ');
+                if (rLo === rHi && Number.isFinite(rLo)) rLines.push(` c${rLines.length}: ${lhs} = ${rLo}`);
+                else {
+                    if (Number.isFinite(rLo)) rLines.push(` c${rLines.length}: ${lhs} >= ${rLo}`);
+                    if (Number.isFinite(rHi)) rLines.push(` c${rLines.length}: ${lhs} <= ${rHi}`);
+                }
+            }
+            const bLines = [];
+            for (let v = lo; v < hi; v++) {
+                const [vLo, vHi] = parsed.bounds[v];
+                bLines.push(Number.isFinite(vHi) ? ` ${vLo} <= x${v} <= ${vHi}` : ` x${v} >= ${vLo}`);
+            }
+            const sLp = `Maximize\n obj: 0 x${lo}\nSubject To\n${rLines.join('\n')}\nBounds\n${bLines.join('\n')}\nEnd\n`;
+            pricePoolsOnLp(highs, sLp, sPools);
+        }
+        if (globalPools.length) {
+            pricePoolsOnLp(highs, problem.lp.replace(/\nGeneral\n[\s\S]*?\nEnd/,'\nEnd'), globalPools);
+        }
+        return;
+    }
+    pricePoolsOnLp(highs, problem.lp.replace(/\nGeneral\n[\s\S]*?\nEnd/,'\nEnd'), pools);
+}
+
 // Solve the smaller material-balance and physical-capacity problem before
 // choosing the individual workers. A pattern is only a proposal for the full
 // planner, which still chooses staffing, routes and ingredient availability.
-export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5}={}) {
+export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5,maxNodes=256,multiStageTight=false,lastStageOnly=false,lastStagesCount=null,allowContinuousWorkshops=false,mipHeuristicEffort=null,mipRelGap=0.0001,incomeTarget=null}={}) {
     if (!(timeLimit>0) || !problem.production_only || !problem.recipe_options?.length ||
         !Array.isArray(problem.integer_groups) || problem.variables!==problem.variable_keys?.length) return null;
     const parsed = parseLinearLp(problem.lp,problem.variables);
@@ -66,7 +109,7 @@ export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5}={}) {
     const groups = new Map(), index = new Map(problem.variable_keys.map((key,i)=>[key,i]));
     const capacities = new Map(problem.integer_groups.map(([name,,capacity])=>[name,capacity]));
     const pooledSites = new Map((problem.recipe_variables || []).filter(([v])=>
-        parsed.integers[v] && problem.variable_keys[v].startsWith('continuous_site:')));
+        parsed.integers[v] && /^(?:s\d+:)?continuous_site:/.test(problem.variable_keys[v])));
     for (const [v,name] of pooledSites) {
         if (!capacities.has(name)) capacities.set(name,parsed.bounds[v][1]);
     }
@@ -74,8 +117,8 @@ export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5}={}) {
     const cycles = new Map();
     for (const {hi,coefficients} of parsed.rows) {
         if (hi>0 || coefficients.length!==2) continue;
-        const rate = coefficients.find(([v,c])=>c>0 && problem.variable_keys[v].startsWith('rate:'));
-        const site = coefficients.find(([v,c])=>c<0 && problem.variable_keys[v].startsWith('units:'));
+        const rate = coefficients.find(([v,c])=>c>0 && /^(?:s\d+:)?rate:/.test(problem.variable_keys[v]));
+        const site = coefficients.find(([v,c])=>c<0 && /^(?:s\d+:)?units:/.test(problem.variable_keys[v]));
         if (rate && site) cycles.set(rate[0],[site[0],rate[1]/-site[1]]);
     }
     const members = input?.roster?.members;
@@ -86,20 +129,23 @@ export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5}={}) {
         bounds.set(column,limits);
     }
     for (const [rate,name,facility,source,electric,seconds] of problem.recipe_options) {
-        const variant = problem.variable_keys[rate].slice(5);
-        const site = index.get('units:'+variant);
+        const rawKey = problem.variable_keys[rate];
+        const stagePrefix = rawKey.match(/^s\d+:/)?.[0] || '';
+        const variant = rawKey.slice(stagePrefix.length + 5);
+        const site = index.get(`${stagePrefix}units:${variant}`);
         const capacity = cycles.get(rate);
         const whole = !!parsed.integers[site];
-        if (site==null || (!whole && !pooledRecipes.has(name)) || !capacities.has(name) || !(seconds>0)
+        const isContinuousWorkshop = allowContinuousWorkshops && (facility === 'Woodworking Bench' || facility === 'Chimney Kiln');
+        if (site==null || (!whole && !pooledRecipes.has(name) && !isContinuousWorkshop) || (!capacities.has(name) && !isContinuousWorkshop) || !(seconds>0)
             || !capacity || capacity[0]!==site || capacity[1]<seconds) return null;
         // Harvest workers with different speeds must share the available roster.
         // The grouped processor can choose its fastest worker in this search.
-        const crew = source && members ? variant.match(/__byowned:(\d+)#/) : null;
-        const key = JSON.stringify([name,facility,electric,variant.includes('__uncovered'),source&&members?seconds:0,whole]);
+        const crew = (multiStageTight || source) && members ? variant.match(/__byowned:(\d+)#/) : null;
+        const key = JSON.stringify([stagePrefix,name,facility,electric,variant.includes('__uncovered'),source&&members?seconds:0,whole]);
         let group = groups.get(key);
         if (!group) {
             const id = groups.size;
-            group = {name,facility,seconds,source,whole,workers:new Set(),limited:true,rate:'r'+id,site:'n'+id};
+            group = {stage:stagePrefix,name,facility,seconds,source,whole,workers:new Set(),limited:true,rate:'r'+id,site:'n'+id};
             groups.set(key,group);
         }
         group.seconds = Math.min(seconds,group.seconds);
@@ -108,8 +154,12 @@ export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5}={}) {
         assign(rate,group.rate,[0,Infinity]);
         assign(site,group.site,[0,Infinity]);
     }
+    const activeCols = new Map();
     for (const [v,key] of problem.variable_keys.entries()) {
-        if (pooledSites.has(v)||/^(sold:|pace#|generators#|crop_variety#)/.test(key)) assign(v,'s'+v,parsed.bounds[v]);
+        if (pooledSites.has(v)||/^(?:(?:s\d+:)?(?:sold:|pace#|generators#|crop_variety#|active:)|inv\d+:|coin_inv\d+|proc_days)/.test(key)) {
+            assign(v,'s'+v,parsed.bounds[v]);
+            if (parsed.integers[v] && /^(?:s\d+:)?active:/.test(key)) activeCols.set('s'+v,key);
+        }
     }
     const rows = new Set(), objective = new Map();
     function addRow(terms,sense,rhs) {
@@ -156,7 +206,7 @@ export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5}={}) {
             addRow(terms,sense,rhs);
         }
     }
-    for (const g of groups.values()) bounds.set(g.site,[0,Math.max(capacities.get(g.name),siteLimits.get(g.site))]);
+    for (const g of groups.values()) bounds.set(g.site,[0,Math.max(capacities.get(g.name) ?? 0,siteLimits.get(g.site))]);
     for (const sites of requiredRecipeSites(problem,parsed)) {
         if (sites.every(v=>mapped.has(v))) addRow([...new Set(sites.map(v=>mapped.get(v)))].map(id=>[id,1]),'>=',1);
     }
@@ -167,20 +217,33 @@ export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5}={}) {
         for (const rate of original.get(g.rate)) g.seconds += (shares.get(rate)||0)*(cycles.get(rate)[1]-fastest);
     }
     const pools = [];
-    const workerSets = new Set(recipes.filter(g=>g.limited).map(g=>[...g.workers].sort((a,b)=>a-b).join(',')));
+    const workerSets = new Set(recipes.filter(g=>g.limited).map(g=>`${g.stage||''}|${[...g.workers].sort((a,b)=>a-b).join(',')}`));
     for (const pool of workerSets) {
-        const workers = new Set(pool.split(',').map(Number));
-        const eligible = recipes.filter(g=>g.limited && [...g.workers].every(id=>workers.has(id)));
+        const [st, wStr] = pool.split('|');
+        const stageIdx = st ? Number(st.slice(1, -1)) : -1;
+        const workers = new Set(wStr.split(',').map(Number));
+        const eligible = recipes.filter(g=>g.limited && (g.stage||'')===st && [...g.workers].every(id=>workers.has(id)));
         const columns = eligible.map(g=>input.roster.residents?.includes(g.facility) ? [g.site,1] : [g.rate,g.seconds]);
-        pools.push({columns,terms:columns.flatMap(([column,c])=>original.get(column).map(v=>[v,c]))});
+        pools.push({stageIdx,columns,terms:columns.flatMap(([column,c])=>original.get(column).map(v=>[v,c]))});
+    }
+    if (multiStageTight) {
+        const stagesSeen = new Set(recipes.filter(g=>g.limited).map(g=>g.stage||''));
+        for (const st of stagesSeen) {
+            const eligible = recipes.filter(g=>g.limited && (g.stage||'')===st);
+            if (!eligible.length) continue;
+            const stageIdx = st ? Number(st.slice(1, -1)) : -1;
+            const columns = eligible.map(g=>input.roster.residents?.includes(g.facility) ? [g.site,1] : [g.rate,g.seconds]);
+            pools.push({stageIdx,columns,terms:columns.flatMap(([column,c])=>original.get(column).map(v=>[v,c]))});
+        }
     }
     for (const g of recipes.filter(g=>g.source && !g.whole)) {
         // A dispatch rule can assign the fast harvest to just one of several
         // otherwise interchangeable workers. Price that recipe's actual
         // worker-days on its own as well as the shared capacity of its pool.
-        pools.push({columns:[[g.rate,g.seconds]],terms:original.get(g.rate).map(v=>[v,g.seconds])});
+        const stageIdx = g.stage ? Number(g.stage.slice(1, -1)) : -1;
+        pools.push({stageIdx,columns:[[g.rate,g.seconds]],terms:original.get(g.rate).map(v=>[v,g.seconds])});
     }
-    workerPoolBounds(highs,problem,excess ? [...pools,excess] : pools);
+    workerPoolBounds(highs,problem,excess ? [...pools,excess] : pools,parsed);
     if (excess && !Number.isFinite(excess.upper)) return null;
     for (const pool of pools) if (Number.isFinite(pool.upper)) addRow(pool.columns,'<=',pool.upper);
     for (const g of recipes) addRow([[g.rate,g.seconds],[g.site,-1]],'<=',0);
@@ -205,14 +268,37 @@ export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5}={}) {
         }
         totals.set(total,name);
     }
+    let generalKeys = [...totals.keys()];
+    const keepStages = lastStagesCount > 0 ? lastStagesCount : (lastStageOnly ? 1 : 0);
+    if (keepStages > 0) {
+        let maxStage = -1;
+        for (const name of totals.values()) {
+            const m = /^s(\d+):/.exec(name);
+            if (m) maxStage = Math.max(maxStage, Number(m[1]));
+        }
+        if (maxStage >= 0) {
+            const filtered = generalKeys.filter(v => {
+                const m = /^s(\d+):/.exec(totals.get(v) || '');
+                return m && Number(m[1]) > maxStage - keepStages;
+            });
+            if (filtered.length) generalKeys = filtered;
+            for (const [col, key] of activeCols) {
+                const m = /^s(\d+):/.exec(key);
+                if (m && Number(m[1]) > maxStage - keepStages) generalKeys.push(col);
+            }
+        }
+    } else {
+        for (const col of activeCols.keys()) generalKeys.push(col);
+    }
     const lp = ['Maximize',' obj: '+expression(objective),'Subject To',
         ...[...rows].map((s,i)=>` c${i}: ${s}`),'Bounds',
         ...[...bounds].map(([v,[lo,hi]])=>Number.isFinite(hi) ? ` ${lo} <= ${v} <= ${hi}` : ` ${v} >= ${lo}`),
-        'General',...[...totals.keys()].map(v=>' '+v),'End'].join('\n');
+        'General',...generalKeys.map(v=>' '+v),'End'].join('\n');
     const model = highs.createModel({format:'lp',data:lp});
     try {
         // The compact model can cheaply compare hundreds of building-count patterns.
-        model.options.set({mip_max_nodes:256,mip_rel_gap:.0001});
+        const effort = mipHeuristicEffort != null ? mipHeuristicEffort : (lastStageOnly ? 0 : null);
+        model.options.set({mip_max_nodes:maxNodes,mip_rel_gap:mipRelGap,...(effort != null ? {mip_heuristic_effort:effort} : {})});
         model.run();
         if (model.getModelStatus()===highs.constants.modelStatus.infeasible) {
             return Object.assign(new Map(),{infeasible:true});
@@ -241,9 +327,13 @@ export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5}={}) {
         // row and every missing row is dropped. Only the resulting dual bound
         // can certify income. Its primal solution supplies site hints.
         const dual = model.info.get('mip_dual_bound');
+        const objVal = model.getObjectiveValue();
+        if (Number.isFinite(objVal))
+            selected.objective = objVal + (excess?.upper || 0) * scale;
         if (Number.isFinite(dual) && dual<1e25)
-            selected.upper = Math.max(dual,model.getObjectiveValue())+(excess?.upper || 0)*scale+1e-7;
-        return selected.size ? selected : null;
+            selected.upper = Math.max(dual,objVal)+(excess?.upper || 0)*scale+1e-7;
+        selected.proven = model.getModelStatus() === highs.constants.modelStatus.optimal;
+        return (selected.size || Number.isFinite(selected.upper)) ? selected : null;
     } finally {
         model.dispose();
     }

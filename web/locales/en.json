@@ -209,7 +209,8 @@
   "Plots",
   "Plantings/Plot",
   "Total Seeds",
-  "aniimax v",
+  "aniimax-next v",
+  "fork of",
   "Unofficial fan-made tool. Not affiliated with or endorsed by the makers of Aniimo.",
   "Your inputs are saved in your browser and never sent anywhere.",
   "Facility Recipes",
@@ -1314,5 +1315,12 @@
   "Consider adding Delivery support from Unassigned",
   "Consider adding {n} courier(s) for delivery peaks.",
   "Beyond the RV limit: +{n} courier(s) needed for delivery peaks.",
-  "rest Max"
+  "rest Max",
+  "Switches",
+  "Workshop switches",
+  "Switch after {d}d {h}h",
+  "Switch after {d}d",
+  "Switch after {h}h",
+  "Daily switch after {h}h",
+  "Top earner"
 ]

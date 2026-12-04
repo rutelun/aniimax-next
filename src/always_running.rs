@@ -322,10 +322,9 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
                 minimum
             })
         };
-        if relax_reasons && max > 4.0 {
-            // For high-cardinality sites (e.g. Farmland/Woodland crops) during
-            // relaxed economic bound proofs, use the valid linear McCormick
-            // envelope instead of 4-5 binary expansion bits per recipe.
+        if relax_reasons {
+            // During relaxed economic bound / draft / Lagrangian passes, use the valid linear
+            // McCormick envelope instead of binary expansion bits per recipe.
             let mut lower = load.clone();
             lower.extend([(units,-1.0),(minimum,-max)]);
             model.constrain(lower,ComparisonOp::Ge,-max);

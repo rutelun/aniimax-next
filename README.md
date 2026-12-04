@@ -1,6 +1,8 @@
-# Aniimax
+# aniimax-next
 
 A command-line tool, Rust library, and **web application** for optimizing production paths in Aniimo Homeland. Calculate the fastest way to produce your target amount of Homeland currency, and see what every facility you own should be doing at once.
+
+> Fork of [ae-bii/aniimax](https://github.com/ae-bii/aniimax) focused on faster solver performance, parallel Web Workers, and refined layout/roster/climate optimization.
 
 Updated for the full release, with a joint LP-based facility-allocation engine for the web app (the CLI uses a simpler greedy approach; see [How the Optimization Works](#how-the-optimization-works) for the difference). Game data is being re-verified against the release facility by facility; facilities whose data hasn't been confirmed yet are left out until it is, so the calculator never recommends numbers from an older version of the game.
 
@@ -8,7 +10,7 @@ Updated for the full release, with a joint LP-based facility-allocation engine f
 
 ## Try It Online
 
-**[Launch Aniimax Web App](https://ae-bii.github.io/aniimax/)** - No installation required!
+**[Launch aniimax-next Web App](https://rutelun.github.io/aniimax-next/)** - No installation required!
 
 ## Features
 
@@ -50,8 +52,8 @@ Opportunities explain newly reachable recipe chains, additional building capacit
 ### Building from Source
 
 ```bash
-git clone https://github.com/ae-bii/aniimax.git
-cd aniimax
+git clone https://github.com/rutelun/aniimax-next.git
+cd aniimax-next
 cargo build --release
 ```
 
@@ -155,7 +157,7 @@ Options:
   -V, --version                      Print version
 ```
 
-> **CLI coverage:** the CLI exposes the 10 facilities listed above; any facility without a flag counts as not owned. The CLI also doesn't model environment coverage, so it can recommend a crop that needs a Heat Furnace, Cooling Unit or Sunlamp you don't own. For full coverage, use the [web app](https://ae-bii.github.io/aniimax/) instead.
+> **CLI coverage:** the CLI exposes the 10 facilities listed above; any facility without a flag counts as not owned. The CLI also doesn't model environment coverage, so it can recommend a crop that needs a Heat Furnace, Cooling Unit or Sunlamp you don't own. For full coverage, use the [web app](https://rutelun.github.io/aniimax-next/) instead.
 
 ## Example Output
 

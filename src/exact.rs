@@ -231,6 +231,12 @@ pub struct LevelUp {
     pub cost: Vec<(String, f64)>,
     #[serde(default)]
     pub stock: Vec<(String, f64)>,
+    #[serde(default)]
+    pub future_stock: Vec<(String, f64)>,
+    #[serde(default)]
+    pub no_sell_stock: bool,
+    #[serde(default)]
+    pub fixed_pace: Option<f64>,
 }
 
 impl LevelUp {
@@ -240,7 +246,8 @@ impl LevelUp {
 
     /// Whether the stock already covers the whole cost.
     pub fn ready(&self) -> bool {
-        self.cost.iter().all(|(name, amount)| Self::amount(&self.stock, name) >= *amount)
+        self.fixed_pace.is_none()
+            && self.cost.iter().all(|(name, amount)| Self::amount(&self.stock, name) >= *amount)
     }
 }
 
@@ -428,11 +435,17 @@ impl<'a> Model<'a> {
     /// Sell everything left by today's recipes and reservations, even when the current
     /// objective values another priority. Existing surplus inventory is available to use,
     /// but the shift need not sell it to account for today's output.
-    fn item_balance(&mut self, mut terms: Vec<(usize, f64)>, income: f64) {
+    fn item_balance(&mut self, mut terms: Vec<(usize, f64)>, income: f64, no_sell_stock: bool) {
         let Some(&(sold, _)) = terms.iter().find(|&&(v, _)| matches!(self.kinds[v], VarKind::Sold(_))) else {
             self.constrain(terms, ComparisonOp::Ge, -income);
             return;
         };
+        if no_sell_stock && terms.iter().any(|&(v, c)| matches!(self.kinds[v], VarKind::Pace) && c > 0.0) {
+            let sell_cap: Vec<_> = terms.iter().copied()
+                .filter(|&(v, c)| matches!(self.kinds[v], VarKind::Sold(_)) || (matches!(self.kinds[v], VarKind::Rate(_)) && c > 0.0))
+                .collect();
+            self.constrain(sell_cap, ComparisonOp::Ge, -income);
+        }
         let mut op = ComparisonOp::Eq;
         if let Some(stock) = terms.iter().position(|&(v, c)| matches!(self.kinds[v], VarKind::Pace) && c > 0.0) {
             self.constrain(terms.clone(), ComparisonOp::Ge, -income);
@@ -574,6 +587,7 @@ fn add_movement_work<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem, us
                 continue;
             }
             let mut demand = vec![(rate, -1.0)];
+            let mut projected = false;
             for member in 0..crew.members.len() {
                 let Some((seconds, visits)) = work_spec(recipe, crop.as_ref(), member, counts) else { continue };
                 if let Some(policy) = policy {
@@ -602,6 +616,26 @@ fn add_movement_work<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem, us
                     busy[member].push((allocation, seconds + mobile_travel));
                     continue;
                 }
+                if counts.relax_work_posts()
+                    && crop.is_none()
+                    && !takes_turns(recipe)
+                    && !counts.takes_turns(recipe)
+                    && seconds > 0.0
+                {
+                    // Exact Fourier-Motzkin projection for single-member by_worker recipes:
+                    // post = local * seconds, mobile = rate - local >= 0, and local * seconds <= rate * production_time <= unit.
+                    let ub = (counts.get_count(&recipe.facility).min(crew.members[member].count) as f64) / seconds;
+                    let local = model.add(0.0, (0.0, ub), false, VarKind::Extra);
+                    model.constrain(vec![(local, 1.0), (rate, -1.0)], ComparisonOp::Le, 0.0);
+                    anchored[member].push((local, seconds));
+                    busy[member].push((rate, seconds + mobile_travel));
+                    busy[member].push((local, -mobile_travel));
+                    model.tiebreak.push((local, 1e-9 * seconds));
+                    model.tiebreak.push((rate, 1e-8 * (seconds + mobile_travel)));
+                    model.tiebreak.push((local, -1e-8 * mobile_travel));
+                    projected = true;
+                    continue;
+                }
                 let key = (work_station(recipe), member);
                 let post = *posts.entry(key.clone()).or_insert_with(|| {
                     let post = model.add(0.0, (0.0, counts.get_count(&recipe.facility).min(crew.members[member].count) as f64), true,
@@ -625,7 +659,9 @@ fn add_movement_work<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem, us
                     }
                 }
             }
-            model.constrain(demand, ComparisonOp::Eq, 0.0);
+            if !projected {
+                model.constrain(demand, ComparisonOp::Eq, 0.0);
+            }
         }
     }
     for (post, mut terms) in local_work { terms.push((post, -1.0)); model.constrain(terms, ComparisonOp::Le, 0.0); }
@@ -792,6 +828,14 @@ fn add_fixed_sites<'a>(model: &mut Model<'a>, all: &HashMap<&str, &ProductionIte
     }
 }
 
+struct StageModel<'a> {
+    model: Model<'a>,
+    item_balances: BTreeMap<String, (Vec<(usize, f64)>, Option<Vec<(usize, f64)>>)>,
+    coin_terms: Vec<(usize, f64)>,
+    quest_income: BTreeMap<String, f64>,
+    expense_per_sec: f64,
+}
+
 fn build_model<'a>(
     items: &'a [ProductionItem],
     currency: &str,
@@ -799,6 +843,17 @@ fn build_model<'a>(
     module_levels: &ModuleLevels,
     goal: Goal,
 ) -> Model<'a> {
+    build_model_inner(items, currency, facility_counts, module_levels, goal, false).model
+}
+
+fn build_model_inner<'a>(
+    items: &'a [ProductionItem],
+    currency: &str,
+    facility_counts: &FacilityCounts,
+    module_levels: &ModuleLevels,
+    goal: Goal,
+    coupled: bool,
+) -> StageModel<'a> {
     let mut goal = goal;
     let mut material_work = None;
     let mut material_stock = None;
@@ -909,11 +964,19 @@ fn build_model<'a>(
 
     // Item balances: made >= used + sold.
     let mut balance: BTreeMap<&str, Vec<(usize, f64)>> = BTreeMap::new();
+    let mut made_only: BTreeMap<&str, Vec<(usize, f64)>> = BTreeMap::new();
     for &(recipe, rate) in &rate_of {
-        balance.entry(made_item(&recipe.name, &all)).or_default().push((rate, recipe.yield_amount as f64));
+        let out_item = made_item(&recipe.name, &all);
+        balance.entry(out_item).or_default().push((rate, recipe.yield_amount as f64));
+        if coupled {
+            made_only.entry(out_item).or_default().push((rate, recipe.yield_amount as f64));
+        }
         if let Some((resource, amount)) = &recipe.byproduct {
             if let Some(item) = byproduct_item(resource) {
                 balance.entry(item).or_default().push((rate, *amount as f64));
+                if coupled {
+                    made_only.entry(item).or_default().push((rate, *amount as f64));
+                }
             }
         }
         if let (Some(inputs), Some(amounts)) = (&recipe.raw_materials, &recipe.required_amount) {
@@ -922,21 +985,30 @@ fn build_model<'a>(
             }
         }
     }
+    if coupled {
+        for name in facility_counts.quest_income().keys() {
+            balance.entry(name.as_str()).or_default();
+        }
+    }
     let production_balance = balance.clone();
     // A floor naming a currency ("aniimo_exp", "aniipods") keeps a plan making that much of it
     // while it earns `currency`; those items need sell variables too, worth nothing here. So does
     // the season's points a level-up plan makes the most of while coins pay for the level-up.
     let mut floor_currencies: Vec<&str> = goal.floors().iter().map(|(name, _)| name.as_str()).collect();
-    if level_up_priority.is_some() { floor_currencies.push("coins"); }
+    if coupled || level_up_priority.is_some() || facility_counts.daily_coin_expense() > 0.0 {
+        floor_currencies.push("coins");
+    }
     if let Goal::MostWhileLevelingUp(_, _, target) = goal {
         floor_currencies.push(target);
     }
     let mut sold_of: Vec<(usize, &ProductionItem)> = Vec::new();
+    let mut sold_var_for: BTreeMap<&str, usize> = BTreeMap::new();
     for (&item_name, terms) in &mut balance {
         if let Some(&item) = all.get(item_name) {
             if item.earns(currency) > 0.0 || floor_currencies.iter().any(|&c| item.earns(c) > 0.0) {
                 let sold = model.add(item.earns(currency), (0.0, f64::INFINITY), false, VarKind::Sold(item.name.as_str()));
                 sold_of.push((sold, item));
+                sold_var_for.insert(item_name, sold);
                 terms.push((sold, -1.0));
             }
         }
@@ -944,31 +1016,45 @@ fn build_model<'a>(
     // Every variable added from here on earns nothing.
     model.earnings = model.objective.clone();
     // A level-up: stock and cost per unit of pace, in coins and in every item they name.
-    let level_up = match goal {
-        Goal::LevelUp(level_up) => Some((level_up, 0.0)),
-        // Slack of 0.01% (about 9 seconds a day): `pace` is another solve's maximum, and the pace
-        // terms are small enough that a tighter floor sits inside the solver's tolerances.
-        Goal::MostWhileLevelingUp(level_up, pace, _)
-        | Goal::EarnWhileLevelingUp(level_up, pace, _)
-        | Goal::StockUp(level_up, pace, ..) => Some((level_up, pace * (1.0 - 1e-4))),
-        _ => level_up_priority.map(|(level_up, minimum)| (level_up, minimum.unwrap_or(0.0) * (1.0 - 1e-4))),
+    let level_up = if coupled {
+        None
+    } else {
+        match goal {
+            Goal::LevelUp(level_up) => Some((level_up, 0.0)),
+            // Slack of 0.01% (about 9 seconds a day): `pace` is another solve's maximum, and the pace
+            // terms are small enough that a tighter floor sits inside the solver's tolerances.
+            Goal::MostWhileLevelingUp(level_up, pace, _)
+            | Goal::EarnWhileLevelingUp(level_up, pace, _)
+            | Goal::StockUp(level_up, pace, ..) => Some((level_up, pace * (1.0 - 1e-4))),
+            _ => level_up_priority.map(|(level_up, minimum)| (level_up, minimum.unwrap_or(0.0) * (1.0 - 1e-4))),
+        }
     };
-    if let Some((level_up, min_pace)) = level_up {
-        let pace = model.add(0.0, (min_pace.min(MAX_PACE), MAX_PACE), false, VarKind::Pace);
-        let per_pace = |name: &str| (LevelUp::amount(&level_up.stock, name) - LevelUp::amount(&level_up.cost, name)) / PACE_UNIT;
-        let coin_terms: Vec<(usize, f64)> = sold_of.iter()
+    let expense_per_sec = facility_counts.daily_coin_expense() / PACE_UNIT;
+    let coin_terms = || -> Vec<(usize, f64)> {
+        sold_of.iter()
             .filter_map(|&(v, item)| (item.earns("coins") > 0.0).then_some((v, item.earns("coins"))))
             .chain(rate_of.iter().filter_map(|&(recipe, v)| recipe.cost.filter(|&cost| cost > 0.0).map(|cost| (v, -cost))))
-            .collect();
+            .collect()
+    };
+    let coupled_coin_terms = if coupled { coin_terms() } else { Vec::new() };
+    if let Some((level_up, min_pace)) = level_up {
+        let pace_bounds = if let Some(fp) = level_up.fixed_pace {
+            (fp, fp)
+        } else {
+            (min_pace.min(MAX_PACE), MAX_PACE)
+        };
+        let pace = model.add(0.0, pace_bounds, false, VarKind::Pace);
+        let per_pace = |name: &str| (LevelUp::amount(&level_up.stock, name) - LevelUp::amount(&level_up.cost, name)) / PACE_UNIT;
+        let coin_terms = coin_terms();
         let mut earned = coin_terms.clone();
         earned.push((pace, per_pace("coins")));
-        model.constrain(earned, ComparisonOp::Ge, 0.0);
+        model.constrain(earned, ComparisonOp::Ge, expense_per_sec);
         if let Goal::StockUp(_, _, coins, _) = goal {
             // Slack of 0.1%: `coins` is another solve's maximum, and a tighter floor can leave no
             // whole-unit plan the independent re-check accepts (seen at RV 9 and 14).
             model.constrain(coin_terms, ComparisonOp::Ge, coins - 1e-3 * coins.abs());
         }
-        for (name, _) in level_up.cost.iter().chain(&level_up.stock) {
+        for (name, _) in level_up.cost.iter().chain(&level_up.stock).chain(&level_up.future_stock) {
             if name != "coins" {
                 balance.entry(name.as_str()).or_default();
             }
@@ -997,8 +1083,12 @@ fn build_model<'a>(
                 for (c, &earned) in model.objective.iter_mut().zip(&model.earnings) {
                     *c = earned * STOCK_UP_COIN_WEIGHT;
                 }
-                for (name, need) in &level_up.cost {
-                    if let Some(terms) = balance.get_mut(name.as_str()).filter(|_| *need > 0.0) {
+                let mut seen_extra = std::collections::HashSet::new();
+                for (name, need) in level_up.cost.iter().chain(&level_up.future_stock) {
+                    if *need <= 0.0 || !seen_extra.insert(name.as_str()) {
+                        continue;
+                    }
+                    if let Some(terms) = balance.get_mut(name.as_str()) {
                         // Per day, as a share of the cost: comparable across costs.
                         let extra = model.add(PACE_UNIT / need, (0.0, f64::INFINITY), false, VarKind::ExtraStock);
                         terms.push((extra, -1.0));
@@ -1011,9 +1101,11 @@ fn build_model<'a>(
             model.objective.fill(0.0);
             model.objective[pace] = 1.0;
         }
+    } else if !coupled && expense_per_sec > 0.0 {
+        model.constrain(coin_terms(), ComparisonOp::Ge, expense_per_sec);
     }
     let mut material_requirements = BTreeMap::new();
-    if let Some((level_up, _)) = material_stock.filter(|_| !matches!(goal, Goal::CropVariety { .. })) {
+    if let Some((level_up, _)) = material_stock.filter(|_| !coupled && !matches!(goal, Goal::CropVariety { .. })) {
         for (name, need) in &level_up.cost {
             let remaining = need - LevelUp::amount(&level_up.stock, name);
             if name != currency && remaining > 0.0 {
@@ -1026,15 +1118,28 @@ fn build_model<'a>(
     for name in facility_counts.quest_income().keys() {
         balance.entry(name.as_str()).or_default();
     }
+    let no_sell_stock = level_up.is_some_and(|(lu, _)| lu.no_sell_stock);
     let mut material_balances = Vec::new();
-    for (name, terms) in balance {
-        let income = facility_counts.quest_income().get(name).copied().unwrap_or(0.0);
-        if let Some(&remaining) = material_requirements.get(name) {
-            // Defer this balance until the material pace column exists, so sales are
-            // determined after reserving the upgrade's outstanding materials.
-            material_balances.push((terms, remaining, income));
-        } else {
-            model.item_balance(terms, income);
+    let mut coupled_item_balances = BTreeMap::new();
+    if coupled {
+        for (name, terms) in balance {
+            let sell_cap = sold_var_for.get(name).map(|&sold| {
+                let mut cap = made_only.remove(name).unwrap_or_default();
+                cap.push((sold, -1.0));
+                cap
+            });
+            coupled_item_balances.insert(name.to_string(), (terms, sell_cap));
+        }
+    } else {
+        for (name, terms) in balance {
+            let income = facility_counts.quest_income().get(name).copied().unwrap_or(0.0);
+            if let Some(&remaining) = material_requirements.get(name) {
+                // Defer this balance until the material pace column exists, so sales are
+                // determined after reserving the upgrade's outstanding materials.
+                material_balances.push((terms, remaining, income));
+            } else {
+                model.item_balance(terms, income, no_sell_stock);
+            }
         }
     }
 
@@ -1588,6 +1693,15 @@ fn build_model<'a>(
             if !active.is_empty() {
                 model.constrain(active, ComparisonOp::Le, limit as f64);
             }
+            for (&(recipe, _), &(_, units)) in rate_of.iter().zip(&units_of) {
+                let Some(member) = recipe.crew else { continue };
+                if !model.integer[units] || crew.members.get(member).is_none_or(|m| m.count != 1) { continue; }
+                let max_sites = model.bounds[units].1;
+                if !max_sites.is_finite() || max_sites <= 0.0 { continue; }
+                if let Some(active_var) = model.staffing_pools.get(member).and_then(|p| p.active) {
+                    model.constrain(vec![(units, 1.0), (active_var, -max_sites)], ComparisonOp::Le, 0.0);
+                }
+            }
         } else {
             for (member, terms) in busy.into_iter().enumerate() {
                 if !terms.is_empty() {
@@ -1600,7 +1714,7 @@ fn build_model<'a>(
         }
         // Symmetry breaking for functionally identical owned roster cards (e.g., two species
         // with identical abilities, relevant personalities, family, count and travel cost).
-        if !facility_counts.has_dispatch() && fixed.is_none() {
+        if fixed.is_none() {
             let owned = crew.assumed_from.unwrap_or(crew.members.len());
             let relevant_traits: std::collections::BTreeSet<&str> = crew.personalities.values().map(String::as_str).collect();
             let mut identical = BTreeMap::<_, Vec<usize>>::new();
@@ -1614,7 +1728,8 @@ fn build_model<'a>(
                 traits.sort_unstable();
                 traits.dedup();
                 let travel_bits = facility_counts.member_movement_seconds(member).to_bits();
-                identical.entry((&m.abilities, m.family.as_deref(), traits, travel_bits, m.count))
+                let dispatch_sig = facility_counts.member_dispatch_sig(member);
+                identical.entry((&m.abilities, m.family.as_deref(), traits, travel_bits, m.count, dispatch_sig))
                     .or_default().push(member);
             }
             for group in identical.into_values() {
@@ -1643,7 +1758,13 @@ fn build_model<'a>(
     match goal {
         Goal::CropVariety { seasonal_only } => {
             add_crop_variety(&mut model, &all, facility_counts, &rate_of, &units_of, seasonal_only, None);
-            return model.finish_objective();
+            return StageModel {
+                model: model.finish_objective(),
+                item_balances: coupled_item_balances,
+                coin_terms: coupled_coin_terms,
+                quest_income: facility_counts.quest_income().iter().map(|(k, v)| (k.clone(), *v)).collect(),
+                expense_per_sec,
+            };
         }
         Goal::EarnWithCropVariety { minimum, seasonal_only, .. } => {
             add_crop_variety(&mut model, &all, facility_counts, &rate_of, &units_of, seasonal_only, Some(minimum));
@@ -1655,7 +1776,7 @@ fn build_model<'a>(
         let pace = model.add(0.0, (minimum.unwrap_or(0.0) * (1.0 - 1e-4), MAX_PACE), false, VarKind::MaterialPace);
         for (mut terms, remaining, income) in material_balances {
             terms.push((pace, -remaining / PACE_UNIT));
-            model.item_balance(terms, income);
+            model.item_balance(terms, income, no_sell_stock);
         }
         if minimum.is_none() {
             model.objective.fill(0.0);
@@ -1773,7 +1894,13 @@ fn build_model<'a>(
         };
         model.tiebreak.push((v, weight));
     }
-    model.finish_objective()
+    StageModel {
+        model: model.finish_objective(),
+        item_balances: coupled_item_balances,
+        coin_terms: coupled_coin_terms,
+        quest_income: facility_counts.quest_income().iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        expense_per_sec,
+    }
 }
 
 fn count_crop(model: &mut Model, mut harvest: Vec<(usize, f64)>) -> usize {
@@ -2853,7 +2980,9 @@ pub fn check_plan_with_workload(
         }
     }
     let mut earned = 0.0;
+    let mut coins_earned = 0.0;
     let mut made: HashMap<&str, f64> = HashMap::new();
+    let mut produced_only: HashMap<&str, f64> = HashMap::new();
     let mut plots_needing: HashMap<(&str, &str), u32> = HashMap::new();
     // Units in use per facility and level; a recipe taking turns counts only its share of time.
     let mut units_at: HashMap<&str, Vec<(u32, f64)>> = HashMap::new();
@@ -2882,17 +3011,24 @@ pub fn check_plan_with_workload(
         if let Some(environment) = recipe.environment.as_deref().filter(|_| !facility_counts.dispatch_production(recipe)) {
             *plots_needing.entry((recipe.facility.as_str(), environment)).or_default() += units;
         }
-        *made.entry(made_item(&recipe.name, &all)).or_default() += rate * recipe.yield_amount as f64;
+        let yield_amt = rate * recipe.yield_amount as f64;
+        let out_item = made_item(&recipe.name, &all);
+        *made.entry(out_item).or_default() += yield_amt;
+        *produced_only.entry(out_item).or_default() += yield_amt;
         if let Some(item) = recipe.byproduct.as_ref().and_then(|(resource, _)| byproduct_item(resource)) {
-            *made.entry(item).or_default() += rate * recipe.byproduct.as_ref().map_or(0.0, |(_, a)| *a as f64);
+            let by_amt = rate * recipe.byproduct.as_ref().map_or(0.0, |(_, a)| *a as f64);
+            *made.entry(item).or_default() += by_amt;
+            *produced_only.entry(item).or_default() += by_amt;
         }
         if let (Some(inputs), Some(amounts)) = (&recipe.raw_materials, &recipe.required_amount) {
             for (input, &amount) in inputs.iter().zip(amounts) {
                 *made.entry(input.as_str()).or_default() -= rate * amount as f64;
             }
         }
+        let seed_cost = rate * recipe.cost.unwrap_or(0.0);
+        coins_earned -= seed_cost;
         if currency == "coins" {
-            earned -= rate * recipe.cost.unwrap_or(0.0);
+            earned -= seed_cost;
         }
     }
     for (recipe, time) in dispatch_units.values() {
@@ -2944,11 +3080,20 @@ pub fn check_plan_with_workload(
     }
     for (name, &sold) in &plan.sold {
         let item = all.get(name.as_str()).ok_or(format!("unknown item {name}"))?;
+        if level_up.is_some_and(|lu| lu.no_sell_stock && LevelUp::amount(&lu.stock, &item.name) > LevelUp::amount(&lu.cost, &item.name)) {
+            let quest = facility_counts.quest_income().get(item.name.as_str()).copied().unwrap_or(0.0);
+            let prod = produced_only.get(item.name.as_str()).copied().unwrap_or(0.0);
+            if sold > prod + quest + TOLERANCE {
+                return Err(format!("{name} sold faster than produced ({sold}/s > {}/s) with no_sell_stock", prod + quest));
+            }
+        }
         *made.entry(item.name.as_str()).or_default() -= sold;
         // An item sold for another currency (Aniimo EXP, Aniipods) leaves the balance the same
         // way, but earns nothing towards `currency`.
         earned += sold * item.earns(currency);
+        coins_earned += sold * item.earns("coins");
     }
+    let expense_per_sec = facility_counts.daily_coin_expense() / PACE_UNIT;
     if let Some(level_up) = level_up {
         let pace = plan.pace.ok_or("the plan has no level-up pace")?;
         let per_second = |name: &str| pace * (LevelUp::amount(&level_up.stock, name) - LevelUp::amount(&level_up.cost, name)) / PACE_UNIT;
@@ -2960,9 +3105,16 @@ pub fn check_plan_with_workload(
         for (name, left) in made.iter_mut() {
             *left += per_second(name);
         }
-        if earned + per_second(currency) < -TOLERANCE * earned.abs().max(1.0) {
+        if earned + per_second(currency) - (if currency == "coins" { expense_per_sec } else { 0.0 }) < -TOLERANCE * earned.abs().max(1.0) {
             return Err(format!("earns {earned}/s, too little for a level-up every {} s", PACE_UNIT / pace));
         }
+        if currency != "coins" && expense_per_sec > 0.0
+            && coins_earned + per_second("coins") - expense_per_sec < -TOLERANCE * coins_earned.abs().max(1.0)
+        {
+            return Err(format!("earns {coins_earned} coins/s, below daily expense {expense_per_sec}/s"));
+        }
+    } else if expense_per_sec > 0.0 && coins_earned - expense_per_sec < -TOLERANCE * coins_earned.abs().max(1.0) {
+        return Err(format!("earns {coins_earned} coins/s, below daily expense {expense_per_sec}/s"));
     }
     for (name, rate) in facility_counts.quest_income() {
         *made.entry(name.as_str()).or_default() += rate;
@@ -4380,4 +4532,836 @@ fn production_plan(
         candidates_evaluated: exact.recipe_rates.len() as u32,
         trial_solves: exact.nodes,
     }
+}
+
+pub struct MultiStageSpec<'a> {
+    pub items: &'a [ProductionItem],
+    pub currency: &'a str,
+    pub facility_counts: &'a FacilityCounts,
+    pub module_levels: &'a ModuleLevels,
+    pub floors: Vec<(String, f64)>,
+    pub duration_days: f64,
+    pub rv_cost: Vec<(String, f64)>,
+    pub rv_and_upgrade_coins: f64,
+    pub relax_work_posts: bool,
+}
+
+pub struct ProcStageSpec<'a> {
+    pub items: &'a [ProductionItem],
+    pub currency: &'a str,
+    pub facility_counts: &'a FacilityCounts,
+    pub module_levels: &'a ModuleLevels,
+    pub floors: Vec<(String, f64)>,
+    pub final_coins_per_sec: f64,
+    pub max_days: f64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct MultiStageLpProblem {
+    pub lp: String,
+    pub variables: usize,
+    pub tiebreak: Vec<(usize, f64)>,
+    pub stage_var_ranges: Vec<(usize, usize)>,
+    pub proc_days_var: Option<usize>,
+    pub inventory_vars: Vec<Vec<(String, usize)>>,
+    pub coin_inventory_vars: Vec<usize>,
+    pub inventory_rows: Vec<Vec<(String, usize)>>,
+    pub coin_rows: Vec<usize>,
+    pub stage_recipe_vars: Vec<Vec<(String, usize)>>,
+    pub variable_keys: Vec<String>,
+    pub recipe_options: Vec<(usize, String, String, bool, bool, f64)>,
+    pub recipe_variables: Vec<(usize, String)>,
+    pub integer_groups: Vec<(String, Vec<(usize, f64)>, u32)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MultiStageDecoded {
+    pub plans: Vec<ExactPlan>,
+    pub carry_out: Vec<Vec<(String, f64)>>,
+    pub proc_days: f64,
+    pub proc_stock: Vec<(String, f64)>,
+    pub objective_coins: f64,
+    pub upper_bound_coins: f64,
+    pub proven: bool,
+}
+
+struct JointStageLayout<'a> {
+    stage_models: Vec<StageModel<'a>>,
+    proc_model: Option<StageModel<'a>>,
+    stage_var_ranges: Vec<(usize, usize)>,
+    proc_var_range: Option<(usize, usize)>,
+    proc_days_var: Option<usize>,
+    inventory_vars: Vec<Vec<(String, usize)>>,
+    coin_inventory_vars: Vec<usize>,
+    inventory_rows: Vec<Vec<(String, usize)>>,
+    coin_rows: Vec<usize>,
+    stage_recipe_vars: Vec<Vec<(String, usize)>>,
+    objective: Vec<f64>,
+    tiebreak: Vec<(usize, f64)>,
+    bounds: Vec<(f64, f64)>,
+    integer: Vec<bool>,
+    constraints: Vec<Constraint>,
+}
+
+fn build_joint_layout<'a>(
+    stages: &[MultiStageSpec<'a>],
+    proc: Option<&ProcStageSpec<'a>>,
+    initial_stock: &[(String, f64)],
+) -> JointStageLayout<'a> {
+    let stage_models: Vec<StageModel<'a>> = stages
+        .iter()
+        .map(|s| {
+            build_model_inner(
+                s.items,
+                s.currency,
+                s.facility_counts,
+                s.module_levels,
+                Goal::Earn { floors: &s.floors },
+                true,
+            )
+        })
+        .collect();
+    let proc_model = proc.map(|p| {
+        build_model_inner(
+            p.items,
+            p.currency,
+            p.facility_counts,
+            p.module_levels,
+            Goal::Earn { floors: &p.floors },
+            true,
+        )
+    });
+
+    let mut all_items = std::collections::BTreeSet::<String>::new();
+    for (name, _) in initial_stock {
+        if name != "coins" {
+            all_items.insert(name.clone());
+        }
+    }
+    for (s, sm) in stages.iter().zip(&stage_models) {
+        for (name, _) in &s.rv_cost {
+            if name != "coins" {
+                all_items.insert(name.clone());
+            }
+        }
+        for name in sm.item_balances.keys() {
+            all_items.insert(name.clone());
+        }
+        for name in sm.quest_income.keys() {
+            all_items.insert(name.clone());
+        }
+    }
+    if let Some(pm) = &proc_model {
+        for name in pm.item_balances.keys() {
+            all_items.insert(name.clone());
+        }
+        for name in pm.quest_income.keys() {
+            all_items.insert(name.clone());
+        }
+    }
+    let all_items: Vec<String> = all_items.into_iter().collect();
+
+    let mut objective = Vec::<f64>::new();
+    let mut tiebreak = Vec::<(usize, f64)>::new();
+    let mut bounds = Vec::<(f64, f64)>::new();
+    let mut integer = Vec::<bool>::new();
+    let mut constraints = Vec::<Constraint>::new();
+
+    let add_var = |obj: f64, b: (f64, f64), int: bool,
+                   objective: &mut Vec<f64>, bounds: &mut Vec<(f64, f64)>, integer: &mut Vec<bool>| -> usize {
+        objective.push(obj);
+        bounds.push(b);
+        integer.push(int);
+        objective.len() - 1
+    };
+    let push_con = |terms: Vec<(usize, f64)>, op: ComparisonOp, rhs: f64, constraints: &mut Vec<Constraint>| {
+        let mut merged: BTreeMap<usize, f64> = BTreeMap::new();
+        for (v, c) in terms {
+            *merged.entry(v).or_default() += c;
+        }
+        constraints.push((merged.into_iter().filter(|&(_, c)| c != 0.0).collect(), op, rhs));
+    };
+
+    let init_map: HashMap<&str, f64> = initial_stock.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+
+    let mut stage_var_ranges = Vec::with_capacity(stages.len());
+    let mut inventory_vars = Vec::with_capacity(stages.len());
+    let mut coin_inventory_vars = Vec::with_capacity(stages.len());
+    let mut inventory_rows = Vec::with_capacity(stages.len());
+    let mut coin_rows = Vec::with_capacity(stages.len());
+    let mut stage_recipe_vars = Vec::with_capacity(stages.len() + 1);
+
+    let mut prev_inv: Option<BTreeMap<String, usize>> = None;
+    let mut prev_coin_inv: Option<usize> = None;
+
+    for (k, (spec, sm)) in stages.iter().zip(&stage_models).enumerate() {
+        let off = objective.len();
+        let n = sm.model.objective.len();
+        for j in 0..n {
+            let is_int = sm.model.integer[j]
+                && !(spec.relax_work_posts && matches!(sm.model.kinds[j], VarKind::WorkPost { .. }));
+            add_var(0.0, sm.model.bounds[j], is_int, &mut objective, &mut bounds, &mut integer);
+        }
+        stage_var_ranges.push((off, off + n));
+        let r_vars: Vec<(String, usize)> = sm
+            .model
+            .kinds
+            .iter()
+            .enumerate()
+            .filter_map(|(j, kind)| match kind {
+                VarKind::Rate(r) => Some((r.name.clone(), off + j)),
+                _ => None,
+            })
+            .collect();
+        stage_recipe_vars.push(r_vars);
+
+        let t_k = spec.duration_days;
+        for &(v, c) in &sm.coin_terms {
+            objective[off + v] += t_k * c;
+        }
+        for &(v, w) in &sm.model.tiebreak {
+            tiebreak.push((off + v, t_k * w));
+        }
+
+        for (terms, op, rhs) in &sm.model.constraints {
+            let shifted: Vec<(usize, f64)> = terms.iter().map(|&(v, c)| (off + v, c)).collect();
+            push_con(shifted, *op, *rhs, &mut constraints);
+        }
+
+        let mut cur_inv = BTreeMap::new();
+        let mut cur_inv_vec = Vec::new();
+        let mut cur_inv_rows = Vec::new();
+        for name in &all_items {
+            let inv_var = add_var(0.0, (0.0, f64::INFINITY), false, &mut objective, &mut bounds, &mut integer);
+            cur_inv.insert(name.clone(), inv_var);
+            cur_inv_vec.push((name.clone(), inv_var));
+
+            let mut terms = Vec::new();
+            let carry_const = if k == 0 {
+                init_map.get(name.as_str()).copied().unwrap_or(0.0) / PACE_UNIT
+            } else {
+                terms.push((prev_inv.as_ref().unwrap()[name], 1.0));
+                0.0
+            };
+            if let Some((bal_terms, sell_cap)) = sm.item_balances.get(name) {
+                for &(v, c) in bal_terms {
+                    terms.push((off + v, t_k * c));
+                }
+                if let Some(cap) = sell_cap {
+                    let quest = sm.quest_income.get(name).copied().unwrap_or(0.0);
+                    let cap_terms: Vec<(usize, f64)> = cap.iter().map(|&(v, c)| (off + v, c)).collect();
+                    push_con(cap_terms, ComparisonOp::Ge, -quest, &mut constraints);
+                }
+            }
+            terms.push((inv_var, -1.0));
+            let rv_need = LevelUp::amount(&spec.rv_cost, name) / PACE_UNIT;
+            let quest = sm.quest_income.get(name).copied().unwrap_or(0.0);
+            cur_inv_rows.push((name.clone(), constraints.len()));
+            push_con(terms, ComparisonOp::Ge, rv_need - carry_const - t_k * quest, &mut constraints);
+        }
+
+        let coin_inv_var = add_var(0.0, (0.0, f64::INFINITY), false, &mut objective, &mut bounds, &mut integer);
+        let mut coin_terms = Vec::new();
+        let carry_coins_const = if k == 0 {
+            init_map.get("coins").copied().unwrap_or(0.0) / PACE_UNIT
+        } else {
+            coin_terms.push((prev_coin_inv.unwrap(), 1.0));
+            0.0
+        };
+        for &(v, c) in &sm.coin_terms {
+            coin_terms.push((off + v, t_k * c));
+        }
+        coin_terms.push((coin_inv_var, -1.0));
+        let rv_coins_need = spec.rv_and_upgrade_coins / PACE_UNIT;
+        coin_rows.push(constraints.len());
+        push_con(
+            coin_terms,
+            ComparisonOp::Ge,
+            rv_coins_need - carry_coins_const + t_k * sm.expense_per_sec,
+            &mut constraints,
+        );
+
+        inventory_vars.push(cur_inv_vec);
+        coin_inventory_vars.push(coin_inv_var);
+        inventory_rows.push(cur_inv_rows);
+        prev_inv = Some(cur_inv);
+        prev_coin_inv = Some(coin_inv_var);
+    }
+
+    let mut proc_var_range = None;
+    let mut proc_days_var = None;
+    if let (Some(p_spec), Some(pm)) = (proc, &proc_model) {
+        let t_var = add_var(-p_spec.final_coins_per_sec, (0.0, p_spec.max_days), false, &mut objective, &mut bounds, &mut integer);
+        let off_p = objective.len();
+        let n_p = pm.model.objective.len();
+        for _ in 0..n_p {
+            add_var(0.0, (0.0, f64::INFINITY), false, &mut objective, &mut bounds, &mut integer);
+        }
+        let p_vars: Vec<(String, usize)> = pm
+            .model
+            .kinds
+            .iter()
+            .enumerate()
+            .filter_map(|(j, kind)| match kind {
+                VarKind::Rate(r) => Some((r.name.clone(), off_p + j)),
+                _ => None,
+            })
+            .collect();
+        stage_recipe_vars.push(p_vars);
+        for &(v, c) in &pm.coin_terms {
+            objective[off_p + v] += c;
+        }
+        for j in 0..n_p {
+            let (lo, hi) = pm.model.bounds[j];
+            if lo > 0.0 {
+                push_con(vec![(off_p + j, 1.0), (t_var, -lo)], ComparisonOp::Ge, 0.0, &mut constraints);
+            }
+            if hi.is_finite() {
+                push_con(vec![(off_p + j, 1.0), (t_var, -hi)], ComparisonOp::Le, 0.0, &mut constraints);
+            }
+        }
+        for (terms, op, rhs) in &pm.model.constraints {
+            let mut shifted: Vec<(usize, f64)> = terms.iter().map(|&(v, c)| (off_p + v, c)).collect();
+            if *rhs != 0.0 {
+                shifted.push((t_var, -*rhs));
+            }
+            push_con(shifted, *op, 0.0, &mut constraints);
+        }
+        for name in &all_items {
+            let mut terms = Vec::new();
+            let carry_const = if let Some(pinv) = &prev_inv {
+                terms.push((pinv[name], 1.0));
+                0.0
+            } else {
+                init_map.get(name.as_str()).copied().unwrap_or(0.0) / PACE_UNIT
+            };
+            if let Some((bal_terms, sell_cap)) = pm.item_balances.get(name) {
+                for &(v, c) in bal_terms {
+                    terms.push((off_p + v, c));
+                }
+                if let Some(cap) = sell_cap {
+                    let quest = pm.quest_income.get(name).copied().unwrap_or(0.0);
+                    let mut cap_terms: Vec<(usize, f64)> = cap.iter().map(|&(v, c)| (off_p + v, c)).collect();
+                    if quest != 0.0 {
+                        cap_terms.push((t_var, quest));
+                    }
+                    push_con(cap_terms, ComparisonOp::Ge, 0.0, &mut constraints);
+                }
+            }
+            let quest = pm.quest_income.get(name).copied().unwrap_or(0.0);
+            if quest != 0.0 {
+                terms.push((t_var, quest));
+            }
+            if !terms.is_empty() {
+                push_con(terms, ComparisonOp::Ge, -carry_const, &mut constraints);
+            }
+        }
+        let mut coin_terms = Vec::new();
+        let carry_coins_const = if let Some(pcinv) = prev_coin_inv {
+            coin_terms.push((pcinv, 1.0));
+            0.0
+        } else {
+            init_map.get("coins").copied().unwrap_or(0.0) / PACE_UNIT
+        };
+        for &(v, c) in &pm.coin_terms {
+            coin_terms.push((off_p + v, c));
+        }
+        if pm.expense_per_sec != 0.0 {
+            coin_terms.push((t_var, -pm.expense_per_sec));
+        }
+        if !coin_terms.is_empty() {
+            push_con(coin_terms, ComparisonOp::Ge, -carry_coins_const, &mut constraints);
+        }
+        proc_var_range = Some((off_p, off_p + n_p));
+        proc_days_var = Some(t_var);
+    }
+
+    let mut merged_tb = BTreeMap::<usize, f64>::new();
+    for (v, w) in tiebreak {
+        *merged_tb.entry(v).or_default() += w;
+    }
+    let tiebreak: Vec<(usize, f64)> = merged_tb.into_iter().filter(|&(_, w)| w != 0.0).collect();
+    for &(v, w) in &tiebreak {
+        objective[v] -= w;
+    }
+
+    JointStageLayout {
+        stage_models,
+        proc_model,
+        stage_var_ranges,
+        proc_var_range,
+        proc_days_var,
+        inventory_vars,
+        coin_inventory_vars,
+        inventory_rows,
+        coin_rows,
+        stage_recipe_vars,
+        objective,
+        tiebreak,
+        bounds,
+        integer,
+        constraints,
+    }
+}
+
+pub fn write_multi_stage_lp(
+    stages: &[MultiStageSpec<'_>],
+    proc: Option<&ProcStageSpec<'_>>,
+    initial_stock: &[(String, f64)],
+) -> MultiStageLpProblem {
+    if stages.is_empty() {
+        return MultiStageLpProblem::default();
+    }
+    let layout = build_joint_layout(stages, proc, initial_stock);
+    use std::fmt::Write;
+    let term = |out: &mut String, c: f64, v: usize| {
+        write!(out, " {} {} x{v}", if c < 0.0 { "-" } else { "+" }, c.abs()).unwrap();
+    };
+    let mut out = String::from("Maximize\n obj:");
+    for (v, &c) in layout.objective.iter().enumerate() {
+        if c != 0.0 {
+            term(&mut out, c, v);
+        }
+    }
+    if !layout.objective.is_empty() && layout.objective.iter().all(|&c| c == 0.0) {
+        out.push_str(" + 0 x0");
+    }
+    out.push_str("\nSubject To\n");
+    for (k, (terms, op, rhs)) in layout.constraints.iter().enumerate() {
+        let op = match op {
+            ComparisonOp::Le => "<=",
+            ComparisonOp::Ge => ">=",
+            ComparisonOp::Eq => "=",
+        };
+        write!(out, " c{k}:").unwrap();
+        for &(v, c) in terms {
+            term(&mut out, c, v);
+        }
+        if terms.is_empty() {
+            out.push(' ');
+        }
+        writeln!(out, " {op} {rhs}").unwrap();
+    }
+    out.push_str("Bounds\n");
+    for (v, &(lo, hi)) in layout.bounds.iter().enumerate() {
+        if hi.is_finite() {
+            writeln!(out, " {lo} <= x{v} <= {hi}").unwrap();
+        } else {
+            writeln!(out, " x{v} >= {lo}").unwrap();
+        }
+    }
+    out.push_str("General\n");
+    for (v, &int) in layout.integer.iter().enumerate() {
+        if int {
+            writeln!(out, " x{v}").unwrap();
+        }
+    }
+    out.push_str("End\n");
+
+    let mut variable_keys = vec![String::new(); layout.objective.len()];
+    for (k, (sm, spec)) in layout.stage_models.iter().zip(stages).enumerate() {
+        let keys = warm_start_keys(&sm.model, spec.items, spec.facility_counts);
+        let (lo, _) = layout.stage_var_ranges[k];
+        for (i, key) in keys.into_iter().enumerate() {
+            if lo + i < variable_keys.len() {
+                variable_keys[lo + i] = format!("s{k}:{key}");
+            }
+        }
+    }
+    for (k, invs) in layout.inventory_vars.iter().enumerate() {
+        for (name, v) in invs {
+            if *v < variable_keys.len() {
+                variable_keys[*v] = format!("inv{k}:{name}");
+            }
+        }
+    }
+    for (k, &v) in layout.coin_inventory_vars.iter().enumerate() {
+        if v < variable_keys.len() {
+            variable_keys[v] = format!("coin_inv{k}");
+        }
+    }
+    if let Some(v) = layout.proc_days_var {
+        if v < variable_keys.len() {
+            variable_keys[v] = "proc_days".to_string();
+        }
+    }
+
+    let mut recipe_options = Vec::new();
+    let mut recipe_variables = Vec::new();
+    let mut multi_integer_groups = Vec::new();
+    for (k, (sm, spec)) in layout.stage_models.iter().zip(stages).enumerate() {
+        let (lo, _) = layout.stage_var_ranges[k];
+        for (v, kind) in sm.model.kinds.iter().enumerate() {
+            match kind {
+                VarKind::Rate(r) => {
+                    let base = crate::models::base_item_name(&r.name);
+                    recipe_options.push((
+                        lo + v,
+                        format!("s{k}:{base}"),
+                        r.facility.clone(),
+                        r.raw_materials.is_none() && r.workload.is_some(),
+                        electric_level(&r.name).is_some(),
+                        r.production_time,
+                    ));
+                    recipe_variables.push((lo + v, format!("s{k}:{base}")));
+                }
+                VarKind::Units(r) => {
+                    recipe_variables.push((lo + v, format!("s{k}:{}", crate::models::base_item_name(&r.name))));
+                }
+                VarKind::ContinuousSite { recipe, .. } => {
+                    recipe_variables.push((lo + v, format!("s{k}:{}", crate::models::base_item_name(&recipe.name))));
+                }
+                _ => {}
+            }
+        }
+        for (name, terms, cap) in integer_groups(&sm.model, spec.facility_counts) {
+            multi_integer_groups.push((
+                format!("s{k}:{name}"),
+                terms.into_iter().map(|(v, c)| (lo + v, c)).collect(),
+                cap,
+            ));
+        }
+    }
+
+    MultiStageLpProblem {
+        lp: out,
+        variables: layout.objective.len(),
+        tiebreak: layout.tiebreak,
+        stage_var_ranges: layout.stage_var_ranges,
+        proc_days_var: layout.proc_days_var,
+        inventory_vars: layout.inventory_vars,
+        coin_inventory_vars: layout.coin_inventory_vars,
+        inventory_rows: layout.inventory_rows,
+        coin_rows: layout.coin_rows,
+        stage_recipe_vars: layout.stage_recipe_vars,
+        variable_keys,
+        recipe_options,
+        recipe_variables,
+        integer_groups: multi_integer_groups,
+    }
+}
+
+pub fn decode_multi_stage_plans(
+    stages: &[MultiStageSpec<'_>],
+    proc: Option<&ProcStageSpec<'_>>,
+    initial_stock: &[(String, f64)],
+    values: &[f64],
+    proven: bool,
+    upper_bound: f64,
+) -> Option<MultiStageDecoded> {
+    if stages.is_empty() {
+        return None;
+    }
+    let layout = build_joint_layout(stages, proc, initial_stock);
+    if values.len() < layout.objective.len() {
+        return None;
+    }
+
+    let mut carry_out = Vec::with_capacity(stages.len());
+    for (k, inv_vec) in layout.inventory_vars.iter().enumerate() {
+        let mut items_out: Vec<(String, f64)> = inv_vec
+            .iter()
+            .filter_map(|(name, v)| {
+                let qty = values[*v] * PACE_UNIT;
+                (qty > 1e-3).then(|| (name.clone(), qty))
+            })
+            .collect();
+        let coin_qty = values[layout.coin_inventory_vars[k]] * PACE_UNIT;
+        if coin_qty > 1e-3 {
+            items_out.push(("coins".to_string(), coin_qty));
+        }
+        carry_out.push(items_out);
+    }
+
+    let mut plans = Vec::with_capacity(stages.len());
+    for (k, (spec, sm)) in stages.iter().zip(&layout.stage_models).enumerate() {
+        let (start, end) = layout.stage_var_ranges[k];
+        let slice = &values[start..end];
+        let mut plan = plan_from(&sm.model, 0.0, proven, 1, slice);
+        let pace = 1.0 / spec.duration_days;
+        plan.pace = Some(pace);
+        let carry_in: Vec<(String, f64)> = if k == 0 {
+            initial_stock.to_vec()
+        } else {
+            carry_out[k - 1].clone()
+        };
+        let mut cost = spec.rv_cost.clone();
+        cost.push(("coins".to_string(), spec.rv_and_upgrade_coins));
+        let lu = LevelUp {
+            cost,
+            stock: carry_in,
+            future_stock: Vec::new(),
+            no_sell_stock: true,
+            fixed_pace: Some(pace),
+        };
+        check_plan_with_workload(
+            &plan,
+            spec.items,
+            spec.currency,
+            spec.facility_counts,
+            spec.module_levels,
+            Some(&lu),
+        )
+        .ok()?;
+        plans.push(plan);
+    }
+
+    let proc_days = layout
+        .proc_days_var
+        .map(|v| values[v].max(0.0))
+        .unwrap_or(0.0);
+    let proc_stock = carry_out.last().cloned().unwrap_or_default();
+
+    let tiebreak_sum: f64 = layout.tiebreak.iter().map(|&(v, w)| w * values[v]).sum();
+    let objective_raw: f64 = layout
+        .objective
+        .iter()
+        .zip(values)
+        .map(|(&c, &v)| c * v)
+        .sum::<f64>()
+        + tiebreak_sum;
+    let objective_coins = objective_raw * PACE_UNIT;
+    let upper_bound_coins = (upper_bound + tiebreak_sum) * PACE_UNIT;
+
+    let _ = (&layout.proc_model, &layout.proc_var_range);
+    Some(MultiStageDecoded {
+        plans,
+        carry_out,
+        proc_days,
+        proc_stock,
+        objective_coins,
+        upper_bound_coins,
+        proven,
+    })
+}
+
+pub struct PricedStageSpec<'a> {
+    pub items: &'a [ProductionItem],
+    pub currency: &'a str,
+    pub facility_counts: &'a FacilityCounts,
+    pub module_levels: &'a ModuleLevels,
+    pub floors: Vec<(String, f64)>,
+    pub coin_weight: f64,
+    pub item_prices: Vec<(String, f64)>,
+    pub item_caps: Vec<(String, f64)>,
+    pub importable_items: Vec<String>,
+    pub min_net_rates: Vec<(String, f64)>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PricedStageLpProblem {
+    pub lp: String,
+    pub variables: usize,
+    pub tiebreak: Vec<(usize, f64)>,
+    pub variable_keys: Vec<String>,
+    pub recipe_options: Vec<(usize, String, String, bool, bool, f64)>,
+    pub recipe_variables: Vec<(usize, String)>,
+    pub integer_groups: Vec<(String, Vec<(usize, f64)>, u32)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PricedStageDecoded {
+    pub plan: ExactPlan,
+    pub net_rates: Vec<(String, f64)>,
+    pub coins_per_sec: f64,
+    pub priced_objective: f64,
+    pub priced_upper_bound: f64,
+    pub proven: bool,
+}
+
+fn build_priced_stage_model<'a>(spec: &PricedStageSpec<'a>) -> StageModel<'a> {
+    let mut sm = build_model_inner(
+        spec.items,
+        spec.currency,
+        spec.facility_counts,
+        spec.module_levels,
+        Goal::Earn { floors: &spec.floors },
+        true,
+    );
+    sm.model.objective.fill(0.0);
+    for &(v, c) in &sm.coin_terms {
+        sm.model.objective[v] += spec.coin_weight * c;
+    }
+    let price_map: HashMap<&str, f64> = spec.item_prices.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let cap_map: HashMap<&str, f64> = spec.item_caps.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let importable: std::collections::HashSet<&str> = spec.importable_items.iter().map(String::as_str).collect();
+    let min_net_map: HashMap<&str, f64> = spec.min_net_rates.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    for (name, (bal_terms, sell_cap)) in &sm.item_balances {
+        let quest = sm.quest_income.get(name).copied().unwrap_or(0.0);
+        if let Some(cap) = sell_cap {
+            sm.model.constrain(cap.clone(), ComparisonOp::Ge, -quest);
+        }
+        let price = price_map.get(name.as_str()).copied().unwrap_or(0.0);
+        let cap = cap_map.get(name.as_str()).copied();
+        if price > 0.0 {
+            if let Some(cap_rate) = cap.filter(|&c| c > 0.0) {
+                let exp_v = sm.model.add(price, (0.0, cap_rate), false, VarKind::Extra);
+                let min_rhs = min_net_map.get(name.as_str()).copied().unwrap_or(0.0) - quest;
+                let mut terms = bal_terms.clone();
+                terms.push((exp_v, -1.0));
+                sm.model.constrain(terms, ComparisonOp::Ge, min_rhs);
+                continue;
+            }
+        }
+        if price != 0.0 {
+            for &(v, c) in bal_terms {
+                sm.model.objective[v] += price * c;
+            }
+        }
+        if let Some(&min_net) = min_net_map.get(name.as_str()) {
+            sm.model.constrain(bal_terms.clone(), ComparisonOp::Ge, min_net - quest);
+        } else if !importable.contains(name.as_str()) {
+            sm.model.constrain(bal_terms.clone(), ComparisonOp::Ge, -quest);
+        }
+    }
+    sm.model = sm.model.finish_objective();
+    sm
+}
+
+pub fn write_priced_stage_lp(spec: &PricedStageSpec<'_>) -> PricedStageLpProblem {
+    let sm = build_priced_stage_model(spec);
+    let model = &sm.model;
+    use std::fmt::Write;
+    let term = |out: &mut String, c: f64, v: usize| {
+        write!(out, " {} {} x{v}", if c < 0.0 { "-" } else { "+" }, c.abs()).unwrap();
+    };
+    let mut out = String::from("Maximize\n obj:");
+    for (v, &c) in model.objective.iter().enumerate() {
+        if c != 0.0 {
+            term(&mut out, c, v);
+        }
+    }
+    if !model.objective.is_empty() && model.objective.iter().all(|&c| c == 0.0) {
+        out.push_str(" + 0 x0");
+    }
+    out.push_str("\nSubject To\n");
+    for (k, (terms, op, rhs)) in model.constraints.iter().enumerate() {
+        let op = match op {
+            ComparisonOp::Le => "<=",
+            ComparisonOp::Ge => ">=",
+            ComparisonOp::Eq => "=",
+        };
+        write!(out, " c{k}:").unwrap();
+        for &(v, c) in terms {
+            term(&mut out, c, v);
+        }
+        if terms.is_empty() {
+            out.push(' ');
+        }
+        writeln!(out, " {op} {rhs}").unwrap();
+    }
+    out.push_str("Bounds\n");
+    for (v, &(lo, hi)) in model.bounds.iter().enumerate() {
+        if hi.is_finite() {
+            writeln!(out, " {lo} <= x{v} <= {hi}").unwrap();
+        } else {
+            writeln!(out, " x{v} >= {lo}").unwrap();
+        }
+    }
+    out.push_str("General\n");
+    for (v, &int) in model.integer.iter().enumerate() {
+        if int {
+            writeln!(out, " x{v}").unwrap();
+        }
+    }
+    out.push_str("End\n");
+
+    PricedStageLpProblem {
+        lp: out,
+        variables: model.objective.len(),
+        tiebreak: model.tiebreak.clone(),
+        variable_keys: warm_start_keys(model, spec.items, spec.facility_counts),
+        recipe_options: model.kinds.iter().enumerate().filter_map(|(v, k)| match k {
+            VarKind::Rate(r) => Some((
+                v,
+                crate::models::base_item_name(&r.name).to_owned(),
+                r.facility.clone(),
+                r.raw_materials.is_none() && r.workload.is_some(),
+                electric_level(&r.name).is_some(),
+                r.production_time,
+            )),
+            _ => None,
+        }).collect(),
+        recipe_variables: model.kinds.iter().enumerate().filter_map(|(v, k)| match k {
+            VarKind::Rate(r) | VarKind::Units(r) => Some((v, crate::models::base_item_name(&r.name).to_owned())),
+            VarKind::ContinuousSite { recipe, .. } => Some((v, crate::models::base_item_name(&recipe.name).to_owned())),
+            _ => None,
+        }).collect(),
+        integer_groups: integer_groups(model, spec.facility_counts),
+    }
+}
+
+pub fn decode_priced_stage_plan(
+    spec: &PricedStageSpec<'_>,
+    values: &[f64],
+    proven: bool,
+    upper_bound: f64,
+) -> Option<PricedStageDecoded> {
+    let sm = build_priced_stage_model(spec);
+    if values.len() < sm.model.objective.len() {
+        return None;
+    }
+    let mut plan = plan_from(&sm.model, upper_bound, proven, 1, values);
+    plan.pace = Some(1.0);
+
+    let mut all_names = std::collections::BTreeSet::<&str>::new();
+    for k in sm.item_balances.keys() {
+        all_names.insert(k.as_str());
+    }
+    for k in sm.quest_income.keys() {
+        all_names.insert(k.as_str());
+    }
+    let mut net_rates = Vec::new();
+    let mut stock = Vec::new();
+    for name in all_names {
+        let prod_net: f64 = sm
+            .item_balances
+            .get(name)
+            .map(|(terms, _)| terms.iter().map(|&(v, c)| c * values[v]).sum())
+            .unwrap_or(0.0);
+        let quest = sm.quest_income.get(name).copied().unwrap_or(0.0);
+        let total = prod_net + quest;
+        if total.abs() > 1e-9 {
+            net_rates.push((name.to_string(), total));
+            if total < -1e-9 {
+                stock.push((name.to_string(), (-total) * PACE_UNIT + 1e-2));
+            }
+        }
+    }
+    if plan.rate_per_second < sm.expense_per_sec - 1e-9 {
+        stock.push((
+            "coins".to_string(),
+            (sm.expense_per_sec - plan.rate_per_second) * PACE_UNIT + 1e-2,
+        ));
+    }
+    let lu = LevelUp {
+        cost: Vec::new(),
+        stock,
+        future_stock: Vec::new(),
+        no_sell_stock: true,
+        fixed_pace: Some(1.0),
+    };
+    check_plan_with_workload(
+        &plan,
+        spec.items,
+        spec.currency,
+        spec.facility_counts,
+        spec.module_levels,
+        Some(&lu),
+    )
+    .ok()?;
+
+    let tiebreak_sum: f64 = sm.model.tiebreak.iter().map(|&(v, w)| w * values[v]).sum();
+    let priced_objective = plan.objective;
+    let priced_upper_bound = upper_bound + tiebreak_sum;
+    let coins_per_sec = plan.rate_per_second;
+
+    Some(PricedStageDecoded {
+        plan,
+        net_rates,
+        coins_per_sec,
+        priced_objective,
+        priced_upper_bound,
+        proven,
+    })
 }

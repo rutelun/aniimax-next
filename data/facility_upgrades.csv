@@ -1,0 +1,181 @@
+kind,name,level,rv_unlock,buy_coins,upgrade_coins
+facility,Aniipod Maker,1,3,400,
+facility,Aniipod Maker,2,6,4600,4200
+facility,Aniipod Maker,3,9,28600,24000
+facility,Blazing Stove,1,8,5900,
+facility,Blazing Stove,2,10,22200,16300
+facility,Blazing Stove,3,13,83200,61000
+facility,Blazing Stove,4,16,323200,240000
+facility,Blazing Stove,5,18,1003200,680000
+facility,Blazing Stove,6,22,3172100,2850000
+facility,Bouncy Brew Keg,1,6,4200,
+facility,Bouncy Brew Keg,2,9,18200,14000
+facility,Bouncy Brew Keg,3,13,79200,61000
+facility,Bouncy Brew Keg,4,17,349200,270000
+facility,Bouncy Brew Keg,5,19,1069200,720000
+facility,Bouncy Brew Keg,6,22,3198200,2850000
+facility,Carousel Mill,1,2,170,
+facility,Carousel Mill,2,5,1970,1800
+facility,Carousel Mill,3,9,17970,16000
+facility,Carousel Mill,4,13,98970,81000
+facility,Carousel Mill,5,16,418970,320000
+facility,Carousel Mill,6,18,1328970,910000
+facility,Carousel Mill,7,21,3506970,2180000
+facility,Chimney Kiln,1,6,4200,
+facility,Chimney Kiln,2,10,20500,16300
+facility,Chimney Kiln,3,14,95500,75000
+facility,Chimney Kiln,4,18,435500,340000
+facility,Claw Game Cooker,1,4,540,
+facility,Claw Game Cooker,2,5,2340,1800
+facility,Claw Game Cooker,3,7,10540,8200
+facility,Claw Game Cooker,4,9,41540,31000
+facility,Claw Game Cooker,5,12,184540,143000
+facility,Claw Game Cooker,6,16,664540,480000
+facility,Claw Game Cooker,7,19,1624540,960000
+facility,Cooling Unit,1,7,8200,
+facility,Crackle Generator,1,1,21000,
+facility,Crackle Generator,2,2,66000,45000
+facility,Crackle Generator,3,3,186000,120000
+facility,Crackle Generator,4,4,526000,340000
+facility,Crackle Generator,5,5,1246000,720000
+facility,Crafting Table,1,3,320,
+facility,Crafting Table,2,5,2120,1800
+facility,Crafting Table,3,7,10320,8200
+facility,Crafting Table,4,9,41320,31000
+facility,Crafting Table,5,12,184320,143000
+facility,Crafting Table,6,15,524320,340000
+facility,Crafting Table,7,18,1434320,910000
+facility,Crafting Table,8,20,2884320,1450000
+facility,Crafting Table,9,22,4473320,3040000
+facility,Dance Pad Polisher,1,2,170,
+facility,Dance Pad Polisher,2,5,3070,2900
+facility,Dance Pad Polisher,3,7,15070,12000
+facility,Dewy House,1,6,4200,
+facility,Dewy House,2,11,273200,269000
+facility,Farmland,1,1,10,
+facility,Farmland,2,2,70,60
+facility,Farmland,3,5,770,700
+facility,Farmland,4,7,6970,6200
+facility,Farmland,5,9,30470,23500
+facility,Farmland,6,12,137470,107000
+facility,Farmland,7,16,617470,480000
+facility,Farmland,8,21,2797370,2180000
+facility,Floral Windmill,1,18,453000,
+facility,Heat Furnace,1,7,8200,
+facility,Joy Wheel Loom,1,7,8200,
+facility,Joy Wheel Loom,2,10,24500,16300
+facility,Joy Wheel Loom,3,15,109500,85000
+facility,Joy Wheel Loom,4,19,469500,360000
+facility,Joy Wheel Loom,5,21,1200400,1090000
+facility,Jukebox Dryer,1,4,540,
+facility,Jukebox Dryer,2,5,2340,1800
+facility,Jukebox Dryer,3,7,10540,8200
+facility,Jukebox Dryer,4,10,46540,36000
+facility,Jukebox Dryer,5,12,189540,143000
+facility,Jukebox Dryer,6,14,489540,300000
+facility,Jukebox Dryer,7,18,1399540,910000
+facility,Jukebox Dryer,8,21,2658530,2180000
+facility,Mine,1,3,320,
+facility,Mine,2,6,4520,4200
+facility,Mine,3,9,35520,31000
+facility,Mine,4,12,178520,143000
+facility,Mine,5,15,518520,340000
+facility,Mine,6,18,1428520,910000
+facility,Mine,7,21,3527520,2550000
+facility,Nimbus Bed,1,10,18100,
+facility,Nimbus Bed,2,13,99100,81000
+facility,Nimbus Bed,3,16,419100,320000
+facility,Phonolfactory Table,1,6,4200,
+facility,Phonolfactory Table,2,7,16500,12300
+facility,Phonolfactory Table,3,10,43500,27000
+facility,Phonolfactory Table,4,14,192500,149000
+facility,Phonolfactory Table,5,17,592500,400000
+facility,Phonolfactory Table,6,19,1312500,720000
+facility,Phonolfactory Table,7,22,3439500,2850000
+facility,Pickling Jar,1,8,5900,
+facility,Pickling Jar,2,10,22200,16300
+facility,Pickling Jar,3,13,83200,61000
+facility,Pickling Jar,4,16,323200,240000
+facility,Pickling Jar,5,19,1043200,720000
+facility,Pickling Jar,6,21,1962100,1640000
+facility,Simmering Pot,1,5,1200,
+facility,Simmering Pot,2,7,13500,12300
+facility,Simmering Pot,3,9,29500,16000
+facility,Simmering Pot,4,12,101500,72000
+facility,Simmering Pot,5,15,331500,230000
+facility,Simmering Pot,6,18,1241500,910000
+facility,Simmering Pot,7,21,2510500,2180000
+facility,Starfall Hammock,1,12,54000,
+facility,Starfall Hammock,2,21,599000,546000
+facility,Sunlamp,1,9,15700,
+facility,Tidewhisper Sandcastle,1,5,1500,
+facility,Tidewhisper Sandcastle,2,8,11300,9800
+facility,Tidewhisper Sandcastle,3,13,92300,81000
+facility,Tidewhisper Sandcastle,4,20,612200,486800
+facility,Tidewhisper Sandcastle,5,22,2291300,2280000
+facility,Well,1,4,1100,
+facility,Well,2,8,21100,20000
+facility,Well,3,11,119100,98000
+facility,Well,4,13,359100,240000
+facility,Well,5,17,1079100,720000
+facility,Well,6,21,2179100,1820000
+facility,Woodland,1,2,90,
+facility,Woodland,2,4,490,400
+facility,Woodland,3,7,8690,8200
+facility,Woodland,4,11,57690,49000
+facility,Woodland,5,14,256690,199000
+facility,Woodland,6,18,1166690,910000
+facility,Woodworking Bench,1,6,4200,
+facility,Woodworking Bench,2,10,20500,16300
+facility,Woodworking Bench,3,14,95500,75000
+facility,Woodworking Bench,4,18,435500,340000
+module,Crafting Module,1,5,,690
+module,Crafting Module,2,7,,1900
+module,Crafting Module,3,10,,4000
+module,Crafting Module,4,12,,8700
+module,Crafting Module,5,17,,22000
+module,Crafting Module,6,18,,28000
+module,Crafting Module,7,19,,30000
+module,Crafting Module,8,22,,48000
+module,Ecological Module,1,3,,180
+module,Ecological Module,2,7,,1900
+module,Ecological Module,3,8,,2300
+module,Ecological Module,4,11,,5500
+module,Ecological Module,5,12,,8700
+module,Ecological Module,6,14,,12000
+module,Ecological Module,7,17,,22000
+module,Ecological Module,8,18,,28000
+module,Ecological Module,9,21,,46000
+module,Incubation Reaction Module,1,9,,3600
+module,Kitchen Module,1,2,,
+module,Kitchen Module,2,4,,310
+module,Kitchen Module,3,8,,2300
+module,Kitchen Module,4,10,,4000
+module,Kitchen Module,5,13,,9800
+module,Kitchen Module,6,16,,20000
+module,Kitchen Module,7,19,,30000
+module,Plant Research Module,1,6,,960
+module,Plant Research Module,2,9,,3600
+module,Plant Research Module,3,12,,8700
+module,Plant Research Module,4,15,,14000
+module,Power Module,1,12,,8700
+module,Power Module,2,14,,12000
+module,Power Module,3,16,,20000
+module,Power Module,4,18,,28000
+module,Power Module,5,20,,30000
+module,Resource Detector,1,5,,310
+module,Resource Detector,2,8,,2300
+module,Resource Detector,3,11,,5600
+module,Resource Detector,4,12,,8800
+module,Resource Detector,5,13,,10000
+module,Resource Detector,6,15,,14000
+module,Resource Detector,7,17,,22000
+module,Resource Detector,8,19,,30000
+module,Resource Detector,9,20,,31000
+module,Resource Detector,10,22,,48000
+module,Rest Module,1,1,,
+module,Rest Module,2,3,,180
+module,Rest Module,3,5,,1400
+module,Signal Transmitter,1,6,,
+module,Signal Transmitter,2,11,,5500
+module,Signal Transmitter,3,16,,20000

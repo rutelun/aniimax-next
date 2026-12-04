@@ -54,7 +54,7 @@ function fixRecipeRates(full, proposal) {
 // continuous-operation constraints for competing recipes as their rates reveal
 // contention. Each relaxation bounds income; only the full model can earn it.
 export async function searchProductionSites(highs, raw, full, scopedModel, solve = (p,o)=>solveEconomicBound(highs,p,o),
-    {relativeGap = 0, initialFloor = 0, initialUpper = Infinity, initialRound0 = null} = {}) {
+    {relativeGap = 0, initialFloor = 0, initialUpper = Infinity, initialRound0 = null, maxNodesCap = null, stopOnDualStall = false} = {}) {
     let scope = recipesWithoutInputs(raw);
     if (!scope) return null;
     const gapFactor = 1 + relativeGap;
@@ -63,6 +63,7 @@ export async function searchProductionSites(highs, raw, full, scopedModel, solve
         : Math.abs(hi - lo) <= 1e-8 * Math.max(1, lo);
     let seed;
     let upper = Number.isFinite(initialUpper) ? initialUpper : Infinity;
+    let prevUpper = Infinity;
     let best;
     let relaxReasons = Boolean(highs?.createModel);
     const bestFloor = () => Math.max(best?.objective ?? 0, initialFloor > 0 ? initialFloor : 0);
@@ -71,6 +72,7 @@ export async function searchProductionSites(highs, raw, full, scopedModel, solve
     }
     let obbtLimits = {}, obbtFloor = 0;
     const obbtProbed = new Set();
+    let polished = false;
     for (let round = 0; round < 6; round++) {
         const floor = bestFloor();
         const target = floor > 0 ? floor * gapFactor : undefined;
@@ -104,9 +106,10 @@ export async function searchProductionSites(highs, raw, full, scopedModel, solve
             // When a physically checked incumbent exists and relativeGap > 0, keep
             // the standard node budget while stopping early as soon as the dual
             // bound certifies the incumbent within tolerance.
+            const capNodes = maxNodesCap != null ? maxNodesCap : (Number.isFinite(upper) && target >= 0.99 * upper ? 512 : null);
             const solveOpts = target > 0 && relativeGap > 0
-                ? {seed, scope, timeLimit:30, relativeGap, incomeTarget:target}
-                : {seed, scope, timeLimit:30};
+                ? {seed, scope, timeLimit:30, relativeGap, incomeTarget:target, ...(capNodes != null ? {maxNodes:capNodes} : {})}
+                : {seed, scope, timeLimit:30, ...(maxNodesCap != null ? {maxNodes:maxNodesCap} : {})};
             proposal = await solve(model, solveOpts);
         }
         if (Number.isFinite(proposal?.upper)) upper = Math.min(upper, proposal.upper);
@@ -117,6 +120,8 @@ export async function searchProductionSites(highs, raw, full, scopedModel, solve
             if (checked?.objective > (best?.objective ?? 0)) best = checked;
         }
         if (bestFloor() > 0 && Number.isFinite(upper) && upper >= bestFloor() - 1e-7 && closed(upper, bestFloor())) break;
+        if (stopOnDualStall && round >= 1 && best && Number.isFinite(prevUpper) && Number.isFinite(upper) && (prevUpper - upper) / Math.max(1, prevUpper) < 0.002) break;
+        prevUpper = upper;
         if (round === 0 && proposal.objective > 0 && Math.abs(upper - proposal.objective) <= 1e-8 * Math.max(1, upper)) {
             const fixedRates = fixRecipeRates(full, proposal);
             const fitted = fixedRates && await solve(fixedRates, {timeLimit:1});
@@ -134,6 +139,24 @@ export async function searchProductionSites(highs, raw, full, scopedModel, solve
             if (relaxReasons) {
                 relaxReasons = false;
                 continue;
+            }
+            if (!polished && !stopOnDualStall && maxNodesCap == null && bestFloor() > 0 && Number.isFinite(upper) && upper <= bestFloor() * 1.005) {
+                polished = true;
+                const polishFloor = bestFloor();
+                const polishTarget = polishFloor * gapFactor;
+                const polish = await solve(model, {
+                    seed: best ?? proposal,
+                    scope,
+                    timeLimit: 30,
+                    relativeGap,
+                    incomeTarget: polishTarget,
+                    maxNodes: 2048,
+                });
+                if (Number.isFinite(polish?.upper)) upper = Math.min(upper, polish.upper);
+                if (polish?.values && polish.objective > bestFloor() + 1e-8) {
+                    const polishChecked = await solve(fixSiteCounts(full, siteAssignment(polish)), { timeLimit: 1 });
+                    if (polishChecked?.objective > (best?.objective ?? 0)) best = polishChecked;
+                }
             }
             break;
         }

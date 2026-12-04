@@ -439,3 +439,15 @@ fn test_recipe_worker_abilities_match_the_catalog() {
     }
     assert!(checked > 100, "only checked {checked} recipes");
 }
+
+#[test]
+fn test_facility_upgrades_csv_loads_and_matches_spot_checks() {
+    let rows = aniimax::data::load_facility_upgrades();
+    assert_eq!(rows.len(), 180);
+    let stove_lv4 = rows.iter().find(|r| r.kind == "facility" && r.name == "Blazing Stove" && r.level == 4).unwrap();
+    assert_eq!(stove_lv4.rv_unlock, 16);
+    assert_eq!(stove_lv4.upgrade_coins, Some(240_000.0));
+    let mod_row = rows.iter().find(|r| r.kind == "module" && r.name == "Crafting Module" && r.level == 8).unwrap();
+    assert_eq!(mod_row.rv_unlock, 22);
+    assert_eq!(mod_row.upgrade_coins, Some(48_000.0));
+}

@@ -1,9 +1,9 @@
 [package]
 name = "aniimax"
-version = "0.17.1"
+version = "0.5.0"
 edition = "2021"
 description = "Production path optimizer for Aniimo Homeland"
-repository = "https://github.com/ae-bii/aniimax"
+repository = "https://github.com/rutelun/aniimax-next"
 license = "MIT"
 
 [lib]
