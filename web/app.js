@@ -44,7 +44,7 @@ import { buildPrismanaSearchRoster } from './prismana-roster.js';
 import { isPrismanaEntry, isRareEntry } from './roster-swaps.js';
 import { prepareOpportunities } from './opportunity-effects.js?v=auto-e-mode';
 import aniimoCatalog from './aniimo-catalog.json' with { type: 'json' };
-import { aniimoPortrait, attachRosterPicker, rosterCatalogId, rosterCatalogFamily, rosterFormName } from './roster-picker.js?v=rv22-families';
+import { aniimoPortrait, attachRosterPicker, PICKER_ELEMENTS, rosterCatalogId, rosterCatalogFamily, rosterFormName } from './roster-picker.js?v=rv22-families';
 import { placeRosterCopy, ROSTER_ROW_SIZE, rosterSlotsFor, swapRosterSlots } from './roster-slots.js';
 import { scheduleRosterCopies } from './roster-work.js?v=measured-walking';
 import { buildDispatch, rosterJobSwitching, TASK_SWITCHING } from './task-switching.js?v=base-travel';
@@ -1334,12 +1334,12 @@ function attachModeHandlers() {
 }
 
 // --- Special recipes -------------------------------------------------------------------
-// Recipes unlocked with a rare currency (see `SPECIAL_RECIPES`): left out of plans unless ticked.
-// Seasonal event Recipe Notes (`SEASONS[*].recipeNotes`) start enabled by default.
+// Recipes unlocked with a rare currency (see `SPECIAL_RECIPES`) and seasonal event Recipe Notes
+// (`SEASONS[*].recipeNotes`): enabled by default; untick to exclude from plans.
 
 const SEASON_NOTE_NAMES = SEASONS.flatMap(s => s.recipeNotes.map(r => r.name));
-let unlockedSpecial = new Set(SEASON_NOTE_NAMES);
 const SPECIAL_NAMES = new Set(SPECIAL_RECIPES.map(r => r.name));
+let unlockedSpecial = new Set([...SPECIAL_NAMES, ...SEASON_NOTE_NAMES]);
 
 function renderSpecialRecipes() {
     document.getElementById('special-grid').innerHTML = SPECIAL_RECIPES.map(r => `
@@ -4771,14 +4771,27 @@ function updateRosterEditorWorkload(fields) {
 
 function renderRoster() {
     const editor = document.getElementById('roster-editor');
-    editor.querySelector('.roster-cards').innerHTML = rosterBoard(rosterSlots, (i, position, copy) => i == null
-        ? emptyRosterCell(position)
-        : `<button type="button" class="roster-tile" data-roster-tile="${i}" data-roster-position="${position}" data-roster-copy="${copy}" draggable="true" aria-haspopup="dialog">
-            ${portraitTile(roster[i], rosterTileLabel(roster[i], i))}</button>`);
+    editor.querySelector('.roster-cards').innerHTML = rosterBoard(rosterSlots, (i, position, copy) => {
+        if (i == null) return emptyRosterCell(position);
+        const missingTraits = !roster[i].personalities?.some(Boolean);
+        return `<button type="button" class="roster-tile${missingTraits ? ' needs-traits' : ''}" data-roster-tile="${i}" data-roster-position="${position}" data-roster-copy="${copy}" draggable="true" aria-haspopup="dialog"${missingTraits ? ` title="${escapeText(translate('Click to set personalities'))}"` : ''}>
+            ${missingTraits ? '<span class="roster-missing-traits" aria-hidden="true">?</span>' : ''}${portraitTile(roster[i], rosterTileLabel(roster[i], i))}</button>`;
+    });
     editor.querySelector('[data-roster-move-hint]').hidden = rosterMoveFrom == null;
     editor.querySelector(`[data-roster-position="${rosterMoveFrom}"]`)?.classList.add('is-moving');
     if (openRosterCard != null && roster[openRosterCard]) renderRosterCardFields(openRosterCard);
     document.getElementById('roster-config-count').textContent = String(roster.reduce((total, member) => total + member.count, 0));
+    const fillStatus = document.getElementById('roster-fill-status');
+    if (fillStatus) {
+        const missingCopies = roster.reduce((sum, m) => sum + (m.personalities?.some(Boolean) ? 0 : m.count), 0);
+        if (missingCopies > 0) {
+            fillStatus.textContent = translate('Click any Aniimo marked ? to set its personalities ({n} not set).').replace('{n}', String(missingCopies));
+            fillStatus.classList.add('roster-traits-hint');
+        } else if (fillStatus.classList.contains('roster-traits-hint')) {
+            fillStatus.textContent = '';
+            fillStatus.classList.remove('roster-traits-hint');
+        }
+    }
     updateTeamSummary();
     editor.querySelectorAll('[data-roster="from-best"]').forEach(button => {
         button.disabled = !wasmReady;
@@ -5020,7 +5033,7 @@ async function sourceTeamLayout(plan, input, setup, signal) {
 function attachRosterHandlers() {
     const editor = document.getElementById('roster-editor');
     document.addEventListener('load', event => {
-        if (event.target.matches?.('.roster-portrait-fill img, .roster-skill img')) event.target.classList.add('loaded');
+        if (event.target.matches?.('.roster-portrait-fill img, .roster-skill img, .roster-el-btn img')) event.target.classList.add('loaded');
     }, true);
     document.addEventListener('error', event => {
         if (event.target.matches?.('.roster-portrait-fill img, .roster-skill img')) event.target.hidden = true;
@@ -5049,13 +5062,25 @@ function attachRosterHandlers() {
             <button type="button" class="roster-x" data-close-dialog aria-label="Close">✕</button></div>
         <div class="input-field"><label for="roster-catalog-search">Search Aniimo or form</label>
             <input id="roster-catalog-search" type="search" autofocus autocomplete="off"></div>
+        <div class="roster-catalog-filters">
+            <div class="roster-element-filter" data-catalog-elements role="group" aria-label="Filter by element">
+                <button type="button" class="roster-filter-chip" data-element="" aria-pressed="true">All</button>
+                ${PICKER_ELEMENTS.map(el => `<button type="button" class="roster-el-btn" data-element="${el}" style="--ability:${ABILITY_BY_NAME.get(el)?.color ?? 'var(--accent)'}" aria-pressed="false" aria-label="${escapeText(translate(el))}" title="${escapeText(translate(el))}"><span class="roster-el-dot"><svg viewBox="0 0 24 24" aria-hidden="true">${abilityGlyph(el)}</svg><img src="${gameAbilityIcon(el)}" alt="" width="20" height="20" loading="lazy" referrerpolicy="no-referrer" draggable="false"></span></button>`).join('')}
+            </div>
+            <div class="roster-prismana-filter" data-catalog-prismana role="group" aria-label="Filter by form">
+                <button type="button" class="roster-filter-chip" data-prismana="any" aria-pressed="true">Any</button>
+                <button type="button" class="roster-filter-chip" data-prismana="prismana" aria-pressed="false">Prismana</button>
+                <button type="button" class="roster-filter-chip" data-prismana="non-prismana" aria-pressed="false">Non-Prismana</button>
+            </div>
+        </div>
         <div class="roster-catalog-scroll">
             <div class="roster-catalog-results" id="roster-catalog-results"></div>
             <p data-catalog-empty hidden role="status">No matching Aniimo.</p>
             <button type="button" class="skip-add-btn" data-catalog-more>Load more Aniimo</button>
         </div>
         <div class="roster-dialog-foot"><button type="button" class="skip-add-btn" data-catalog-manual>Add manually</button>
-            <small class="hint">Art · <a href="https://aniimo.gg/aniilog/" target="_blank" rel="noreferrer">Beskor Aniilog</a></small></div>
+            <small class="hint">Art · <a href="https://aniimo.gg/aniilog/" target="_blank" rel="noreferrer">Beskor Aniilog</a></small>
+            <button type="button" class="roster-confirm-btn" data-catalog-confirm disabled>Add</button></div>
     </dialog>
     <dialog class="roster-dialog roster-edit-dialog" id="roster-edit-dialog" aria-labelledby="roster-edit-title">
         <div class="roster-dialog-head"><h3 id="roster-edit-title">Edit Aniimo</h3>
@@ -5063,22 +5088,30 @@ function attachRosterHandlers() {
         <div class="roster-card-fields"></div>
     </dialog>`;
     rosterPicker = attachRosterPicker(editor, {
-        add(entry) {
-            const name = rosterFormName(entry);
-            const same = roster.findIndex(member => member.name === name && !member.personalities.some(Boolean)
-                && member.family === (entry.family ?? null)
-                && Object.keys(member.abilities).length === Object.keys(entry.abilities).length
-                && Object.entries(entry.abilities).every(([ability, level]) => member.abilities[ability] === level));
-            const i = same < 0 ? roster.length : same;
-            if (same >= 0) {
-                roster[i].catalogId = entry.id;
-                roster[i].count++;
-            } else {
-                roster.push({ ...newRosterAniimo({ ...entry.abilities }), catalogId: entry.id, name, family: entry.family ?? null });
-            }
-            const position = placeRosterCopy(rosterSlots, i, rosterAddSlot);
+        add(entries) {
+            const list = Array.isArray(entries) ? entries : [entries];
+            let lastPosition = null;
+            list.forEach((entry, idx) => {
+                const name = rosterFormName(entry);
+                const same = roster.findIndex(member => member.name === name && !member.personalities.some(Boolean)
+                    && member.family === (entry.family ?? null)
+                    && Object.keys(member.abilities).length === Object.keys(entry.abilities).length
+                    && Object.entries(entry.abilities).every(([ability, level]) => member.abilities[ability] === level));
+                const i = same < 0 ? roster.length : same;
+                if (same >= 0) {
+                    roster[i].catalogId = entry.id;
+                    roster[i].count++;
+                } else {
+                    roster.push({ ...newRosterAniimo({ ...entry.abilities }), catalogId: entry.id, name, family: entry.family ?? null });
+                }
+                const targetSlot = idx === 0 && Number.isInteger(rosterAddSlot) && rosterSlots[rosterAddSlot] == null
+                    ? rosterAddSlot
+                    : undefined;
+                lastPosition = placeRosterCopy(rosterSlots, i, targetSlot);
+            });
+            rosterAddSlot = null;
             rosterChanged();
-            editor.querySelector(`[data-roster-position="${position}"]`).focus();
+            if (lastPosition != null) editor.querySelector(`[data-roster-position="${lastPosition}"]`)?.focus();
         },
         manual() {
             roster.push(newRosterAniimo());
@@ -6058,12 +6091,15 @@ async function loadRecipeIndex() {
     }
 }
 
-// The Recipes section's badge, e.g. "2 on · 3 skipped", so what's set shows while it's closed.
+// The Recipes section's badge, e.g. "2 off · 3 skipped", so what's set shows while it's closed.
 function renderRecipeCount() {
     const parts = [];
-    const on = [...unlockedSpecial].filter(name => SPECIAL_NAMES.has(name)
-        || (seasonActive() && currentSeason()?.recipeNotes.some(recipe => recipe.name === name))).length;
-    if (on) parts.push(translate('{n} on').replace('{n}', on));
+    const availableSpecial = [
+        ...SPECIAL_NAMES,
+        ...(seasonActive() ? (currentSeason()?.recipeNotes.map(recipe => recipe.name) || []) : []),
+    ];
+    const off = availableSpecial.filter(name => !unlockedSpecial.has(name)).length;
+    if (off) parts.push(translate('{n} off').replace('{n}', off));
     if (skippedRecipes.size) parts.push(translate('{n} skipped').replace('{n}', skippedRecipes.size));
     if (wantsCropVariety()) parts.push(translate('Variety'));
     const el = document.getElementById('recipe-count');

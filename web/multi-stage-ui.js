@@ -2037,11 +2037,11 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
 
         renderKpis(result);
 
-        const stageLabel = (st, idx) => {
+        const stageLabel = (st) => {
             const sub = st.subStageCount > 1 ? ` (${st.subStageIndex}/${st.subStageCount})` : '';
-            if (st.kind === 'level_up') return [`${idx + 1}. RV ${st.fromRv} → ${st.toRv}${sub}`, formatDurationDays(st.days)];
-            if (st.kind === 'processing') return [`${idx + 1}. ${translate('Stockpile')} · RV ${st.rv}${sub}`, `${formatDurationDays(st.days)} · +${formatCompact(st.netGain)}`];
-            return [`${idx + 1}. ${translate('RV {rv} Plan').replace('{rv}', String(st.rv))}`, `∞ · ${translate('by priorities')}`];
+            if (st.kind === 'level_up') return [`RV ${st.fromRv} → ${st.toRv}${sub}`, formatDurationDays(st.days)];
+            if (st.kind === 'processing') return [`RV ${st.rv} · ${translate('Spend stock')}${sub}`, `${formatDurationDays(st.days)} · +${formatCompact(st.netGain)}`];
+            return [`RV ${st.rv} · ${translate('Ongoing')}`, `∞ · ${translate('by priorities')}`];
         };
 
         const renderStageBody = () => {
@@ -2053,8 +2053,8 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             const tabsEl = document.getElementById('ms-stage-tabs');
             if (tabsEl) {
                 tabsEl.innerHTML = '';
-                result.stages.forEach((sItem, i) => {
-                    const [t] = stageLabel(sItem, i);
+                const makeTabBtn = (sItem, i) => {
+                    const [t] = stageLabel(sItem);
                     const teamCount = i > 0 ? (sItem.diff?.team?.length || 0) : 0;
                     const recipeCount = normalizeRecipesForCards(sItem.diff?.recipes || []).length;
                     const switchCount = sItem.switches?.length || 0;
@@ -2063,7 +2063,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                     const pct = total ? Math.round((done / total) * 100) : 0;
                     const durTxt = Number.isFinite(sItem.days) && sItem.days > 0 ? formatDurationDays(sItem.days) : '∞';
                     const coinsPerHour = (sItem.plan?.rate_per_second || 0) * 3600;
-                    const incTxt = `${formatCompact(coinsPerHour)} / ${translate('h')}`;
+                    const incTxt = `${formatCompact(coinsPerHour)}/${translate('h')}`;
                     const b = document.createElement('button');
                     b.type = 'button';
                     b.className = 'p1-tab';
@@ -2076,8 +2076,76 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                         renderStageBody();
                         onSelectStage?.(sItem, i);
                     };
-                    tabsEl.appendChild(b);
-                });
+                    return b;
+                };
+
+                const indexed = result.stages.map((sItem, i) => ({ sItem, i }));
+                const lvlItems = indexed.filter(x => x.sItem.kind === 'level_up');
+                const procItems = indexed.filter(x => x.sItem.kind === 'processing');
+                const steadyItems = indexed.filter(x => x.sItem.kind !== 'level_up' && x.sItem.kind !== 'processing');
+                const hasProcessing = procItems.length > 0;
+                const targetRv = result.route?.toRv ?? steadyItems[0]?.sItem?.rv ?? '';
+
+                const buildPhaseGroup = (cls, title, durTxt, items) => {
+                    const grp = document.createElement('div');
+                    grp.className = `ms-phase-group ${cls}`;
+                    grp.style.setProperty('--phase-span', String(items.length));
+                    const head = document.createElement('div');
+                    head.className = 'ms-phase-head';
+                    head.innerHTML = `<span>${esc(title)}</span>${durTxt ? `<span class="ms-phase-dur">${esc(durTxt)}</span>` : ''}`;
+                    grp.appendChild(head);
+
+                    const cards = document.createElement('div');
+                    cards.className = 'ms-phase-cards';
+                    if (items.length === 1) cards.classList.add('is-single');
+                    else if (items.length % 2 === 1) cards.classList.add('is-odd');
+
+                    items.forEach((item, pos) => {
+                        if (pos > 0) {
+                            const arr = document.createElement('span');
+                            arr.className = 'ms-step-arrow';
+                            arr.setAttribute('aria-hidden', 'true');
+                            arr.textContent = '›';
+                            cards.appendChild(arr);
+                        }
+                        cards.appendChild(makeTabBtn(item.sItem, item.i));
+                    });
+                    grp.appendChild(cards);
+                    return grp;
+                };
+
+                let phaseNum = 1;
+                if (lvlItems.length) {
+                    const lvlTitle = hasProcessing
+                        ? translate('Level up & save goods')
+                        : translate('Level up to RV {rv}').replace('{rv}', String(targetRv));
+                    const totalLvlDays = lvlItems.reduce((sum, x) => sum + (Number.isFinite(x.sItem.days) ? x.sItem.days : 0), 0);
+                    const lvlDur = lvlItems.length > 1 && totalLvlDays > 0 ? formatDurationDays(totalLvlDays) : '';
+                    tabsEl.appendChild(buildPhaseGroup('is-lvl', `${phaseNum++}. ${lvlTitle}`, lvlDur, lvlItems));
+                }
+
+                const procGroup = procItems.length
+                    ? buildPhaseGroup('is-proc', `${phaseNum++}. ${translate('Spend saved goods')}`, '', procItems)
+                    : null;
+                const steadyGroup = steadyItems.length
+                    ? buildPhaseGroup(
+                        'is-steady',
+                        `${phaseNum++}. ${hasProcessing ? translate('After stock runs out') : translate('After reaching RV {rv}').replace('{rv}', String(targetRv))}`,
+                        '',
+                        steadyItems
+                    )
+                    : null;
+
+                if (procGroup && steadyGroup) {
+                    const tail = document.createElement('div');
+                    tail.className = 'ms-phase-tail';
+                    tail.appendChild(procGroup);
+                    tail.appendChild(steadyGroup);
+                    tabsEl.appendChild(tail);
+                } else {
+                    if (procGroup) tabsEl.appendChild(procGroup);
+                    if (steadyGroup) tabsEl.appendChild(steadyGroup);
+                }
                 if (!tabsEl.dataset.keyInit) {
                     tabsEl.dataset.keyInit = '1';
                     tabsEl.addEventListener('keydown', (e) => {

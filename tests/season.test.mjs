@@ -127,6 +127,6 @@ test('E-mode and all seasonal recipe notes are enabled by default', async () => 
         'E-mode checkbox is checked by default in index.html');
     assert.match(appSource, /const SEASON_NOTE_NAMES = SEASONS\.flatMap\(s => s\.recipeNotes\.map\(r => r\.name\)\);/,
         'SEASON_NOTE_NAMES collects all seasonal recipe notes');
-    assert.match(appSource, /let unlockedSpecial = new Set\(SEASON_NOTE_NAMES\);/,
-        'unlockedSpecial initializes with all seasonal recipe notes enabled');
+    assert.match(appSource, /let unlockedSpecial = new Set\(\[\.\.\.SPECIAL_NAMES, \.\.\.SEASON_NOTE_NAMES\]\);/,
+        'unlockedSpecial initializes with all special recipes and seasonal recipe notes enabled');
 });

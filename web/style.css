@@ -3362,6 +3362,189 @@ details.explain p {
 }
 .roster-dialog-head .roster-x { min-width: 2.75rem; min-height: 2.75rem; }
 .roster-dialog .input-field { margin: 0; }
+.roster-catalog-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.45rem 0.65rem;
+}
+.roster-element-filter {
+    display: inline-flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    max-width: 100%;
+    overflow-x: auto;
+}
+.roster-prismana-filter {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+}
+.roster-filter-chip {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 0.76rem;
+    font-weight: 600;
+    padding: 0.28rem 0.56rem;
+    line-height: 1.25;
+}
+.roster-element-filter .roster-filter-chip {
+    margin-right: 2px;
+    flex-shrink: 0;
+}
+.roster-filter-chip[aria-pressed="true"] {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
+}
+.roster-el-btn {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 1.9rem;
+    height: 1.8rem;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ability);
+    cursor: pointer;
+    padding: 0;
+    flex-shrink: 0;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.roster-el-btn:hover {
+    background: color-mix(in srgb, var(--ability) 12%, transparent);
+}
+.roster-el-btn[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--ability) 20%, var(--surface));
+    border-color: var(--ability);
+}
+.roster-el-btn svg {
+    width: 68%;
+    height: 68%;
+}
+.roster-el-dot {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 1.35rem;
+    height: 1.35rem;
+    border-radius: 50%;
+    background: var(--ability);
+    color: #fff;
+    opacity: 0.85;
+    transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.roster-el-btn:hover .roster-el-dot,
+.roster-el-btn[aria-pressed="true"] .roster-el-dot {
+    opacity: 1;
+}
+.roster-el-dot img {
+    position: absolute;
+    inset: 12%;
+    width: 76%;
+    height: 76%;
+    object-fit: contain;
+}
+.roster-el-dot:has(img.loaded) svg { visibility: hidden; }
+.roster-missing-traits {
+    position: absolute;
+    top: 0.14rem;
+    right: 0.14rem;
+    width: 1.05rem;
+    height: 1.05rem;
+    border-radius: 999px;
+    background: var(--warning);
+    color: var(--on-accent);
+    font-size: 0.65rem;
+    font-weight: 800;
+    display: grid;
+    place-items: center;
+    line-height: 1;
+    pointer-events: none;
+    z-index: 2;
+}
+#roster-fill-status.roster-traits-hint {
+    color: var(--warning);
+    font-weight: 600;
+}
+.roster-pick-card {
+    position: relative;
+    display: flex;
+}
+#roster-catalog-results .roster-tile {
+    position: relative;
+}
+#roster-catalog-results .roster-tile.is-picked {
+    border-color: var(--accent);
+    box-shadow: inset 0 0 0 1px var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+}
+.roster-pick-badge {
+    position: absolute;
+    top: 0.25rem;
+    right: 0.25rem;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 1px 2px 1px 6px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: 0.72rem;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+}
+.roster-pick-badge[hidden] {
+    display: none;
+}
+.roster-pick-dec {
+    width: 1.15rem;
+    height: 1.15rem;
+    border-radius: 50%;
+    border: none;
+    background: color-mix(in srgb, var(--on-accent) 22%, transparent);
+    color: var(--on-accent);
+    font-size: 0.85rem;
+    font-weight: 800;
+    line-height: 1;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    padding: 0;
+}
+.roster-pick-dec:hover {
+    background: color-mix(in srgb, var(--on-accent) 36%, transparent);
+}
+.roster-confirm-btn {
+    background: var(--accent);
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+    color: var(--on-accent);
+    cursor: pointer;
+    font-weight: 700;
+    padding: 0.42rem 0.9rem;
+}
+.roster-confirm-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
 .roster-work-details {
     display: grid;
     gap: 0.28rem;
@@ -5966,10 +6149,11 @@ dialog .roster-x, #ms-bp-close, dialog .close-button { text-decoration: none !im
     font-size: 0.8rem; font-weight: 600; color: var(--text); cursor: pointer; white-space: nowrap;
 }
 .roster-bottombar {
-    display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.45rem 0.7rem;
     padding-top: 0.55rem; border-top: 1px dashed color-mix(in srgb, var(--border) 80%, transparent);
 }
-.roster-bottombar p { margin: 0; }
+.roster-bottombar .skip-add-btn { white-space: nowrap; flex-shrink: 0; }
+.roster-bottombar p { margin: 0; flex: 1 1 14rem; line-height: 1.35; }
 #modal-team .roster-dialog { position: fixed; inset: 0; margin: auto; }
 
 .footer-links { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.75rem; margin-bottom: 0.35rem; }
@@ -6089,15 +6273,22 @@ dialog .roster-x, #ms-bp-close, dialog .close-button { text-decoration: none !im
 .setup-only [data-results-panel="base"] #layout-card { display: none !important; }
 
 #multi-stage-card .p1-tabs {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-    gap: 0.45rem;
+    display: flex;
+    align-items: stretch;
+    gap: 0.65rem;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    margin-bottom: 0;
 }
 #multi-stage-card .p1-tab {
     display: flex;
     flex-direction: column;
     align-items: stretch;
+    justify-content: space-between;
     text-align: left;
+    flex: 1 1 0;
+    min-width: 132px;
+    padding: 0.48rem 0.56rem 0.42rem;
 }
 .ms-step-bar {
     display: block;
@@ -6517,38 +6708,114 @@ dialog#climate-guide-dialog.settings-dialog {
 }
 
 /* Stage progress track cards (#ms-stage-tabs) */
+.ms-phase-group {
+    display: flex;
+    flex-direction: column;
+    flex: var(--phase-span, 1) 1 0;
+    min-width: 0;
+}
+.ms-phase-tail {
+    display: contents;
+}
+.ms-phase-head {
+    font-size: 0.66rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    padding-bottom: 0.24rem;
+    margin-bottom: 0.42rem;
+    border-bottom: 2px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.35rem;
+    white-space: nowrap;
+    overflow: hidden;
+}
+.ms-phase-head > span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.ms-phase-dur {
+    font-weight: 500;
+    opacity: 0.82;
+    text-transform: none;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+}
+.ms-phase-group.is-lvl .ms-phase-head {
+    color: var(--accent);
+    border-bottom-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.ms-phase-group.is-proc .ms-phase-head {
+    color: var(--warning);
+    border-bottom-color: color-mix(in srgb, var(--warning) 60%, transparent);
+}
+.ms-phase-group.is-steady .ms-phase-head {
+    color: #7ea3c4;
+    border-bottom-color: rgba(126, 163, 196, 0.6);
+}
+:root.light .ms-phase-group.is-steady .ms-phase-head,
+.light .ms-phase-group.is-steady .ms-phase-head {
+    color: #24517a;
+    border-bottom-color: #7ea3c4;
+}
+.ms-phase-cards {
+    display: flex;
+    align-items: stretch;
+    gap: 0.32rem;
+    flex: 1;
+}
+.ms-step-arrow {
+    align-self: center;
+    color: var(--muted);
+    opacity: 0.65;
+    font-size: 0.9rem;
+    font-weight: 700;
+    flex-shrink: 0;
+    user-select: none;
+}
 .ms-tab-head {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    gap: 0.4rem;
+    gap: 0.35rem;
+}
+.ms-tab-head strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 .ms-tab-checks {
-    font-size: 0.72rem;
+    font-size: 0.7rem;
     font-weight: 700;
     opacity: 0.85;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
+    flex-shrink: 0;
 }
 .ms-tab-metrics {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.45rem;
+    gap: 0.3rem;
     margin-top: 0.22rem;
-    font-size: 0.77rem;
+    font-size: 0.72rem;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 .ms-tab-time {
     opacity: 0.9;
     white-space: nowrap;
+    flex-shrink: 0;
 }
 .ms-tab-income {
     display: inline-flex;
     align-items: center;
-    gap: 0.25rem;
+    gap: 0.22rem;
     font-weight: 700;
     white-space: nowrap;
+    flex-shrink: 0;
 }
 .ms-tab-coin {
     width: 13px;
@@ -6560,6 +6827,39 @@ dialog#climate-guide-dialog.settings-dialog {
 }
 #multi-stage-card .p1-tab[aria-selected="true"] .ms-step-bar > i {
     background: #ffffff;
+}
+@media (max-width: 720px) {
+    #multi-stage-card .p1-tabs {
+        flex-direction: column;
+        gap: 0.6rem;
+        overflow-x: visible;
+    }
+    #multi-stage-card .ms-phase-group {
+        flex: none;
+        width: 100%;
+    }
+    #multi-stage-card .ms-phase-cards {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.42rem;
+    }
+    #multi-stage-card .ms-phase-cards.is-single {
+        grid-template-columns: 1fr;
+    }
+    #multi-stage-card .ms-phase-cards.is-odd > .p1-tab:last-child {
+        grid-column: 1 / -1;
+    }
+    #multi-stage-card .p1-tab {
+        min-width: 0;
+    }
+    #multi-stage-card .ms-step-arrow {
+        display: none;
+    }
+    #multi-stage-card .ms-phase-tail {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.48rem;
+    }
 }
 
 /* Variant 1: hide redundant #plan-overview in multi-stage; compact pill strip in single-stage */
