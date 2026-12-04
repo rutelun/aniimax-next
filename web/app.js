@@ -6,7 +6,7 @@ import {scheduleProfiles} from './recipe-schedule-plan.js';
 import {splitPhaseTasks} from './phase-work.js';
 // Aniimax Web Application
 
-import { currentLocale, sourceAttribute, translate } from './i18n.js?v=ux-refresh-3';
+import { currentLocale, sourceAttribute, translate } from './i18n.js?v=ux-refresh-4';
 import './math-translation.js?v=ux-refresh-3';
 import { autoMaximizeSeasonPoints } from './season-planning.js?v=optional-season-points';
 import { normalizeMapStyle } from './map-style.js?v=production-groups';
@@ -1075,7 +1075,7 @@ async function initWasm() {
     try {
         const version = await callWorker('get_version');
         await loadRecipeIndex();
-        multiStageUi.setItemsData(recipeIndex);
+        if (typeof multiStageUi !== 'undefined') multiStageUi.setItemsData(recipeIndex);
         wasmReady = true;
         document.querySelector('#optimize-btn .btn-text').textContent = 'Find the best plan';
         resetPlanButton();

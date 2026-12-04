@@ -353,7 +353,7 @@ export async function tryPriorityPlan(pkg,input,options={}) {
         // Relaxed pair coverage is a strict relaxation of exact pair coverage.
         // If no solve ever used a relaxed pair variable (pair_relax = 0),
         // retrying with 400+ exact pair variables cannot succeed or tighten bounds.
-        if(!meta.usedPairRelax && (compactInput.level_up || compactInput.level_up_preview)){
+        if(!meta.usedPairRelax){
             if(fastIncumbent)options.onIncumbent?.(fastIncumbent);
             return null;
         }

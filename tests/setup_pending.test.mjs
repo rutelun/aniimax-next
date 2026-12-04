@@ -270,6 +270,11 @@ test('deferred reveal keeps results hidden through intermediate stages and revea
         translate: s => s,
         escapeText: s => s,
         formatNumber: String,
+        formatElapsed: () => '',
+        computeApproxProgress: () => 0,
+        simplePhaseLabel: () => '',
+        performance: { now: () => 0 },
+        progressTimer: null,
         formatGapPercent: String,
         prettyItem: s => s,
         facilityIconUrl: () => '',
@@ -280,6 +285,9 @@ test('deferred reveal keeps results hidden through intermediate stages and revea
         renderGoalTargets() {},
         renderHomelandLayout() { calls.layout++; },
         renderSeedTable() {},
+        renderFlowCarryStrip() {},
+        activeMultiStage: null,
+        activePrevStage: null,
         renderLevelUp() {},
         renderProfitBreakdown() {},
         renderFacilityPlan() {},
@@ -287,6 +295,8 @@ test('deferred reveal keeps results hidden through intermediate stages and revea
         refreshRosterTileWorkloads() {},
         drawLayout() { calls.draw++; },
         updateResultsNav() { calls.nav++; },
+        setResultsTab() {},
+        activeResultsTab: 'base',
         clearResultsStale() { calls.stale++; },
         scrollSmoothly() { calls.scroll++; },
         announcePlanner(msg) { calls.announce.push(msg); },
@@ -306,6 +316,7 @@ test('deferred reveal keeps results hidden through intermediate stages and revea
         lastLayout: null,
         planContext: { skipped: [] },
         rateUnitChosen: false,
+        globalRateMode: 'day',
         unverifiedRowKeys: new Set(),
         planResultsDeferred: false,
         pendingPlanScroll: false,
@@ -360,8 +371,7 @@ test('deferred reveal keeps results hidden through intermediate stages and revea
     assert.equal(calls.stale, 1);
     assert.equal(calls.scroll, 1);
     assert.equal(calls.announce.length, 1);
-    assert.equal(element('solve-progress').classList.contains('is-complete'), true);
-    assert.match(element('solve-progress').innerHTML, /Plan ready/);
+    assert.equal(element('solve-progress').style.display, 'none');
 
     // 2. Cancel during deferred run clears deferred state and does NOT claim 'Plan ready'
     run(`hidePlanResults({ scroll: true });

@@ -91,7 +91,7 @@ assert.equal(translate('unmapped term'), 'unmapped term');
 assert.equal(translate('Unknown status'), 'Unknown status');
 assert.equal(translate('Home Coins/min'), 'Монеты дома/мин');
 assert.equal(translate('Plot 1'), 'Участок 1');
-assert.equal(translate('RV 13'), 'Автодом 13');
+assert.equal(translate('RV 13'), 'RV 13');
 assert.equal(translate('Farmland, Wheat, 20 trips/hour · 2.0 tiles from storage'), 'Пахотная земля, Пшеница, 20 рейсов/ч · расстояние до склада: 2.0 клет.');
 assert.equal(translate('Storage Unit, Where everything is carried, 20 trips/hour'), 'Склад, сюда доставляют всё произведённое, 20 рейсов/ч');
 assert.equal(translate('Fire: Cooking, smelting and heat'), 'Огонь: Готовка, плавка и нагрев');
