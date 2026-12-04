@@ -16,7 +16,7 @@ import {searchRecipeSwitches,validateWorkshopCapacity} from './recipe-switch-sea
 import {refineStaffing, refineClimate} from './staffing-search.js';
 import {economicWorkers} from './economic-parallel.js';
 import {comparePlans} from './opportunity-comparison.js';
-import {planMultiStage, defaultSolveSingleStage, applyFutureRvProcessing} from './multi-stage-plan.js?v=multi-stage-131';
+import {planMultiStage, defaultSolveSingleStage, applyFutureRvProcessing} from './multi-stage-plan.js?v=multi-stage-135';
 
 const plannerWorkerUrl = import.meta.url;
 const load = new URL(plannerWorkerUrl).search;
@@ -1214,12 +1214,19 @@ self.onmessage = async (event) => {
             self.postMessage({ id, ok: true, result: null });
             return;
         }
+        const solveStageWithSwitches = async (p, h, stageInput, opts) => {
+            let plan = await defaultSolveSingleStage(p, h, stageInput, opts);
+            if (plan?.success && !opts?.skipStaffingRefine && stageInput.always_running && switchingWorkshops(stageInput).length > 0) {
+                plan = await withRecipeSwitches(p, stageInput, plan);
+            }
+            return plan;
+        };
         if (type === 'solve_single_stage') {
             const parsed = JSON.parse(payload);
             const stageInput = parsed?.input ?? parsed;
             const opts = parsed?.input ? parsed.opts : undefined;
             const highs = await newHighs();
-            const plan = await defaultSolveSingleStage(pkg, highs, stageInput, opts);
+            const plan = await solveStageWithSwitches(pkg, highs, stageInput, opts);
             self.postMessage({ id, ok: true, result: JSON.stringify(plan) });
             return;
         }
@@ -1258,6 +1265,7 @@ self.onmessage = async (event) => {
                 pkg,
                 highs,
                 ...input,
+                solveSingleStage: (stageInput, opts) => solveStageWithSwitches(pkg, highs, stageInput, opts),
                 solveParallel,
                 onProgress: (info) => self.postMessage({ id, type: 'progress', count: { multiStage: info } }),
             });

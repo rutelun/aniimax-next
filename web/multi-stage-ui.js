@@ -143,7 +143,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
     let activeCat = 'All';
     let lastResult = null;
     let activeStageIdx = 0;
-    let rateUnit = 'day';
+    let rateUnit = 'hour';
     let currentRenderBody = null;
     const doneByStage = {};
     const itemEnvMap = new Map();
@@ -848,7 +848,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             const byItem = new Map();
             for (const step of plan?.coin_items || []) {
                 if (step.status !== 'producing' || step.facility !== fac || !step.item_name) continue;
-                const busy = step.busy_units ?? step.facility_count ?? step.units ?? 0;
+                const busy = step.facility_count ?? step.units ?? step.busy_units ?? 0;
                 if (!(busy > 1e-4)) continue;
                 byItem.set(step.item_name, (byItem.get(step.item_name) || 0) + busy);
             }
@@ -1979,14 +1979,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                     const pct = total ? Math.round((done / total) * 100) : 0;
                     const durTxt = Number.isFinite(sItem.days) && sItem.days > 0 ? formatDurationDays(sItem.days) : '∞';
                     const coinsPerHour = (sItem.plan?.rate_per_second || 0) * 3600;
-                    let incTxt = '';
-                    if (rateUnit === 'hour') {
-                        incTxt = `${formatCompact(coinsPerHour)} / ${translate('h')}`;
-                    } else if (rateUnit === 'rv' && Number.isFinite(sItem.days) && sItem.days > 0) {
-                        incTxt = formatCompact(coinsPerHour * 24 * sItem.days);
-                    } else {
-                        incTxt = `${formatCompact(coinsPerHour * 24)} / ${translate('d')}`;
-                    }
+                    const incTxt = `${formatCompact(coinsPerHour)} / ${translate('h')}`;
                     const b = document.createElement('button');
                     b.type = 'button';
                     b.className = 'p1-tab';

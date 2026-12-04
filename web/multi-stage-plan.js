@@ -702,13 +702,55 @@ export function computeStageSwitches(plan, durationDays) {
         else merged.set(key, { ...sw, count: sw.count || 1 });
     };
 
+    if (plan?.recipe_schedule?.phases?.length > 1) {
+        const schedule = plan.recipe_schedule;
+        const jobById = new Map((schedule.jobs || []).map(j => [j.id, j]));
+        const facCount = new Map();
+        const bldgInfo = new Map();
+        for (const b of schedule.buildings || []) {
+            const num = (facCount.get(b.facility) || 0) + 1;
+            facCount.set(b.facility, num);
+            bldgInfo.set(b.id, { facility: b.facility, buildingNum: num });
+        }
+        const totalSec = schedule.phases.reduce((s, p) => s + (p.duration || 0), 0) || 86400;
+        const horizonDays = (Number.isFinite(durationDays) && durationDays > 1e-3) ? durationDays : 30;
+        const lastItemByBuilding = new Map();
+        let elapsed = 0;
+        for (const phase of schedule.phases) {
+            for (const a of phase.assignments || []) {
+                const job = jobById.get(a.job);
+                const info = bldgInfo.get(a.building);
+                if (!job?.item || !info?.facility) continue;
+                const prevItem = lastItemByBuilding.get(a.building);
+                if (prevItem && prevItem !== job.item && elapsed > 0) {
+                    const afterDays = (elapsed / totalSec) * horizonDays;
+                    pushSwitch({
+                        afterDays,
+                        afterHours: Math.max(1, Math.round(afterDays * 24)),
+                        facility: info.facility,
+                        buildingNum: info.buildingNum,
+                        count: 1,
+                        fromItem: prevItem,
+                        toItem: job.item,
+                        recurringDaily: false,
+                    });
+                }
+                lastItemByBuilding.set(a.building, job.item);
+            }
+            elapsed += phase.duration || 0;
+        }
+        if (merged.size > 0) {
+            return Array.from(merged.values()).sort((a, b) => a.afterHours - b.afterHours || a.facility.localeCompare(b.facility) || (a.buildingNum || 0) - (b.buildingNum || 0));
+        }
+    }
+
     if (Number.isFinite(durationDays) && durationDays > 1e-3) {
         for (const facility of Object.keys(materialChains)) {
             const chain = materialChains[facility];
             const byItem = new Map();
             for (const step of plan?.coin_items || []) {
                 if (step.status !== 'producing' || step.facility !== facility || !step.item_name) continue;
-                const busy = step.busy_units ?? step.facility_count ?? step.units ?? 0;
+                const busy = step.facility_count ?? step.units ?? step.busy_units ?? 0;
                 if (!(busy > 1e-4)) continue;
                 const prev = byItem.get(step.item_name) || { item: step.item_name, busy: 0 };
                 prev.busy += busy;
@@ -2576,7 +2618,7 @@ export async function planMultiStage({
     };
 
     // Step A: Solve final steady-state plan on RV M
-    const useJointModel = typeof pkg?.exact_multi_stage_problem === 'function';
+    const useJointModel = Boolean(includeProcessing) && typeof pkg?.exact_multi_stage_problem === 'function';
     const isRosterPlan = cleanBase.aniimo === 'roster' || Boolean(cleanBase.roster);
     const coinsIdx = priorities.indexOf('coins');
     const beforeCoins = new Set((coinsIdx >= 0 ? priorities.slice(0, coinsIdx) : priorities).filter(p => p && p !== 'level_up' && p !== 'coins'));
@@ -2613,7 +2655,7 @@ export async function planMultiStage({
         doneSteps++;
         return { finalPlan: fp, finalPrimaryRate: fpPrimaryRate, finalCoinsPerDay: fpCoinsPerDay, finalFloors: fpFloors };
     };
-    const parallelFinal = Boolean(solveParallel && useJointModel);
+    const parallelFinal = Boolean(solveParallel && (useJointModel || !includeProcessing));
     const finalPromise = parallelFinal ? solveParallel(finalInput) : null;
     let finalPlan = null;
     let finalPrimaryRate = 0;
@@ -3039,7 +3081,7 @@ export async function planMultiStage({
                 }
             } catch (_) { /* keep non-switching stageDays */ }
         }
-        const finalStagePlan = useJointModel
+        const finalStagePlan = (useJointModel || !includeProcessing)
             ? (swDecodedPlan || chosen.plan)
             : await refineWithFutureStock(
                 pkg, highs, baseStageInput, ownedFacilities, stageCostList, currentStock, chosen.plan, stageDays,
