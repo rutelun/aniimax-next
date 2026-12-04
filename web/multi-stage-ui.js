@@ -152,6 +152,8 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
     const boughtSeeds = new Set();
     let stageSeeds = [];
     let stagePlanRecipes = [];
+    let stagePlan = null;
+    let stagePlanDays = null;
     let stageRecipeMeta = {};
     let seedsHorizonLabel = '';
     let onGotoLayoutCb = null;
@@ -837,12 +839,84 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         return out;
     };
 
+    const extractScheduleSwitches = (plan, durationDays) => {
+        const schedule = plan?.recipe_schedule;
+        if (!(schedule?.phases?.length > 1)) return [];
+        const merged = new Map();
+        const jobById = new Map((schedule.jobs || []).map(j => [j.id, j]));
+        const facCount = new Map();
+        const bldgInfo = new Map();
+        for (const b of schedule.buildings || []) {
+            const num = (facCount.get(b.facility) || 0) + 1;
+            facCount.set(b.facility, num);
+            bldgInfo.set(b.id, { facility: b.facility, buildingNum: num });
+        }
+        const totalSec = schedule.phases.reduce((s, p) => s + (p.duration || 0), 0) || 86400;
+        const horizonDays = (Number.isFinite(durationDays) && durationDays > 1e-3) ? durationDays : 30;
+        const lastItemByBuilding = new Map();
+        let elapsed = 0;
+        for (const phase of schedule.phases) {
+            for (const a of phase.assignments || []) {
+                const job = jobById.get(a.job);
+                const info = bldgInfo.get(a.building);
+                if (!job?.item || !info?.facility) continue;
+                const prevItem = lastItemByBuilding.get(a.building);
+                if (prevItem && prevItem !== job.item && elapsed > 0) {
+                    const afterDays = (elapsed / totalSec) * horizonDays;
+                    const afterHours = Math.max(1, Math.round(afterDays * 24));
+                    const key = `f:${afterHours}:${info.facility}:${info.buildingNum}:${prevItem}:${job.item}`;
+                    const prev = merged.get(key);
+                    if (prev) prev.count += 1;
+                    else merged.set(key, { afterDays, afterHours, facility: info.facility, buildingNum: info.buildingNum, count: 1, fromItem: prevItem, toItem: job.item, recurringDaily: false });
+                }
+                lastItemByBuilding.set(a.building, job.item);
+            }
+            elapsed += phase.duration || 0;
+        }
+        return Array.from(merged.values()).sort((a, b) => a.afterHours - b.afterHours || a.facility.localeCompare(b.facility) || (a.buildingNum || 0) - (b.buildingNum || 0));
+    };
+
     const computeWorkshopInitialSlots = (plan, switches = []) => {
         const switchedFacs = new Set((switches || []).map(sw => sw.facility));
         const slotsByKey = new Map();
         const switchedSet = new Set();
+        const schedule = plan?.recipe_schedule;
+        if (schedule?.phases?.length > 0 && schedule.buildings?.length > 0) {
+            const jobById = new Map((schedule.jobs || []).map(j => [j.id, j]));
+            const facCount = new Map();
+            const bldgMeta = new Map();
+            const facPresent = new Set();
+            for (const b of schedule.buildings) {
+                const num = (facCount.get(b.facility) || 0) + 1;
+                facCount.set(b.facility, num);
+                bldgMeta.set(b.id, { facility: b.facility, num, elec: b.electric_level != null });
+                facPresent.add(b.facility);
+            }
+            const firstAssign = new Map();
+            for (const phase of schedule.phases) {
+                for (const a of phase.assignments || []) {
+                    if (firstAssign.has(a.building)) continue;
+                    const job = jobById.get(a.job);
+                    if (job?.item) firstAssign.set(a.building, job.item);
+                }
+            }
+            for (const fac of facPresent) {
+                if (!switchedFacs.has(fac) && schedule.phases.length <= 1) continue;
+                switchedSet.add(fac);
+            }
+            for (const [bId, item] of firstAssign.entries()) {
+                const meta = bldgMeta.get(bId);
+                if (!meta || !switchedSet.has(meta.facility)) continue;
+                const kAll = `${meta.facility}|${item}`;
+                const kMode = `${meta.facility}|${item}|${meta.elec ? 1 : 0}`;
+                if (!slotsByKey.has(kAll)) slotsByKey.set(kAll, []);
+                if (!slotsByKey.has(kMode)) slotsByKey.set(kMode, []);
+                slotsByKey.get(kAll).push(meta.num);
+                slotsByKey.get(kMode).push(meta.num);
+            }
+        }
         for (const fac of RV_MAT_FACILITIES) {
-            if (!switchedFacs.has(fac)) continue;
+            if (switchedSet.has(fac) || !switchedFacs.has(fac)) continue;
             switchedSet.add(fac);
             const chain = materialChains[fac] || [];
             const byItem = new Map();
@@ -964,6 +1038,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             const wsInit = computeWorkshopInitialSlots(stage?.plan, stage?.switches || stage?.diff?.switches || []);
             const recList = sortRecipesForCards(normalizeRecipesForCards(stage?.diff?.recipes || []));
             const stageEntries = [];
+            const usedWsKey = new Set();
             for (const it of recList) {
                 const fac = it.facility || '';
                 const fm = getFacMap(fac);
@@ -971,7 +1046,13 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 const count = it.count || 1;
                 if (wsInit.switchedSet.has(fac)) {
                     if (it.kind === 'add' || it.kind === 'swap' || it.kind === 'mode') {
-                        const wsSlots = wsInit.slotsByKey.get(`${fac}|${itemKeyId}`) || [];
+                        const modeSuffix = typeof it.electric === 'boolean' ? `|${it.electric ? 1 : 0}` : '';
+                        const dedupKey = `${fac}|${itemKeyId}${modeSuffix || '|any'}`;
+                        if (usedWsKey.has(dedupKey)) continue;
+                        usedWsKey.add(dedupKey);
+                        const wsSlots = (modeSuffix ? wsInit.slotsByKey.get(`${fac}|${itemKeyId}${modeSuffix}`) : null)
+                            ?? wsInit.slotsByKey.get(`${fac}|${itemKeyId}`)
+                            ?? [];
                         if (it.kind === 'add' && wsSlots.length === 0) {
                             continue;
                         }
@@ -1067,9 +1148,12 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         pushUpgrades((d.upgrades || []).filter(u => u.kind === 'module'), 'Modules', 'up');
         pushUpgrades((d.upgrades || []).filter(u => u.kind !== 'module'), 'Upgrades', 'up');
 
+        const stageSwitches = (st?.switches?.length ? st.switches : null)
+            || (d.switches?.length ? d.switches : null)
+            || extractScheduleSwitches(st?.plan || stagePlan, st?.days ?? stagePlanDays);
         const stageListForSlots = (isMultiStageVisible && lastResult?.stages?.length)
             ? lastResult.stages
-            : [{ diff: d, plan: st?.plan || null, switches: st?.switches || d.switches || [] }];
+            : [{ diff: d, plan: st?.plan || stagePlan, switches: stageSwitches }];
         const slotIdx = (isMultiStageVisible && lastResult?.stages?.length) ? activeStageIdx : 0;
         const { entries: recipeEntries, maxSlotByFac, switchedSet } = computePersistentStageSlots(stageListForSlots, slotIdx);
 
@@ -1247,7 +1331,6 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             return translate('Switch after {h}h').replace('{h}', String(h));
         };
 
-        const stageSwitches = st?.switches || d.switches || [];
         stageSwitches.forEach((sw) => {
             const fromName = formatName(sw.fromItem);
             const toName = formatName(sw.toItem);
@@ -2154,11 +2237,13 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         enhancePriorityList,
         renderMultiStageResult,
         hideMultiStageResult,
-        setStageSeeds: ({ seeds = [], horizonLabel = '', recipeMeta = null, planRecipes = null, onGotoLayout = null, onOpenClimateGuide = null, getClimateDiagrams = null } = {}) => {
+        setStageSeeds: ({ seeds = [], horizonLabel = '', recipeMeta = null, planRecipes = null, plan = null, planDays = null, onGotoLayout = null, onOpenClimateGuide = null, getClimateDiagrams = null } = {}) => {
             stageSeeds = seeds;
             seedsHorizonLabel = horizonLabel;
             if (recipeMeta !== null) stageRecipeMeta = recipeMeta;
             if (planRecipes !== null) stagePlanRecipes = planRecipes;
+            if (plan !== null) stagePlan = plan;
+            stagePlanDays = planDays;
             if (onGotoLayout) onGotoLayoutCb = onGotoLayout;
             if (onOpenClimateGuide) onOpenClimateGuideCb = onOpenClimateGuide;
             if (getClimateDiagrams) getClimateDiagramsCb = getClimateDiagrams;

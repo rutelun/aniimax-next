@@ -19,7 +19,7 @@ import { questIncome } from './quest-income.js';
 import { splitProductionSites } from './physical-production.js';
 import { cropPeakInput, selectCropPeakTeam, criticalCropJob } from './crop-peaks.js?v=team-support';
 import { withCropSupport } from './crop-support.js?v=team-support';
-import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-56';
+import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-57';
 
 const multiStageUi = initMultiStageUi({
     getHomeLevel: () => selectedHomeLevel(),
@@ -6897,11 +6897,14 @@ function renderSeedTable(plan) {
     }
     const planRecipes = [...recipeGroups.values()];
 
+    const planSec = plan?.level_up_preview?.seconds ?? plan?.level_up?.seconds;
     multiStageUi.setStageSeeds({
         seeds,
         horizonLabel,
         recipeMeta: buildStageRecipeMeta(plan),
         planRecipes,
+        plan,
+        planDays: Number.isFinite(planSec) && planSec > 0 ? planSec / 86400 : null,
         onGotoLayout: goToHomelandLayout,
         onOpenClimateGuide: openClimateGuide,
         getClimateDiagrams: getClimateGuideArticles,
