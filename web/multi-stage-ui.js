@@ -952,7 +952,8 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                     if (cursor >= 1 - 1e-4) {
                         cursor -= 1;
                         machineNum += 1;
-                        if (cursor <= 0.01) cursor = 0;
+                        if (cursor > 1e-4) f.slots.push(machineNum);
+                        else cursor = 0;
                     }
                 }
             } else if (fractional.length === 1) {
