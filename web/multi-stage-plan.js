@@ -693,7 +693,7 @@ function withWorkshopSwitching(stageInput, alwaysRunning, rvCostItems = [], forc
  * Compute timed workshop recipe switches (Woodworking Bench & Chimney Kiln) for finite stages.
  * Packs fractional machine shares across `[0, durationDays]` in chain order.
  */
-export function computeStageSwitches(plan, durationDays) {
+export function computeStageSwitches(plan, durationDays, switchedFacilities = null) {
     const merged = new Map();
     const pushSwitch = (sw) => {
         const key = `${sw.recurringDaily ? 'd' : 'f'}:${sw.afterHours}:${sw.facility}:${sw.buildingNum || 0}:${sw.fromItem}:${sw.toItem}`;
@@ -747,10 +747,13 @@ export function computeStageSwitches(plan, durationDays) {
     if (Number.isFinite(durationDays) && durationDays > 1e-3) {
         for (const facility of Object.keys(materialChains)) {
             const chain = materialChains[facility];
+            const isSwitchedFac = Array.isArray(switchedFacilities) && switchedFacilities.includes(facility);
             const byItem = new Map();
             for (const step of plan?.coin_items || []) {
                 if (step.status !== 'producing' || step.facility !== facility || !step.item_name) continue;
-                const busy = step.facility_count ?? step.units ?? step.busy_units ?? 0;
+                const busy = isSwitchedFac
+                    ? (step.busy_units ?? step.facility_count ?? step.units ?? 0)
+                    : (step.facility_count ?? step.units ?? step.busy_units ?? 0);
                 if (!(busy > 1e-4)) continue;
                 const prev = byItem.get(step.item_name) || { item: step.item_name, busy: 0 };
                 prev.busy += busy;
@@ -759,10 +762,10 @@ export function computeStageSwitches(plan, durationDays) {
             const fractional = [];
             let totalWhole = 0;
             for (const entry of byItem.values()) {
-                const whole = Math.floor(entry.busy + 0.02);
+                const whole = Math.floor(entry.busy + 1e-4);
                 totalWhole += whole;
                 const rem = entry.busy - whole;
-                if (rem > 0.02 && rem < 0.98) {
+                if (rem > 1e-4 && rem < 1 - 1e-4) {
                     fractional.push({ item: entry.item, share: rem });
                 }
             }
@@ -3130,6 +3133,7 @@ export async function planMultiStage({
             rvCoinCost: rvCost.coins,
             upgradeCoinCost: stageUpCoins,
             baselineCoinsPerDay: Math.max(chosen.baselineRatePerSec || 0, chosen.plan.rate_per_second || 0, finalStagePlan.rate_per_second || 0) * 86400,
+            useWorkshopSwitching: stageSwitchFacs,
             plan: finalStagePlan,
             carry,
             diff,
@@ -3216,7 +3220,7 @@ export async function planMultiStage({
                     .map(([item, q]) => [item, Math.round(q)])
                     .sort((a, b) => b[1] - a[1]);
                 const diff = computeStageDiff(prevPlan, stPlan, spec.upgrades, recipeLevelByName, cleanBase.roster?.members || null);
-                const switches = computeStageSwitches(stPlan, spec.days);
+                const switches = computeStageSwitches(stPlan, spec.days, spec.useWorkshopSwitching);
                 diff.switches = switches;
                 rushStages.push({
                     id: spec.id,
@@ -3380,7 +3384,7 @@ export async function planMultiStage({
     const stages = [...rushStages, ...processingStages, finalStage];
     for (const st of stages) {
         if (!st.switches) {
-            st.switches = computeStageSwitches(st.plan, st.days);
+            st.switches = computeStageSwitches(st.plan, st.days, st.useWorkshopSwitching);
             if (st.diff) st.diff.switches = st.switches;
         }
     }

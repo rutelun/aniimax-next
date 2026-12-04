@@ -922,18 +922,18 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             const byItem = new Map();
             for (const step of plan?.coin_items || []) {
                 if (step.status !== 'producing' || step.facility !== fac || !step.item_name) continue;
-                const busy = step.facility_count ?? step.units ?? step.busy_units ?? 0;
+                const busy = step.busy_units ?? step.facility_count ?? step.units ?? 0;
                 if (!(busy > 1e-4)) continue;
                 byItem.set(step.item_name, (byItem.get(step.item_name) || 0) + busy);
             }
             let nextWhole = 1;
             const fractional = [];
             for (const [item, busy] of byItem.entries()) {
-                const whole = Math.floor(busy + 0.02);
+                const whole = Math.floor(busy + 1e-4);
                 const slots = [];
                 for (let j = 0; j < whole; j++) slots.push(nextWhole++);
                 const rem = busy - whole;
-                if (rem > 0.02 && rem < 0.98) {
+                if (rem > 1e-4 && rem < 1 - 1e-4) {
                     fractional.push({ item, share: rem, slots });
                 }
                 slotsByKey.set(`${fac}|${item}`, slots);
