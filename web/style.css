@@ -3207,9 +3207,15 @@ details.explain p {
     position: absolute;
     inset: 0;
 }
-.roster-portrait::before, .roster-portrait-fill::before { clip-path: var(--hex); }
+.roster-portrait::before, .roster-portrait-fill, .roster-portrait-fill::before {
+    -webkit-clip-path: var(--hex);
+    clip-path: var(--hex);
+}
 .roster-portrait::before { content: ""; background: #48516a; }
-.roster-portrait.prismana::before { background: linear-gradient(145deg, #a68aff, #98b6ff 40%, #f1a5fb 75%); }
+.roster-portrait.prismana::before {
+    inset: -1px;
+    background: linear-gradient(145deg, #a68aff, #98b6ff 40%, #f1a5fb 75%);
+}
 .roster-portrait-fill {
     inset: 2.5px;
     display: grid;
@@ -3224,7 +3230,6 @@ details.explain p {
 .roster-portrait.prismana .roster-portrait-fill::before {
     background: linear-gradient(145deg, #ffdad7 2%, #bfc7f6 28%, #fff1c9 53%, #bd9adf 92%);
 }
-.roster-portrait.prismana { filter: drop-shadow(0 0 0.28rem #a17be97d); }
 .roster-portrait-fill > span { position: relative; }
 .roster-portrait-fill > span:has(svg) { width: 46%; }
 .roster-portrait-fill > span > svg { display: block; width: 100%; }
@@ -3235,7 +3240,6 @@ details.explain p {
     height: 84%;
     object-fit: contain;
 }
-.roster-portrait.game-head .roster-portrait-fill { clip-path: var(--hex); }
 .roster-portrait.game-head img {
     inset: -5%;
     width: 110%;
@@ -4328,6 +4332,14 @@ html { scroll-padding-top: 0.8rem; }
 .production-portrait, .production-portrait-art {
     display: grid;
     place-items: center;
+    -webkit-clip-path: polygon(
+        44.5% 2.7%, 50% 1.35%, 55.5% 2.7%,
+        94.5% 22.2%, 98.625% 25.8%, 100% 31%,
+        100% 69%, 98.625% 74.2%, 94.5% 77.8%,
+        55.5% 97.3%, 50% 98.65%, 44.5% 97.3%,
+        5.5% 77.8%, 1.375% 74.2%, 0% 69%,
+        0% 31%, 1.375% 25.8%, 5.5% 22.2%
+    );
     clip-path: polygon(
         44.5% 2.7%, 50% 1.35%, 55.5% 2.7%,
         94.5% 22.2%, 98.625% 25.8%, 100% 31%,
