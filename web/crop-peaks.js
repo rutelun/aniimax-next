@@ -385,7 +385,16 @@ export function selectCropPeakTeam({members,counts,permanent=[],jobs,outside=[],
         const myJobs=jobs.filter(j=>(!j.eligibleMembers||j.eligibleMembers.includes(id))&&Number.isFinite(j.seconds[id]));
         return myJobs.length>0&&myJobs.every(j=>members.some((m,other)=>other!==id&&!isRarePool(m)&&(!j.eligibleMembers||j.eligibleMembers.includes(other))&&Number.isFinite(j.seconds[other])));
     };
-    const recommendable=id=>!isRarePool(members[id])||!hasNonRareForJob(id);
+    const isStrictlyDominatedForCrops=id=>{
+        const m=members[id];
+        if(!m||isRarePool(m))return false;
+        const myJobs=jobs.filter(j=>(!j.eligibleMembers||j.eligibleMembers.includes(id))&&Number.isFinite(j.seconds[id]));
+        if(!myJobs.length)return false;
+        return members.some((other,oid)=>oid!==id&&!isRarePool(other)
+            && myJobs.every(j=>(!j.eligibleMembers||j.eligibleMembers.includes(oid))&&Number.isFinite(j.seconds[oid])&&j.seconds[oid]<=j.seconds[id]+EPS)
+            && myJobs.some(j=>j.seconds[oid]<j.seconds[id]-EPS));
+    };
+    const recommendable=id=>(!isRarePool(members[id])||!hasNonRareForJob(id))&&!isStrictlyDominatedForCrops(id);
     const proposed=[...active];
     const recommendation=recommend&&!meetsTarget(result)
         ?improve(proposed,result,recommendable,active):result;

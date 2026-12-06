@@ -34,6 +34,7 @@ function page() {
         ENVIRONMENT_BUILDING_ABILITY: {}, RESIDENT_FACILITIES: [], FACILITIES: [], workerTravelSeconds,
         ANIIMO_MAX: [26], layoutHomeLevel: () => 1, aniimoCatalog: { entries: [] }, recipeIndex: [],
         rosterCatalogId: id => id ?? null,
+        useRosterBestPersonalities: () => false,
         buildPrismanaSearchRoster: ({ userRoster }) => ({ members: userRoster, templates: {} }),
     };
     const run = code => runInNewContext(code, context);

@@ -373,3 +373,39 @@ test('redistributeTeamHauling caps TASK_SWITCHING so phaseBusy never exceeds 1 w
         for (const p of s.phaseBusy) assert.ok(p <= 1 + 1e-6, `phaseBusy ${p} must stay <= 1`);
     }
 });
+
+test('shiftImportantTraits skips slack Mine/Well and avoids opposing traits on a single shift', () => {
+    const plan = {
+        coin_items: [
+            { facility: 'Well', item_name: 'fresh_water', status: 'producing', facility_count: 4, busy_units: 0.8 },
+            { facility: 'Mine', item_name: 'silver_ore', status: 'producing', facility_count: 10, busy_units: 9.8 },
+            { facility: 'Chimney Kiln', item_name: 'coarse_sifted_ore', status: 'producing', facility_count: 4, busy_units: 3.9 },
+            { facility: 'Blazing Stove', item_name: 'strawberry_candy', status: 'producing', facility_count: 2, busy_units: 1.7 },
+        ],
+    };
+    const slackWater = {
+        busy: 0.35,
+        abilities: { Water: 4, Hauling: 4 },
+        personalities: ['Faithful', 'Energetic'],
+        allocations: [{ facility: 'Well', ability: 'Water', busy: 0.25 }],
+    };
+    const tightMiner = {
+        busy: 0.95,
+        abilities: { Earth: 4 },
+        personalities: ['Playful'],
+        allocations: [{ facility: 'Mine', ability: 'Earth', busy: 0.95 }],
+    };
+    const dualFire = {
+        busy: 0.9,
+        abilities: { Fire: 4 },
+        personalities: ['Practical', 'Nimble'],
+        allocations: [
+            { facility: 'Chimney Kiln', ability: 'Fire', busy: 0.5 },
+            { facility: 'Blazing Stove', ability: 'Fire', busy: 0.4 },
+        ],
+    };
+    const traits = shiftImportantTraits([slackWater, tightMiner, dualFire], plan, { checkAllocPersonality: false });
+    assert.deepEqual(traits[0], [], 'slack Well (20% load, 35% busy) does not need Faithful');
+    assert.deepEqual(traits[1], ['Playful'], 'bottlenecked Mine (98% load) needs Playful');
+    assert.deepEqual(traits[2], ['Practical'], 'opposing Practical/Nimble picks only tighter bottleneck Chimney Kiln');
+});

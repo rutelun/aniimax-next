@@ -3254,6 +3254,22 @@ details.explain p {
     text-align: center;
     letter-spacing: 0.02em;
 }
+.roster-trait-badge.is-override {
+    background: #f5b83d;
+    color: #15222a;
+    box-shadow: 0 0 0 1px rgba(245, 184, 61, 0.35);
+}
+.roster-override-legend {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin: 0 0 0.55rem;
+}
+.roster-override-legend .roster-trait-badge {
+    position: static;
+    display: inline-block;
+    flex-shrink: 0;
+}
 .roster-tile.is-assigned:not(.is-suggested) .roster-portrait::after {
     content: "";
     position: absolute;
@@ -6139,13 +6155,16 @@ dialog .roster-x, #ms-bp-close, dialog .close-button { text-decoration: none !im
     display: flex; flex-direction: column; gap: 0.72rem; grid-template-columns: none;
 }
 .roster-topbar {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.85rem;
 }
 #modal-team #roster-filter {
-    flex: 1; min-width: 170px; padding: 0.36rem 0.65rem; font-size: 0.82rem;
+    flex: 1 1 150px; min-width: 150px; padding: 0.36rem 0.65rem; font-size: 0.82rem;
+}
+.roster-topbar-switches {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.9rem; margin-left: auto;
 }
 .roster-names-switch {
-    display: inline-flex; align-items: center; gap: 0.45rem; margin-left: auto;
+    display: inline-flex; align-items: center; gap: 0.45rem;
     font-size: 0.8rem; font-weight: 600; color: var(--text); cursor: pointer; white-space: nowrap;
 }
 .roster-bottombar {
@@ -7409,6 +7428,7 @@ dialog#climate-guide-dialog.settings-dialog {
     transform: scale(1.12);
 }
 #ms-stage-changes-card .wtd5-bottom .wtd5-cluster {
+    position: relative;
     gap: 0;
 }
 #ms-stage-changes-card .wtd5-bottom .v4-hex-badge:nth-child(1) { z-index: 4; }
@@ -7421,7 +7441,21 @@ dialog#climate-guide-dialog.settings-dialog {
     filter: drop-shadow(2px 0 3px rgba(0, 0, 0, 0.5));
 }
 .wtd5-bottom .v4-hex-more {
-    margin-left: 3px;
+    position: absolute;
+    right: -4px;
+    bottom: 0;
+    z-index: 6;
+    margin-left: 0;
+    padding: 2px 4px;
+    border-radius: 999px;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1;
+    background: var(--surface);
+    border: 1px solid color-mix(in srgb, var(--border) 90%, #94a3b8);
+    color: var(--text);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+    pointer-events: none;
 }
 .wtd5-seed {
     font-size: 10px;

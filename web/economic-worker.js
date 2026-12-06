@@ -19,7 +19,7 @@ async function getHighs(wasmModule) {
                 print(){}, printErr(){},
             });
         }
-        const wasmBinary = await fetch(new URL('./vendor/highs/highs.wasm', import.meta.url)).then(response => {
+        const wasmBinary = await fetch(new URL('./vendor/highs/highs.wasm' + version, import.meta.url)).then(response => {
             if (!response.ok) throw new Error('Could not load the economic solver');
             return response.arrayBuffer();
         });
@@ -31,12 +31,12 @@ async function getHighs(wasmModule) {
 async function evaluate({id, kind, problem, options, reportRecipes, wasmModule}) {
     const highs = await getHighs(wasmModule);
     if (kind === 'bound') {
-        const {solveEconomicBound} = await import('./economic-bound.js');
+        const {solveEconomicBound} = await import('./economic-bound.js' + version);
         if (reportRecipes) options.onRecipes = recipes => self.postMessage({id, recipes});
         return solveEconomicBound(highs, problem, options);
     }
     if (kind === 'solve') {
-        const {planSearchOptions, polishSolution, solveWithIncumbent} = await import('./highs-solve.js');
+        const {planSearchOptions, polishSolution, solveWithIncumbent} = await import('./highs-solve.js' + version);
         const {warm, polish = false, retryPresolveOff = true, rawOptions = false, ...rest} = options ?? {};
         const opts = rawOptions ? rest : planSearchOptions(rest);
         let result = solveWithIncumbent(highs, problem, opts, warm, !rawOptions);
@@ -60,7 +60,7 @@ async function evaluate({id, kind, problem, options, reportRecipes, wasmModule})
         }
         return solved;
     }
-    const {economicRecipeCounts} = await import('./economic-recipe-counts.js');
+    const {economicRecipeCounts} = await import('./economic-recipe-counts.js' + version);
     const counts = economicRecipeCounts(highs, problem, options);
     return counts && {entries:[...counts], upper:counts.upper, infeasible:Boolean(counts.infeasible)};
 }

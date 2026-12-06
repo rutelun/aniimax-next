@@ -333,6 +333,9 @@ enum VarKind<'a> {
     WorkRoute { recipe: &'a ProductionItem, member: usize, crop: Option<(String, u32)>, mobile: bool, seconds: f64, travel: f64 },
     ActiveAniimo { member: usize },
     HaulingStaff { recipe: &'a ProductionItem, member: usize, seconds: f64 },
+    HaulingLevel { recipe: &'a ProductionItem, level: u32, seconds: f64 },
+    HaulingCommonLevel { level: u32 },
+    HaulingPoolMember { level: u32, member: usize },
     FixedSite { recipe: &'a ProductionItem, group: usize },
     FixedTurnUnits { group: usize, electric: bool },
     ContinuousSite { key: String, recipe: &'a ProductionItem },
@@ -385,6 +388,8 @@ struct Model<'a> {
     tiebreak: Vec<(usize, f64)>,
     dispatched_work_routes: Vec<DispatchedWorkRoute<'a>>,
     dispatched_hauling: Vec<DispatchedHauling<'a>>,
+    pooled_hauling_common: Vec<(&'a ProductionItem, usize, f64)>,
+    pooled_hauling_direct: Vec<(&'a ProductionItem, usize, u32, f64)>,
 }
 
 /// What each environment building a plan sets up costs in the objective: far too little to give
@@ -868,7 +873,7 @@ fn build_model_inner<'a>(
     }
     let all: HashMap<&str, &ProductionItem> = items.iter().map(|i| (i.name.as_str(), i)).collect();
     let fixed = facility_counts.fixed_homeland();
-    let eligible_recipes: Vec<&ProductionItem> = items
+    let eligible_raw: Vec<&ProductionItem> = items
         .iter()
         .filter(|item| {
             facility_counts.get_count(&item.facility) > 0
@@ -878,6 +883,36 @@ fn build_model_inner<'a>(
                 && fixed.is_none_or(|layout| layout.groups.iter().any(|site| fixed_site_accepts(item, &all, site)))
         })
         .collect();
+    let crop_variety_goal = matches!(goal, Goal::CropVariety { .. } | Goal::EarnWithCropVariety { .. });
+    let eligible_recipes: Vec<&ProductionItem> = if crop_variety_goal {
+        eligible_raw
+    } else {
+        eligible_raw.iter().copied().filter(|item| {
+            if item.name.starts_with("quick_") || crate::power::electric_level(&item.name).is_some() {
+                return true;
+            }
+            let base = crate::models::base_item_name(&item.name);
+            let quick_name = format!("quick_{base}");
+            !eligible_raw.iter().any(|q| {
+                q.name.strip_prefix("quick_").is_some_and(|rest| crate::models::base_item_name(rest) == base || q.name == quick_name)
+                    && q.facility == item.facility
+                    && q.crew == item.crew
+                    && q.environment == item.environment
+                    && q.raw_materials == item.raw_materials
+                    && q.byproduct == item.byproduct
+                    && q.facility_level <= item.facility_level
+                    && q.module_requirement == item.module_requirement
+                    && q.sell_currency == item.sell_currency
+                    && q.sell_value >= item.sell_value - 1e-9
+                    && q.season.as_ref().map(|s| s.seed_cost.to_bits()) == item.season.as_ref().map(|s| s.seed_cost.to_bits())
+                    && q.yield_amount >= item.yield_amount
+                    && q.cost.unwrap_or(0.0) <= item.cost.unwrap_or(0.0) + 1e-9
+                    && q.production_time < item.production_time - 1e-9
+                    && facility_counts.includes_candidate_recipe(&q.name)
+                    && facility_counts.recipe_site_limit(q) >= facility_counts.recipe_site_limit(item)
+            })
+        }).collect()
+    };
     let mut model = Model {
         objective: Vec::new(),
         primary_objective: Vec::new(),
@@ -892,6 +927,8 @@ fn build_model_inner<'a>(
         tiebreak: Vec::new(),
         dispatched_work_routes: Vec::new(),
         dispatched_hauling: Vec::new(),
+        pooled_hauling_common: Vec::new(),
+        pooled_hauling_direct: Vec::new(),
     };
 
     // Seeds are paid in coins, so they only come off a coin total.
@@ -1234,10 +1271,17 @@ fn build_model_inner<'a>(
     // owned. Fractional arrangements in the diagnostic relaxation may use a
     // fraction of a larger layout, so retain its original capacity there.
     let relaxed = coverage_relaxed();
-    let useful_limit = |facility: &str, mode: &str| match footprint_key(facility).and_then(|fp| demand_limit.get(&(fp, mode))) {
-        Some(_) if relaxed => u32::MAX,
-        Some(&limit) => limit,
-        None => 0,
+    let keep_full_climate_catalogue = facility_counts.is_restricted_to_checked_recipes();
+    let useful_limit = |facility: &str, mode: &str| {
+        let Some(fp) = footprint_key(facility) else { return 0 };
+        if !keep_full_climate_catalogue && !needs_cover.contains_key(&(fp, mode)) {
+            return 0;
+        }
+        match demand_limit.get(&(fp, mode)) {
+            Some(_) if relaxed => u32::MAX,
+            Some(&limit) => limit,
+            None => 0,
+        }
     };
     // One representative facility per distinct footprint wanting a given mode, largest footprint
     // first (see `single_building_options`).
@@ -1272,6 +1316,9 @@ fn build_model_inner<'a>(
                 continue;
             }
             let limits: Vec<_> = types.iter().map(|&f| useful_limit(f,mode)).collect();
+            if limits.iter().all(|&l| l == 0) {
+                continue;
+            }
             for option in useful_coverage(single_building_options(building_size(building), &types), |o| {
                 o.counts.iter().zip(&limits).map(|(n,cap)| (*n).min(*cap)).collect()
             }) {
@@ -1311,7 +1358,11 @@ fn build_model_inner<'a>(
                     if mode_a == mode_b
                         || middle == mode_a
                         || middle == mode_b
-                        || !demand_limit.keys().any(|(_, e)| *e == middle)
+                        || !(if keep_full_climate_catalogue {
+                            demand_limit.keys().any(|(_, e)| *e == middle)
+                        } else {
+                            needs_cover.keys().any(|(_, e)| *e == middle)
+                        })
                     {
                         continue;
                     }
@@ -1322,6 +1373,9 @@ fn build_model_inner<'a>(
                     let zones = [(Zone::First, mode_a), (Zone::Both, middle), (Zone::Second, mode_b)];
                     let limits: Vec<_> = zones.iter().flat_map(|&(_,mode)|
                         types.iter().map(move |&f| useful_limit(f,mode))).collect();
+                    if limits.iter().all(|&l| l == 0) {
+                        continue;
+                    }
                     let options = useful_coverage(pair_options_over_offsets(PairSizes::of(first, second), &types), |o| {
                         o.counts.iter().flatten().zip(&limits).map(|(n,cap)| (*n).min(*cap)).collect()
                     });
@@ -1611,6 +1665,19 @@ fn build_model_inner<'a>(
                 model.constrain(needs, ComparisonOp::Eq, 0.0);
             }
         }
+        let mut haulers_by_level = BTreeMap::<u32, Vec<usize>>::new();
+        for (member, m) in crew.members.iter().enumerate() {
+            if crew.can_work(member, "Hauling", 1) {
+                let lv = m.level("Hauling").clamp(1, 4);
+                haulers_by_level.entry(lv).or_default().push(member);
+            }
+        }
+        let total_haulers: usize = haulers_by_level.values().map(Vec::len).sum();
+        let active_haul_levels: Vec<u32> = haulers_by_level.keys().copied().collect();
+        let use_pooled_hauling = total_haulers > active_haul_levels.len();
+        let mut pool_level_demand = BTreeMap::<u32, Vec<(usize, f64)>>::new();
+        let mut common_haul_demand = Vec::<(usize, f64)>::new();
+
         for &(recipe, rate) in &rate_of {
             if !facility_counts.needs_hauling(recipe) { continue; }
             let policy = facility_counts.dispatch(recipe, "Hauling");
@@ -1634,6 +1701,47 @@ fn build_model_inner<'a>(
                 }
                 continue;
             }
+            // When no per-recipe dispatch policy distinguishes haulers of the same level,
+            // aggregate hauling by level (and across levels when travel time is identical).
+            // This is mathematically equivalent to per-(recipe, member) variables while
+            // eliminating O(recipes * haulers) columns.
+            if policy.is_none() && use_pooled_hauling {
+                if active_haul_levels.is_empty() {
+                    model.constrain(vec![(rate, 1.0)], ComparisonOp::Eq, 0.0);
+                    continue;
+                }
+                if active_haul_levels.len() == 1 {
+                    let lv = active_haul_levels[0];
+                    let seconds = facility_counts.hauling_seconds_for(recipe, lv);
+                    if seconds > 0.0 {
+                        pool_level_demand.entry(lv).or_default().push((rate, seconds));
+                    }
+                    model.pooled_hauling_direct.push((recipe, rate, lv, seconds));
+                    continue;
+                }
+                let first_sec = facility_counts.hauling_seconds_for(recipe, active_haul_levels[0]);
+                let all_same = active_haul_levels[1..].iter().all(|&lv| {
+                    (facility_counts.hauling_seconds_for(recipe, lv) - first_sec).abs() <= 1e-12
+                });
+                if all_same {
+                    if first_sec > 0.0 {
+                        common_haul_demand.push((rate, first_sec));
+                    }
+                    model.pooled_hauling_common.push((recipe, rate, first_sec));
+                    continue;
+                }
+                let mut deliveries = vec![(rate, -1.0)];
+                for &lv in &active_haul_levels {
+                    let seconds = facility_counts.hauling_seconds_for(recipe, lv);
+                    let staff = model.add(0.0, (0.0, f64::INFINITY), false, VarKind::HaulingLevel { recipe, level: lv, seconds });
+                    deliveries.push((staff, 1.0));
+                    if seconds > 0.0 {
+                        pool_level_demand.entry(lv).or_default().push((staff, seconds));
+                    }
+                }
+                model.constrain(deliveries, ComparisonOp::Eq, 0.0);
+                continue;
+            }
             let mut deliveries = vec![(rate, -1.0)];
             for (member, _) in crew.members.iter().enumerate().filter(|(member, _)| crew.can_work(*member, "Hauling", 1)) {
                 let share = policy.map(|entries| entries.iter().find(|e| e.member == member).map_or(0.0, |e| e.share));
@@ -1649,6 +1757,23 @@ fn build_model_inner<'a>(
                 busy[member].push((staff, seconds));
             }
             model.constrain(deliveries, ComparisonOp::Eq, 0.0);
+        }
+        if !common_haul_demand.is_empty() {
+            for &lv in &active_haul_levels {
+                let share = model.add(0.0, (0.0, f64::INFINITY), false, VarKind::HaulingCommonLevel { level: lv });
+                common_haul_demand.push((share, -1.0));
+                pool_level_demand.entry(lv).or_default().push((share, 1.0));
+            }
+            model.constrain(common_haul_demand, ComparisonOp::Eq, 0.0);
+        }
+        for (lv, mut terms) in pool_level_demand {
+            if terms.is_empty() { continue; }
+            for &member in &haulers_by_level[&lv] {
+                let staff = model.add(0.0, (0.0, f64::INFINITY), false, VarKind::HaulingPoolMember { level: lv, member });
+                terms.push((staff, -1.0));
+                busy[member].push((staff, 1.0));
+            }
+            model.constrain(terms, ComparisonOp::Eq, 0.0);
         }
         for terms in &mut busy {
             let mut merged = BTreeMap::<usize, f64>::new();
@@ -2254,6 +2379,9 @@ fn plan_from(model: &Model, upper_bound: f64, proven_optimal: bool, nodes: u32, 
     let mut crop_staffing = Vec::new();
     let mut hauling_staffing = BTreeMap::<usize, f64>::new();
     let mut hauling_routes = Vec::new();
+    let mut pool_member_loads = BTreeMap::<u32, Vec<(usize, f64)>>::new();
+    let mut common_level_loads = BTreeMap::<u32, f64>::new();
+    let mut level_recipe_rates = BTreeMap::<u32, Vec<(&ProductionItem, f64)>>::new();
     let mut fixed_sites = Vec::new();
     let mut work_routes = Vec::new();
     let mut work_posts = Vec::new();
@@ -2268,6 +2396,16 @@ fn plan_from(model: &Model, upper_bound: f64, proven_optimal: bool, nodes: u32, 
             VarKind::HaulingStaff { recipe, member, seconds } if v > 1e-9 => {
                 *hauling_staffing.entry(*member).or_default() += v * seconds;
                 hauling_routes.push((recipe.name.clone(), *member, v));
+            }
+            VarKind::HaulingLevel { recipe, level, .. } if v > 1e-9 => {
+                level_recipe_rates.entry(*level).or_default().push((*recipe, v));
+            }
+            VarKind::HaulingCommonLevel { level } if v > 1e-9 => {
+                *common_level_loads.entry(*level).or_default() += v;
+            }
+            VarKind::HaulingPoolMember { level, member } if v > 1e-9 => {
+                *hauling_staffing.entry(*member).or_default() += v;
+                pool_member_loads.entry(*level).or_default().push((*member, v));
             }
             VarKind::WorkPost { station, member } if v > 1e-9 => work_posts.push((station.clone(), *member, v)),
             VarKind::WorkRoute { recipe, member, crop, mobile, seconds, travel: walking } if v > 1e-9 => {
@@ -2332,6 +2470,35 @@ fn plan_from(model: &Model, upper_bound: f64, proven_optimal: bool, nodes: u32, 
         if v > 1e-9 {
             *hauling_staffing.entry(d.member).or_default() += v * d.seconds;
             hauling_routes.push((d.recipe.name.clone(), d.member, v));
+        }
+    }
+    for &(recipe, rate_var, level, _) in &model.pooled_hauling_direct {
+        let v = values[rate_var];
+        if v > 1e-9 {
+            level_recipe_rates.entry(level).or_default().push((recipe, v));
+        }
+    }
+    let total_common_haul: f64 = common_level_loads.values().sum();
+    if total_common_haul > 1e-9 {
+        for &(recipe, rate_var, _) in &model.pooled_hauling_common {
+            let v = values[rate_var];
+            if v > 1e-9 {
+                for (&lv, &lv_load) in &common_level_loads {
+                    level_recipe_rates.entry(lv).or_default().push((recipe, v * (lv_load / total_common_haul)));
+                }
+            }
+        }
+    }
+    for (lv, recipes) in level_recipe_rates {
+        if let Some(members) = pool_member_loads.get(&lv) {
+            let total_lv: f64 = members.iter().map(|(_, load)| *load).sum();
+            if total_lv > 1e-9 {
+                for (recipe, rate) in recipes {
+                    for &(member, m_load) in members {
+                        hauling_routes.push((recipe.name.clone(), member, rate * (m_load / total_lv)));
+                    }
+                }
+            }
         }
     }
     for d in &model.dispatched_work_routes {
@@ -3510,6 +3677,9 @@ fn warm_start_keys(model: &Model<'_>, items: &[ProductionItem], counts: &Facilit
                 format!("route:{}:{}:{crop:?}:{mobile}", names[recipe.name.as_str()], member_key(*member)),
             VarKind::ActiveAniimo { member } => format!("active:{}", member_key(*member)),
             VarKind::HaulingStaff { recipe, member, .. } => format!("haul:{}:{}", names[recipe.name.as_str()], member_key(*member)),
+            VarKind::HaulingLevel { recipe, level, .. } => format!("haul:{}:lv:{level}", names[recipe.name.as_str()]),
+            VarKind::HaulingCommonLevel { level } => format!("haul_pool:common:{level}"),
+            VarKind::HaulingPoolMember { level, member } => format!("haul_pool:member:{level}:{}", member_key(*member)),
             VarKind::FixedSite { recipe, group } => format!("site:{group}:{}", names[recipe.name.as_str()]),
             VarKind::FixedTurnUnits { group, electric } => format!("site_turns:{group}:{electric}"),
         };
@@ -3518,6 +3688,203 @@ fn warm_start_keys(model: &Model<'_>, items: &[ProductionItem], counts: &Facilit
         *ordinal += 1;
         unique
     }).collect()
+}
+
+pub fn pack_csr_bytes(
+    objective: &[f64],
+    bounds: &[(f64, f64)],
+    integer: &[bool],
+    constraints: &[(Vec<(usize, f64)>, ComparisonOp, f64)],
+    meta_json: &str,
+) -> Vec<u8> {
+    let num_cols = objective.len();
+    if num_cols == 0 {
+        return Vec::new();
+    }
+    let num_rows = constraints.len();
+    let mut row_lower = Vec::with_capacity(num_rows);
+    let mut row_upper = Vec::with_capacity(num_rows);
+    let mut starts = Vec::with_capacity(num_rows + 1);
+    let mut indices = Vec::new();
+    let mut values = Vec::new();
+    let mut row_terms: Vec<(usize, f64)> = Vec::new();
+    starts.push(0i32);
+    for (terms, op, rhs) in constraints {
+        let (lo, hi) = match op {
+            ComparisonOp::Le => (f64::NEG_INFINITY, *rhs),
+            ComparisonOp::Ge => (*rhs, f64::INFINITY),
+            ComparisonOp::Eq => (*rhs, *rhs),
+        };
+        row_lower.push(lo);
+        row_upper.push(hi);
+        row_terms.clear();
+        row_terms.extend_from_slice(terms);
+        row_terms.sort_unstable_by_key(|&(v, _)| v);
+        let mut i = 0;
+        while i < row_terms.len() {
+            let v = row_terms[i].0;
+            let mut sum = row_terms[i].1;
+            i += 1;
+            while i < row_terms.len() && row_terms[i].0 == v {
+                sum += row_terms[i].1;
+                i += 1;
+            }
+            if sum != 0.0 {
+                indices.push(v as i32);
+                values.push(sum);
+            }
+        }
+        starts.push(indices.len() as i32);
+    }
+    let nnz = values.len();
+    let has_ints: u32 = if integer.iter().any(|&b| b) { 1 } else { 0 };
+    let meta_bytes = meta_json.as_bytes();
+    let f64_count = num_cols * 3 + num_rows * 2 + nnz;
+    let i32_count = (num_rows + 1) + nnz + num_cols;
+    let total_bytes = 24 + f64_count * 8 + i32_count * 4 + meta_bytes.len();
+    let mut out = Vec::with_capacity(total_bytes);
+    for word in [
+        num_cols as u32,
+        num_rows as u32,
+        nnz as u32,
+        has_ints,
+        meta_bytes.len() as u32,
+        0u32,
+    ] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    for &c in objective {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    for &(lo, _) in bounds {
+        out.extend_from_slice(&lo.to_le_bytes());
+    }
+    for &(_, hi) in bounds {
+        out.extend_from_slice(&hi.to_le_bytes());
+    }
+    for &lo in &row_lower {
+        out.extend_from_slice(&lo.to_le_bytes());
+    }
+    for &hi in &row_upper {
+        out.extend_from_slice(&hi.to_le_bytes());
+    }
+    for &val in &values {
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    for &s in &starts {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    for &idx in &indices {
+        out.extend_from_slice(&idx.to_le_bytes());
+    }
+    for &int in integer {
+        out.extend_from_slice(&(if int { 1i32 } else { 0i32 }).to_le_bytes());
+    }
+    out.extend_from_slice(meta_bytes);
+    out
+}
+
+fn lp_problem_from_model(
+    lp: String,
+    model: Model<'_>,
+    items: &[ProductionItem],
+    facility_counts: &FacilityCounts,
+) -> LpProblem {
+    let material_fixed = model.kinds.iter().enumerate().filter_map(|(v, kind)| {
+        if !model.integer[v] { return None; }
+        let flexible = match kind {
+            VarKind::Units(recipe) | VarKind::FixedSite { recipe, .. } | VarKind::ContinuousSite { recipe, .. } => processes_upgrade_materials(recipe),
+            // Always-running models derive availability and auxiliary site reservations
+            // from this shift. Anonymous indices can refer to other rows in the income LP.
+            VarKind::Extra => facility_counts.always_running(),
+            VarKind::WorkPost { .. } => true,
+            VarKind::Staff { .. } | VarKind::ActiveAniimo { .. } | VarKind::PowerGenerators | VarKind::PoweredUnits => true,
+            _ => false,
+        };
+        (!flexible).then_some(v)
+    }).collect();
+    let mut groups = BTreeMap::<(String, String), Vec<usize>>::new();
+    let mut climate_skills = Vec::new();
+    if !model.staffing_pools.is_empty() {
+        for (v, kind) in model.kinds.iter().enumerate() {
+            let (commitment, recipe) = match kind {
+                VarKind::Rate(r) => ("rate".into(), r),
+                VarKind::Units(r) if model.integer[v] => ("units".into(), r),
+                VarKind::FixedSite { recipe, group } => (format!("site:{group}"), recipe),
+                VarKind::Staff { building, member } => {
+                    if let Some(crew) = facility_counts.crew().filter(|crew| crew.environment.contains_key(building) || building == GENERATOR) {
+                        let m = &crew.members[*member];
+                        let skill_value: u32 = m.abilities.values().map(|&lv| lv * lv).sum();
+                        let hauling = m.level("Hauling").min(4);
+                        let traits: u32 = m.personalities.iter()
+                            .filter(|t| crew.personalities.values().any(|pt| pt == *t))
+                            .count() as u32;
+                        climate_skills.push((v, f64::from(skill_value + 2 * hauling + 4 * traits)));
+                    }
+                    continue;
+                }
+                VarKind::Units(_) | VarKind::Extra | VarKind::WorkRoute { .. } | VarKind::CropStaff { .. }
+                | VarKind::WorkPost { .. } | VarKind::HaulingStaff { .. } | VarKind::HaulingLevel { .. }
+                | VarKind::HaulingCommonLevel { .. } | VarKind::HaulingPoolMember { .. } | VarKind::ActiveAniimo { .. } => continue,
+                _ => {
+                    groups.insert(("fixed".into(), v.to_string()), vec![v]);
+                    continue;
+                }
+            };
+            // Keep variants with distinct recipes, climate or electric modes separate.
+            let name = recipe.crew.map_or_else(|| recipe.name.clone(), |member|
+                recipe.name.replace(&format!("{}{member}", crate::models::CREW_SUFFIX), ""));
+            groups.entry((commitment, name)).or_default().push(v);
+        }
+    }
+    LpProblem { lp, variables: model.objective.len(), tiebreak: model.tiebreak.clone(), primary_objective: model.primary_objective.clone(), material_fixed,
+        staffing_groups: groups.into_values().collect(), climate_skills, staffing_pools: model.staffing_pools.clone(),
+        recipe_options: model.kinds.iter().enumerate().filter_map(|(v,k)|match k {
+            VarKind::Rate(r)=>Some((v,crate::models::base_item_name(&r.name).to_owned(),r.facility.clone(),
+                r.raw_materials.is_none()&&r.workload.is_some(),electric_level(&r.name).is_some(),r.production_time)),_=>None,
+        }).collect(),
+        switching_rates: facility_counts.recipe_switching_relaxation().then(|| {
+            model.kinds.iter().enumerate().filter_map(|(v, kind)| match kind {
+                VarKind::Rate(recipe) if facility_counts.takes_turns(recipe) => Some((v, electric_level(&recipe.name))),
+                _ => None,
+            }).collect()
+        }),
+        recipe_variables: model.kinds.iter().enumerate().filter_map(|(v,k)|match k {
+            VarKind::Rate(r)|VarKind::Units(r)=>Some((v,crate::models::base_item_name(&r.name).to_owned())),
+            VarKind::ContinuousSite { recipe, .. }=>Some((v,crate::models::base_item_name(&recipe.name).to_owned())),
+            _=>None,
+        }).collect(),
+        variable_keys: warm_start_keys(&model, items, facility_counts), production_zero:production_staff_zeros(&model,facility_counts),
+        integer_groups:integer_groups(&model,facility_counts),
+        dispatched_work: model.dispatched_work_routes.iter()
+            .filter(|d| d.crop.is_none())
+            .map(|d| (d.rate, d.member, d.seconds + d.travel))
+            .collect() }
+}
+
+pub fn write_lp_csr(
+    items: &[ProductionItem],
+    currency: &str,
+    facility_counts: &FacilityCounts,
+    module_levels: &ModuleLevels,
+    goal: Goal,
+) -> Vec<u8> {
+    let model = build_model(items, currency, facility_counts, module_levels, goal);
+    if matches!(goal, Goal::CropVariety { .. }) && !model.kinds.iter().any(|kind| matches!(kind, VarKind::CropVariety)) {
+        return Vec::new();
+    }
+    if matches!(goal, Goal::MaterialWork { minimum: None, .. })
+        && !model.kinds.iter().any(|kind| matches!(kind, VarKind::Rate(recipe) if processes_upgrade_materials(recipe)))
+    {
+        return Vec::new();
+    }
+    let objective = model.objective.clone();
+    let bounds = model.bounds.clone();
+    let integer = model.integer.clone();
+    let constraints = model.constraints.clone();
+    let prob = lp_problem_from_model(String::new(), model, items, facility_counts);
+    let meta_json = serde_json::to_string(&prob).unwrap_or_default();
+    pack_csr_bytes(&objective, &bounds, &integer, &constraints, &meta_json)
 }
 
 /// The model in CPLEX LP format, for solving with an external solver (a solver may leave out any
@@ -3580,75 +3947,7 @@ pub fn write_lp(
         }
     }
     out.push_str("End\n");
-    let material_fixed = model.kinds.iter().enumerate().filter_map(|(v, kind)| {
-        if !model.integer[v] { return None; }
-        let flexible = match kind {
-            VarKind::Units(recipe) | VarKind::FixedSite { recipe, .. } | VarKind::ContinuousSite { recipe, .. } => processes_upgrade_materials(recipe),
-            // Always-running models derive availability and auxiliary site reservations
-            // from this shift. Anonymous indices can refer to other rows in the income LP.
-            VarKind::Extra => facility_counts.always_running(),
-            VarKind::WorkPost { .. } => true,
-            VarKind::Staff { .. } | VarKind::ActiveAniimo { .. } | VarKind::PowerGenerators | VarKind::PoweredUnits => true,
-            _ => false,
-        };
-        (!flexible).then_some(v)
-    }).collect();
-    let mut groups = BTreeMap::<(String, String), Vec<usize>>::new();
-    let mut climate_skills = Vec::new();
-    if !model.staffing_pools.is_empty() {
-        for (v, kind) in model.kinds.iter().enumerate() {
-            let (commitment, recipe) = match kind {
-                VarKind::Rate(r) => ("rate".into(), r),
-                VarKind::Units(r) if model.integer[v] => ("units".into(), r),
-                VarKind::FixedSite { recipe, group } => (format!("site:{group}"), recipe),
-                VarKind::Staff { building, member } => {
-                    if let Some(crew) = facility_counts.crew().filter(|crew| crew.environment.contains_key(building) || building == GENERATOR) {
-                        let m = &crew.members[*member];
-                        let skill_value: u32 = m.abilities.values().map(|&lv| lv * lv).sum();
-                        let hauling = m.level("Hauling").min(4);
-                        let traits: u32 = m.personalities.iter()
-                            .filter(|t| crew.personalities.values().any(|pt| pt == *t))
-                            .count() as u32;
-                        climate_skills.push((v, f64::from(skill_value + 2 * hauling + 4 * traits)));
-                    }
-                    continue;
-                }
-                VarKind::Units(_) | VarKind::Extra | VarKind::WorkRoute { .. } | VarKind::CropStaff { .. }
-                | VarKind::WorkPost { .. } | VarKind::HaulingStaff { .. } | VarKind::ActiveAniimo { .. } => continue,
-                _ => {
-                    groups.insert(("fixed".into(), v.to_string()), vec![v]);
-                    continue;
-                }
-            };
-            // Keep variants with distinct recipes, climate or electric modes separate.
-            let name = recipe.crew.map_or_else(|| recipe.name.clone(), |member|
-                recipe.name.replace(&format!("{}{member}", crate::models::CREW_SUFFIX), ""));
-            groups.entry((commitment, name)).or_default().push(v);
-        }
-    }
-    LpProblem { lp: out, variables: model.objective.len(), tiebreak: model.tiebreak.clone(), primary_objective: model.primary_objective.clone(), material_fixed,
-        staffing_groups: groups.into_values().collect(), climate_skills, staffing_pools: model.staffing_pools.clone(),
-        recipe_options: model.kinds.iter().enumerate().filter_map(|(v,k)|match k {
-            VarKind::Rate(r)=>Some((v,crate::models::base_item_name(&r.name).to_owned(),r.facility.clone(),
-                r.raw_materials.is_none()&&r.workload.is_some(),electric_level(&r.name).is_some(),r.production_time)),_=>None,
-        }).collect(),
-        switching_rates: facility_counts.recipe_switching_relaxation().then(|| {
-            model.kinds.iter().enumerate().filter_map(|(v, kind)| match kind {
-                VarKind::Rate(recipe) if facility_counts.takes_turns(recipe) => Some((v, electric_level(&recipe.name))),
-                _ => None,
-            }).collect()
-        }),
-        recipe_variables: model.kinds.iter().enumerate().filter_map(|(v,k)|match k {
-            VarKind::Rate(r)|VarKind::Units(r)=>Some((v,crate::models::base_item_name(&r.name).to_owned())),
-            VarKind::ContinuousSite { recipe, .. }=>Some((v,crate::models::base_item_name(&recipe.name).to_owned())),
-            _=>None,
-        }).collect(),
-        variable_keys: warm_start_keys(&model, items, facility_counts), production_zero:production_staff_zeros(&model,facility_counts),
-        integer_groups:integer_groups(&model,facility_counts),
-        dispatched_work: model.dispatched_work_routes.iter()
-            .filter(|d| d.crop.is_none())
-            .map(|d| (d.rate, d.member, d.seconds + d.travel))
-            .collect() }
+    lp_problem_from_model(out, model, items, facility_counts)
 }
 
 /// Builds an [`ExactPlan`] from an external solver's variable values. Accepts the complete
@@ -4257,11 +4556,29 @@ fn production_plan(
     }
     // Environment layouts, trimmed to the plots the plan actually uses.
     let mut still_needed: BTreeMap<(String, String), u32> = BTreeMap::new();
+    let mut dispatched_env = BTreeMap::<(&str, &str), (&ProductionItem, f64)>::new();
     for (name, &units) in &exact.units {
         if let Some(recipe) = all.get(name.as_str()) {
-            if let Some(environment) = &recipe.environment {
-                *still_needed.entry((recipe.facility.clone(), environment.clone())).or_default() += units;
+            if recipe.environment.is_some() {
+                if facility_counts.dispatch_production(recipe) {
+                    let rate = exact.recipe_rates.get(name).copied().unwrap_or(0.0);
+                    dispatched_env.entry((&recipe.facility, crate::models::base_item_name(name)))
+                        .or_insert((recipe, 0.0)).1 += rate * recipe.production_time;
+                } else if let Some(environment) = &recipe.environment {
+                    let entry = still_needed.entry((recipe.facility.clone(), environment.clone())).or_default();
+                    *entry = entry.saturating_add(units);
+                }
             }
+        }
+    }
+    for (recipe, time) in dispatched_env.values() {
+        if let Some(environment) = &recipe.environment {
+            let physical = exact.continuous_sites
+                .get(&format!("{}|{}", recipe.facility, crate::models::base_item_name(&recipe.name)))
+                .copied()
+                .unwrap_or_else(|| (time - 1e-6).ceil().max(0.0) as u32);
+            let entry = still_needed.entry((recipe.facility.clone(), environment.clone())).or_default();
+            *entry = entry.saturating_add(physical);
         }
     }
     let take_matching = |still_needed: &mut BTreeMap<(String, String), u32>, size: f64, mode: &str, mut budget: u32| -> Vec<(String, u32)> {
@@ -4958,6 +5275,14 @@ pub fn write_multi_stage_lp(
     }
     out.push_str("End\n");
 
+    multi_stage_problem_from_layout(out, stages, &layout)
+}
+
+fn multi_stage_problem_from_layout(
+    lp: String,
+    stages: &[MultiStageSpec<'_>],
+    layout: &JointStageLayout<'_>,
+) -> MultiStageLpProblem {
     let mut variable_keys = vec![String::new(); layout.objective.len()];
     for (k, (sm, spec)) in layout.stage_models.iter().zip(stages).enumerate() {
         let keys = warm_start_keys(&sm.model, spec.items, spec.facility_counts);
@@ -5024,21 +5349,35 @@ pub fn write_multi_stage_lp(
     }
 
     MultiStageLpProblem {
-        lp: out,
+        lp,
         variables: layout.objective.len(),
-        tiebreak: layout.tiebreak,
-        stage_var_ranges: layout.stage_var_ranges,
+        tiebreak: layout.tiebreak.clone(),
+        stage_var_ranges: layout.stage_var_ranges.clone(),
         proc_days_var: layout.proc_days_var,
-        inventory_vars: layout.inventory_vars,
-        coin_inventory_vars: layout.coin_inventory_vars,
-        inventory_rows: layout.inventory_rows,
-        coin_rows: layout.coin_rows,
-        stage_recipe_vars: layout.stage_recipe_vars,
+        inventory_vars: layout.inventory_vars.clone(),
+        coin_inventory_vars: layout.coin_inventory_vars.clone(),
+        inventory_rows: layout.inventory_rows.clone(),
+        coin_rows: layout.coin_rows.clone(),
+        stage_recipe_vars: layout.stage_recipe_vars.clone(),
         variable_keys,
         recipe_options,
         recipe_variables,
         integer_groups: multi_integer_groups,
     }
+}
+
+pub fn write_multi_stage_lp_csr(
+    stages: &[MultiStageSpec<'_>],
+    proc: Option<&ProcStageSpec<'_>>,
+    initial_stock: &[(String, f64)],
+) -> Vec<u8> {
+    if stages.is_empty() {
+        return Vec::new();
+    }
+    let layout = build_joint_layout(stages, proc, initial_stock);
+    let prob = multi_stage_problem_from_layout(String::new(), stages, &layout);
+    let meta_json = serde_json::to_string(&prob).unwrap_or_default();
+    pack_csr_bytes(&layout.objective, &layout.bounds, &layout.integer, &layout.constraints, &meta_json)
 }
 
 pub fn decode_multi_stage_plans(
@@ -5048,13 +5387,13 @@ pub fn decode_multi_stage_plans(
     values: &[f64],
     proven: bool,
     upper_bound: f64,
-) -> Option<MultiStageDecoded> {
+) -> Result<MultiStageDecoded, String> {
     if stages.is_empty() {
-        return None;
+        return Err("No stages".to_string());
     }
     let layout = build_joint_layout(stages, proc, initial_stock);
     if values.len() < layout.objective.len() {
-        return None;
+        return Err(format!("values len {} < layout len {}", values.len(), layout.objective.len()));
     }
 
     let mut carry_out = Vec::with_capacity(stages.len());
@@ -5102,7 +5441,7 @@ pub fn decode_multi_stage_plans(
             spec.module_levels,
             Some(&lu),
         )
-        .ok()?;
+        .map_err(|e| format!("stage {k}: {e}"))?;
         plans.push(plan);
     }
 
@@ -5124,7 +5463,7 @@ pub fn decode_multi_stage_plans(
     let upper_bound_coins = (upper_bound + tiebreak_sum) * PACE_UNIT;
 
     let _ = (&layout.proc_model, &layout.proc_var_range);
-    Some(MultiStageDecoded {
+    Ok(MultiStageDecoded {
         plans,
         carry_out,
         proc_days,

@@ -20,6 +20,7 @@ function harness() {
         facilityTiers: {}, customBuildings: false, skippedRecipes: [], unlockedSpecial: [],
         priorityOrder: [], aniimoLevels: {}, roster: [], rosterSlots: [], seasonBudgets: {}, seasonCropMinimums: {},
         rosterSlotsFor: () => [], saveInputsToStorage: () => {}, PRIORITY_TARGETS: [],
+        useRosterBestPersonalities: () => false,
     });
     for (const [start, end] of [
         ['function getPlanInputValues()', '// parseInt/parseFloat'],

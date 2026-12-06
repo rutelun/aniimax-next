@@ -532,7 +532,6 @@ fn parse_embedded_items() -> Vec<ProductionItem> {
 
     // Only facilities verified against the full release are embedded; see `crate::data::load_all_data`.
 
-    crate::models::add_uncovered_variants(&mut items);
     crate::models::apply_watering(&mut items);
     items
 }
@@ -1635,7 +1634,10 @@ pub fn exact_byproduct_problems(input_json: &str) -> String {
                 &prepared.module_levels,
                 crate::exact::Goal::MostOf(resource),
             );
-            serde_json::json!({ "resource": resource, "lp": problem.lp, "variables": problem.variables, "tiebreak": problem.tiebreak })
+            let mut value = serde_json::to_value(&problem).expect("an exact model has serializable fields");
+            value.as_object_mut().expect("LpProblem serializes to an object")
+                .insert("resource".to_string(), serde_json::json!(resource));
+            value
         })
         .collect();
     serde_json::Value::Array(problems).to_string()
@@ -1680,6 +1682,38 @@ pub fn exact_priority_problem(input_json: &str, stage_json: &str, target: &str) 
     lp_json(&lp)
 }
 
+#[wasm_bindgen]
+pub fn exact_priority_problem_csr(input_json: &str, stage_json: &str, target: &str) -> Vec<u8> {
+    let stage: JsStage = serde_json::from_str(stage_json).unwrap_or_default();
+    let Ok(prepared) = prepare_exact_input(input_json) else {
+        return Vec::new();
+    };
+    match (&prepared.input.level_up, stage.pace) {
+        _ if target == "level_up" => {
+            let Some(level_up) = prepared.input.level_up_preview.as_ref().filter(|target| !target.ready()) else {
+                return Vec::new();
+            };
+            let base = stage.goal(&prepared.input);
+            crate::exact::write_lp_csr(
+                &prepared.items, &prepared.input.currency, &prepared.facility_counts, &prepared.module_levels,
+                crate::exact::Goal::LevelUpPriority { base: &base, level_up, minimum: None },
+            )
+        }
+        (Some(level_up), Some(pace)) => crate::exact::write_lp_csr(
+            &prepared.items,
+            &prepared.input.currency,
+            &prepared.facility_counts,
+            &prepared.module_levels,
+            crate::exact::Goal::MostWhileLevelingUp(level_up, pace, target),
+        ),
+        _ => {
+            let base = stage.goal(&prepared.input);
+            crate::exact::write_lp_csr(&prepared.items, target, &prepared.facility_counts, &prepared.module_levels,
+                stage.with_priority_pace(&base, &prepared.input))
+        }
+    }
+}
+
 /// For the level-up strategy, the model for the soonest level-up (see
 /// [`crate::exact::Goal::LevelUp`]): `{"lp", "variables", "tiebreak"}` as in [`exact_problem`]. The caller
 /// solves it and passes the pace it finds (its objective) to [`exact_problem`] and [`exact_plan`].
@@ -1700,6 +1734,23 @@ pub fn exact_level_up_problem(input_json: &str) -> String {
         Err(_) => Default::default(),
     };
     lp_json(&lp)
+}
+
+#[wasm_bindgen]
+pub fn exact_level_up_problem_csr(input_json: &str) -> Vec<u8> {
+    let Ok(prepared) = prepare_exact_input(input_json) else {
+        return Vec::new();
+    };
+    match &prepared.input.level_up {
+        Some(level_up) if prepared.input.currency == "coins" && !level_up.ready() => crate::exact::write_lp_csr(
+            &prepared.items,
+            &prepared.input.currency,
+            &prepared.facility_counts,
+            &prepared.module_levels,
+            crate::exact::Goal::LevelUp(level_up),
+        ),
+        _ => Vec::new(),
+    }
 }
 
 /// What the earlier solves settled, for [`exact_problem`] and [`exact_plan`].
@@ -1863,7 +1914,8 @@ pub fn exact_plan(input_json: &str, stage_json: &str, solution_json: &str) -> St
     ) else {
         return no_plan();
     };
-    if exact.rate_per_second <= 0.0 && level_up.is_none() && prepared.input.fixed_homeland.is_none() {
+    if exact.rate_per_second <= 0.0 && level_up.is_none() && prepared.input.fixed_homeland.is_none()
+        && stage.floors.is_empty() && stage.crop_variety.is_none() {
         return no_plan();
     }
     match finalize_exact_plan(&prepared, exact, level_up, result.summary_only) {
@@ -2217,6 +2269,44 @@ pub fn exact_multi_stage_problem(input_json: &str) -> String {
 }
 
 #[wasm_bindgen]
+pub fn exact_multi_stage_problem_csr(input_json: &str) -> Vec<u8> {
+    let Ok(parsed) = serde_json::from_str::<JsMultiStageInput>(input_json) else {
+        return Vec::new();
+    };
+    let Ok((preps, proc_prep)) = prepare_multi_stage_inputs(&parsed) else {
+        return Vec::new();
+    };
+    let specs: Vec<crate::exact::MultiStageSpec<'_>> = parsed
+        .stages
+        .iter()
+        .zip(&preps)
+        .map(|(s, p)| crate::exact::MultiStageSpec {
+            items: &p.items,
+            currency: &p.input.currency,
+            facility_counts: &p.facility_counts,
+            module_levels: &p.module_levels,
+            floors: s.floors.clone(),
+            duration_days: s.duration_days,
+            rv_cost: s.rv_cost.clone(),
+            rv_and_upgrade_coins: s.rv_and_upgrade_coins,
+            relax_work_posts: parsed.relax_work_posts,
+        })
+        .collect();
+    let proc_spec = parsed.proc_stage.as_ref().zip(proc_prep.as_ref()).map(|(ps, pp)| {
+        crate::exact::ProcStageSpec {
+            items: &pp.items,
+            currency: &pp.input.currency,
+            facility_counts: &pp.facility_counts,
+            module_levels: &pp.module_levels,
+            floors: ps.floors.clone(),
+            final_coins_per_sec: ps.final_coins_per_sec,
+            max_days: ps.max_days,
+        }
+    });
+    crate::exact::write_multi_stage_lp_csr(&specs, proc_spec.as_ref(), &parsed.initial_stock)
+}
+
+#[wasm_bindgen]
 pub fn exact_multi_stage_plans(input_json: &str, solution_json: &str) -> String {
     let err_res = |msg: String| {
         serde_json::to_string(&JsMultiStagePlansResult {
@@ -2269,15 +2359,16 @@ pub fn exact_multi_stage_plans(input_json: &str, solution_json: &str) -> String 
             max_days: ps.max_days,
         }
     });
-    let Some(decoded) = crate::exact::decode_multi_stage_plans(
+    let decoded = match crate::exact::decode_multi_stage_plans(
         &specs,
         proc_spec.as_ref(),
         &parsed.initial_stock,
         &result.values,
         result.proven,
         result.bound,
-    ) else {
-        return err_res("Failed to decode or validate multi-stage plans".to_string());
+    ) {
+        Ok(d) => d,
+        Err(e) => return err_res(format!("Failed to decode or validate multi-stage plans: {e}")),
     };
 
     let mut stage_results = Vec::with_capacity(decoded.plans.len());

@@ -183,3 +183,18 @@ test('solveEconomicBound retries 1e-7 with presolve enabled before falling back 
     assert.equal(optionLog.some(o => o.primal_feasibility_tolerance === 1e-7 && !('presolve' in o)), true);
     assert.equal(optionLog.some(o => o.presolve === 'off'), false);
 });
+
+test('certify_floor with presolve on strips tiebreaks and certifies infeasible income targets', () => {
+    const problem = {
+        production_only: true,
+        variables: 2,
+        variable_keys: ['rate:a#0', 'units:a#0'],
+        primary_objective: [[0, 4]],
+        lp: 'Maximize\n obj: 4 x0 + 1e-9 x1\nSubject To\n cap: 2 x0 - x1 <= 0\n lim: x1 <= 5\nBounds\n 0 <= x0 <= 10\n 0 <= x1 <= 5\nGeneral\n x1\nEnd',
+        recipe_options: [[0, 'a', 'Workshop', false, false, 2]],
+    };
+    const pruned = solveEconomicBound(highs, problem, { exact: true, relativeGap: 0.001, incomeTarget: 10.5 });
+    assert.deepEqual(pruned, { upper: 10.5, proven: true, scope: [] });
+    const feasible = solveEconomicBound(highs, problem, { exact: true, relativeGap: 0.001, incomeTarget: 9.5 });
+    assert.equal(feasible.objective, 10);
+});

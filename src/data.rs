@@ -580,7 +580,6 @@ pub fn load_all_data(data_dir: &Path) -> Result<Vec<ProductionItem>, Box<dyn Err
         all_items.extend(load_processing_no_energy(&data_dir.join(file), facility)?);
     }
 
-    crate::models::add_uncovered_variants(&mut all_items);
     crate::models::apply_watering(&mut all_items);
     Ok(all_items)
 }

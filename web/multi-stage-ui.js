@@ -1875,15 +1875,15 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                     b.removeAttribute('title');
                     workersWrap.appendChild(b);
                 } else {
-                    workerList.slice(0, 3).forEach(w => {
+                    workerList.slice(0, 2).forEach(w => {
                         const b = makeHexWorkerBadge({ portrait: w.portrait, label: '', trait: w.trait || '', loadPct });
                         b.removeAttribute('title');
                         workersWrap.appendChild(b);
                     });
-                    if (workerList.length > 3) {
+                    if (workerList.length > 2) {
                         const more = document.createElement('span');
                         more.className = 'v4-hex-more';
-                        more.textContent = `+${workerList.length - 3}`;
+                        more.textContent = `+${workerList.length - 2}`;
                         workersWrap.appendChild(more);
                     }
                 }

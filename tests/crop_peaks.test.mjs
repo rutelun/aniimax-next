@@ -107,3 +107,22 @@ test('selectCropPeakTeam skips Legendary Irisalis/Somniwing additions when a non
     assert.ok(result.additions.length>0,'adds crop support to meet peak target');
     assert.ok(result.additions.every(a=>a.member===1),'adds non-rare Dreaple instead of Legendary Irisalis');
 });
+
+test('selectCropPeakTeam avoids recommending weaker dominated crop workers when a stronger non-rare template is eligible',()=>{
+    const reclaimJobs=Array.from({length:6},(_,i)=>({
+        id:`r${i}`,key:'Farmland|wheat|Earth',name:'Reclaiming',ability:'Earth',level:1,
+        point:[0,i*4],order:i,cycle:300,weight:1,
+        eligibleMembers:[0,1],
+        seconds:[40,26.67],
+    }));
+    const result=selectCropPeakTeam({
+        members:[
+            {count:1,abilities:{Earth:2,Grass:3},name:'Gracewing (Timberline Form)'},
+            {count:0,abilities:{Earth:3,Hauling:3},name:'Bailite',catalogTemplate:true,assumed:true},
+        ],
+        counts:[1,0],limit:4,jobs:reclaimJobs,recommend:true,
+    });
+    assert.equal(result.counts[1],0,'Phase 1 does not activate catalog template');
+    assert.ok(result.additions.length>0,'Phase 2 recommends crop support');
+    assert.ok(result.additions.every(a=>a.member===1),'recommends Earth 3 Bailite instead of extra Earth 2 Gracewing');
+});

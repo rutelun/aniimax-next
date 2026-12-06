@@ -8,7 +8,7 @@ export function resourceBounds(highs, problem, witness) {
     const values=witness?.values;
     if(!problem.recipe_options?.length || problem.variable_keys?.length!==problem.variables
         || values?.length!==problem.variables || !values.every(Number.isFinite))return null;
-    const parsed=parseLinearLp(problem.lp,problem.variables);
+    const parsed=parseLinearLp(problem.lp,problem.variables,false,false);
     if(!parsed || !parsed.integers.some(Boolean))return null;
     const score=parsed.costs.reduce((sum,c,v)=>sum+c*values[v],0);
     if(!Number.isFinite(score))return null;

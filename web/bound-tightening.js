@@ -5,7 +5,7 @@ import {parseLinearLp} from './highs-reuse.js';
 // floor forces its opposite for every integer plan earning that income.
 export function excludesIncomeFloor(highs, problem, floor, {maxProbes = 64} = {}) {
     if (!(floor > 0) || !Number.isFinite(floor) || !highs?.createModel) return false;
-    const parsed = parseLinearLp(problem.lp,problem.variables,false);
+    const parsed = parseLinearLp(problem.lp,problem.variables,false,false);
     if (!parsed) return false;
     const lp = problem.lp.replace(/^ local_income: [^\n]+\n/m,'').replace(/\nGeneral\n[\s\S]*?\nEnd/,'\nEnd');
     const model = highs.createModel({format:'lp',data:lp});
@@ -116,7 +116,7 @@ export function tightenIntegerBounds(highs,problem,incumbent,{maxProbes=32}={}) 
 // weights. Several recipes can draw their sites from the same physical pool.
 export function withWorkshopCapacityCuts(problem) {
     if (problem.variable_keys?.length !== problem.variables) return problem;
-    const model = parseLinearLp(problem.lp, problem.variables);
+    const model = parseLinearLp(problem.lp, problem.variables, false, false);
     if (!model) return problem;
     const keys = problem.variable_keys, bitsByUnit = new Map(), pools = [];
     for (const {lo, hi, coefficients} of model.rows) {
@@ -153,4 +153,59 @@ export function withWorkshopCapacityCuts(problem) {
     if (!cuts.size) return problem;
     const rows = [...cuts].map((cut,i) => ' machine_'+i+': '+cut).join('\n');
     return {...problem, lp:problem.lp.replace('\nBounds\n','\n'+rows+'\nBounds\n')};
+}
+
+// Exact reduced-cost fixing on integer `units:` variables: if LP_ub + colDual * k < floor,
+// any integer solution with units >= k cannot reach `floor`, so we can safely cap units <= k - 1.
+export function tightenReducedCostUnits(highs, problem, floor) {
+    if (!(floor > 0) || !Number.isFinite(floor) || !highs?.createModel || problem?.variable_keys?.length !== problem?.variables) {
+        return { infeasible: false, fixed: 0, problem };
+    }
+    const parsed = parseLinearLp(problem.lp, problem.variables, false, false);
+    if (!parsed) return { infeasible: false, fixed: 0, problem };
+    const lp = problem.lp.replace(/\nGeneral\n[\s\S]*?\nEnd/, '\nEnd');
+    const model = highs.createModel({ format: 'lp', data: lp });
+    const { optimal, infeasible } = highs.constants.modelStatus;
+    const tol = 1e-6 * Math.max(1, Math.abs(floor));
+    try {
+        model.run();
+        const status = model.getModelStatus();
+        if (status === infeasible) return { infeasible: true, fixed: 0, problem };
+        if (status !== optimal) return { infeasible: false, fixed: 0, problem };
+        const gap = model.getObjectiveValue() - floor;
+        if (gap < -tol) return { infeasible: true, fixed: 0, problem };
+        const { colValue, colDual } = model.getSolution();
+        const { numCols } = model.getDimensions();
+        const tightened = new Map();
+        for (let i = 0; i < numCols; i++) {
+            const v = Number(model.getColName(i).slice(1));
+            if (!parsed.integers[v] || !problem.variable_keys[v]?.startsWith('units:')) continue;
+            const [lo, ub] = parsed.bounds[v];
+            if (lo !== 0 || colValue[i] >= 1e-8 || colDual[i] >= -1e-9) continue;
+            const maxInt = Math.max(0, Math.floor((gap + tol) / (-colDual[i])));
+            if (maxInt < ub) tightened.set(v, maxInt);
+        }
+        if (!tightened.size) return { infeasible: false, fixed: 0, problem };
+        const parts = problem.lp.split('\nBounds\n');
+        if (parts.length !== 2) return { infeasible: false, fixed: 0, problem };
+        const genSplit = parts[1].split('\nGeneral\n');
+        const bndLines = genSplit[0].split('\n');
+        const updated = new Set();
+        for (let idx = 0; idx < bndLines.length; idx++) {
+            const m = bndLines[idx].match(/\bx(\d+)\b/);
+            if (!m) continue;
+            const v = Number(m[1]);
+            if (tightened.has(v)) {
+                bndLines[idx] = ` 0 <= x${v} <= ${tightened.get(v)}`;
+                updated.add(v);
+            }
+        }
+        for (const [v, ub] of tightened) {
+            if (!updated.has(v)) bndLines.push(` 0 <= x${v} <= ${ub}`);
+        }
+        const tail = genSplit.length > 1 ? '\nGeneral\n' + genSplit.slice(1).join('\nGeneral\n') : '';
+        return { infeasible: false, fixed: tightened.size, problem: { ...problem, lp: parts[0] + '\nBounds\n' + bndLines.join('\n') + tail } };
+    } finally {
+        model.dispose();
+    }
 }

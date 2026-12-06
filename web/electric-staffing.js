@@ -76,7 +76,7 @@ async function solveDraftShift(model, settings, solve, warm, counts, workload, h
                     ...countModel,
                     lp: countModel.lp.replace('\nBounds\n', `\n count_improve: ${expression(counts)} <= ${team - 1}\nBounds\n`),
                 };
-                const retry = await solve(improveModel, { ...settings, presolve: 'off', mip_heuristic_effort: 0.01, mip_heuristic_run_rins: false, mip_allow_restart: false });
+                const retry = await solve(improveModel, { ...settings, presolve: 'off', mip_heuristic_effort: 0, mip_pscost_minreliable: 1, mip_heuristic_run_rens: false, mip_heuristic_run_rins: false, mip_heuristic_run_feasibility_jump: false, mip_heuristic_run_shifting: false, mip_heuristic_run_zi_round: false, mip_allow_restart: false, mip_heuristic_run_root_reduced_cost: false, mip_max_start_nodes: 0 });
                 const retryTeam = retry?.values && Number.isFinite(retry.objective)
                     ? Math.round(-retry.objective) : Infinity;
                 if (retryTeam < team && Math.abs(sum(counts, retry.values) - retryTeam) <= 1e-7) {
@@ -204,6 +204,10 @@ async function solveGatheringShift(model, settings, solve, warm, { target = null
     }
     for (let v = 0; v < model.variable_keys.length; v++) {
         const k = model.variable_keys[v] || '';
+        if (k.startsWith('haul_pool:')) {
+            touchedVars.add(v);
+            continue;
+        }
         if (!k.startsWith('route:') && !k.startsWith('haul:')) continue;
         const rName = k.replace(/^(?:route|haul):/, '').replace(/^recipe:/, '').split('__by')[0].split(':')[0];
         if (gatheringRecipes.has(rName)) touchedVars.add(v);
@@ -443,8 +447,10 @@ async function finishDraftShift(model, settings, solve, warm, counts, headWeight
     }
     // A feasible shift below the relaxed target has already used the original
     // model's search budget. Pass it to the same production and staffing checks.
-    if (replay?.values && sum(model.primary_objective, replay.values) >= bestWarmObj - 1e-6) return replay;
-    return bestWarm !== warm ? { values: bestWarm, proven: false } : (replay?.values ? replay : null);
+    if (replay?.values && sum(model.primary_objective, replay.values) >= bestWarmObj - 1e-6) {
+        return targetProven ? { ...replay, targetUpper: target } : replay;
+    }
+    return bestWarm !== warm ? { values: bestWarm, proven: false, ...(targetProven ? { targetUpper: target } : {}) } : (replay?.values ? replay : null);
 }
 
 function contestedShifts(plan,catalog,roster){
@@ -843,8 +849,13 @@ export async function refineElectricStaffing(problem,incumbent,solve,{pkg,input,
     // always convert any remaining manual Mine/Well that draftGap, node limits, or
     // presolve='on' on 1500.0000000000002 cycle rows left behind.
     if(pools.length && hasGatheringSwitch && result?.values?.length===model.variables && result!==gath?.result && !result.proven){
-        const postGath=await solveGatheringShift(model,settings,solve,result.values,{gap:0});
-        if(postGath?.result)result=postGath.result;
+        const hasManualGath=(problem.recipe_options??[]).some(o=>o[3]&&!o[4]&&switches.has(o[1])&&(result.values[o[0]]??0)>1e-9);
+        const nearTarget=Number.isFinite(result.targetUpper)
+            && sum(model.primary_objective,result.values)>=result.targetUpper-0.1;
+        if(hasManualGath && !nearTarget){
+            const postGath=await solveGatheringShift(model,settings,solve,result.values,{gap:0});
+            if(postGath?.result)result=postGath.result;
+        }
     }
     if(!result?.values)return incumbent;
     let values=result.values.slice(0,original.length);

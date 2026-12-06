@@ -112,7 +112,11 @@ test('later priorities inherit a pace attainable within the worker capacity', as
 test('a root node with many LP iterations stops with a feasible incumbent and keeps seeking the first feasible shift',()=>{
     const quick=planSearchOptions({time_limit:2});
     assert.ok(quick.incumbentIterations>0);
-    assert.ok(planSearchOptions({time_limit:30}).incumbentIterations>quick.incumbentIterations);
+    assert.ok(quick.mipIterations>=quick.incumbentIterations);
+    const full=planSearchOptions({time_limit:30});
+    assert.ok(full.incumbentIterations>quick.incumbentIterations);
+    assert.ok(full.mipIterations>=full.incumbentIterations);
+    assert.equal(planSearchOptions({time_limit:30,mipIterations:12345}).mipIterations,12345);
     const states=[{mip_total_lp_iterations:BigInt(quick.incumbentIterations),mip_primal_bound:Infinity},
         {mip_total_lp_iterations:BigInt(quick.incumbentIterations+1),mip_primal_bound:12}];
     const stopped=[];

@@ -734,21 +734,40 @@ export function shiftImportantTraits(shifts, plan, options = {}) {
     const perShift = shifts.map(shift => {
         if (!shift) return [];
         const allocs = (shift.allocations || []).filter(a => a.busy > 1e-8 && a.facility);
-        const candidates = [...(shift.personalities || [])].filter(Boolean);
-        return candidates.filter(tr => {
+        const candidates = [...new Set([...(shift.personalities || [])].filter(Boolean))];
+        const peakBusy = Math.max(shift.busy || 0, ...(shift.phaseBusy || []));
+        const scored = [];
+        for (const tr of candidates) {
             const matching = allocs.filter(a =>
                 (!checkAllocPersonality || a.personality === tr)
                 && FACILITY_BY_NAME.get(a.facility)?.personality === tr
             );
-            if (!matching.length) return false;
-            if (matching.some(a => RESIDENT_FACILITY_NAMES.has(a.facility) || a.facility === 'Mine' || a.facility === 'Well')) {
-                return true;
-            }
+            if (!matching.length) continue;
             const traitBusy = matching.reduce((s, a) => s + Math.max(0, a.busy - (a.walking || 0)), 0);
-            if (!(traitBusy > 1e-8)) return false;
-            if ((shift.busy || 0) + 0.2 * traitBusy >= 0.99) return true;
-            return matching.some(a => (manualFacilityLoad.get(a.facility) || 0) * 1.2 >= 0.99);
-        });
+            let maxFacLoad = 0;
+            let unmeasuredCore = false;
+            for (const a of matching) {
+                if (manualFacilityLoad.has(a.facility)) {
+                    maxFacLoad = Math.max(maxFacLoad, manualFacilityLoad.get(a.facility) || 0);
+                } else if (RESIDENT_FACILITY_NAMES.has(a.facility) || a.facility === 'Mine' || a.facility === 'Well') {
+                    unmeasuredCore = true;
+                }
+            }
+            const needed = unmeasuredCore
+                || (traitBusy > 1e-8 && (peakBusy + 0.2 * traitBusy >= 0.99))
+                || (maxFacLoad * 1.2 >= 0.99);
+            if (!needed) continue;
+            const weight = unmeasuredCore ? 2.0 + traitBusy : Math.max(maxFacLoad * 1.2, peakBusy + 0.2 * traitBusy);
+            scored.push({ tr, weight });
+        }
+        scored.sort((a, b) => b.weight - a.weight);
+        const picked = [];
+        for (const { tr } of scored) {
+            const opp = opposedPersonality(tr);
+            if (opp && picked.includes(opp)) continue;
+            picked.push(tr);
+        }
+        return picked;
     });
 
     // Collect open manual workstations whose personality is relied on by at least

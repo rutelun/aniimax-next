@@ -1463,5 +1463,10 @@
   "Click any Aniimo marked ? to set its personalities ({n} not set).",
   "Remove one",
   "{n} off",
-  "These take a rare currency to unlock. Enabled by default — untick any you don't have yet."
+  "These take a rare currency to unlock. Enabled by default — untick any you don't have yet.",
+  "Best personalities",
+  "Using best personalities where needed. Click any Aniimo to edit.",
+  "Gold badges mark owned Aniimo using a different personality where it matters.",
+  "Best personality used: {traits}",
+  "Best personalities used: {traits}"
 ]

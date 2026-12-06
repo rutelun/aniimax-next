@@ -2,11 +2,11 @@
 // Each fit retains the exact crew, power, hauling and continuous-site rows.
 import {materialChains,switchingWorkshops} from './material-flow-schedule.js';
 import {generatorLimit} from './facility-config.js';
-import {optimizeWorkshopSources,optimizeWorkshopSourcesAsync,workshopDemand} from './workshop-demand.js';
+import {optimizeWorkshopSources,optimizeWorkshopSourcesAsync,workshopDemand} from './workshop-demand.js?v=fast-3';
 import {prefersWorkshopPlan} from './recipe-switch-search.js';
 import {priorityCeiling} from './priority-ceilings.js';
 import {productionObjective} from './priority-search.js';
-import {solveWithIncumbent,polishSolution} from './highs-solve.js';
+import {solveWithIncumbent,polishSolution,planSearchOptions} from './highs-solve.js';
 import {refineElectricStaffing,keepsProduction} from './electric-staffing.js';
 import {refineClimate} from './staffing-search.js';
 
@@ -340,9 +340,15 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
         !input.level_up_preview?.cost?.length)return baseline;
     const catalog=new Map(JSON.parse(pkg.get_all_items()).map(item=>[item.name,item]));
     const solve=async(model,settings,_,warm)=>{
-        let r=solveWithIncumbent(highs,model,settings,warm,false);
-        if(r.Status==='Infeasible')r=solveWithIncumbent(highs,model,{...settings,presolve:'off'},warm,false);
-        if(!['Optimal','Objective target reached','Search limit reached'].includes(r.Status)||!r.Columns)return null;
+        const opts=planSearchOptions(settings??{});
+        let r=solveWithIncumbent(highs,model,opts,warm,false);
+        if(r.Status==='Infeasible' && opts.presolve!=='off'){
+            const retryOpts=opts.mip_max_nodes<=1 && opts.mipIterations==null
+                ? {...opts,presolve:'off',mipIterations:opts.incumbentIterations??6000}
+                : {...opts,presolve:'off'};
+            r=solveWithIncumbent(highs,model,retryOpts,warm,false);
+        }
+        if(!['Optimal','Objective target reached','Gap target reached','Search limit reached'].includes(r.Status)||!r.Columns)return null;
         return {values:Array.from({length:model.variables},(_,v)=>r.Columns['x'+v]?.Primal??0),
             objective:r.ObjectiveValue,proven:r.Status==='Optimal'};
     };
@@ -379,8 +385,32 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
         if(!fromSource && Number.isFinite(before) && before<demand.seconds*(1-1e-5))return;
         const active=demand.chains.filter(c=>facilities.includes(c.facility)&&c.jobs.some(j=>j.rate>0));
         if(!active.length)return;
-        const recipes=[...new Set([...checkedRecipes(baseline),...checkedRecipes(background),...active.flatMap(c=>c.jobs.map(j=>j.recipe))])];
-        const fixed={...input,always_running_recipes:recipes,restrict_to_checked_recipes:false,recipe_switching_relaxation:false};
+        const seedRecipes=(plan)=>{
+            const names=[];
+            const seed=plan?.comparison_seed;
+            if(!seed?.keys || !seed?.values)return names;
+            for(let i=0;i<seed.keys.length;i++){
+                if(!(Math.abs(seed.values[i]??0)>1e-12))continue;
+                const k=seed.keys[i];
+                if(k.startsWith('rate:') || k.startsWith('units:')){
+                    const raw=k.slice(k.indexOf(':')+1).replace(/#\d+$/,'');
+                    const base=raw.split('__')[0];
+                    if(catalog.has(base))names.push(base);
+                }else if(k.startsWith('continuous_site:')){
+                    const part=k.split('|')[1]?.replace(/#\d+$/,'');
+                    if(part && catalog.has(part))names.push(part);
+                }
+            }
+            return names;
+        };
+        const movingRecipes=active.flatMap(c=>materialChains[c.facility]??c.jobs.map(j=>j.recipe));
+        const recipes=[...new Set([
+            ...checkedRecipes(baseline),...checkedRecipes(background),
+            ...seedRecipes(baseline),...seedRecipes(background),
+            ...Object.keys(input.season_crop_minimums??{}),
+            ...movingRecipes,
+        ])];
+        const fixed={...input,always_running_recipes:recipes,restrict_to_checked_recipes:true,recipe_switching_relaxation:false};
         const priorities=input.priorities??[],rv=priorities.indexOf('level_up');
         const earlier=new Set(rv<0?priorities:priorities.slice(0,rv));
         // A zero floor keeps the secondary currency's sale columns in the
@@ -455,9 +485,9 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
         }
     };
     try{
-        const runSource=(proveBound)=>evaluateBound || evaluateSolve
-            ? optimizeWorkshopSourcesAsync(pkg,highs,input,baseline,catalog,{proveBound,evaluateBound,evaluateSolve})
-            : optimizeWorkshopSources(pkg,highs,input,baseline,catalog,{proveBound});
+        const runSource=(proveBound,reuse={})=>evaluateBound || evaluateSolve
+            ? optimizeWorkshopSourcesAsync(pkg,highs,input,baseline,catalog,{proveBound,evaluateBound,evaluateSolve,...reuse})
+            : optimizeWorkshopSources(pkg,highs,input,baseline,catalog,{proveBound,...reuse});
         source=await consolidateSource(await runSource(false));
         if(source)await evaluateBackground(source.plan,true);
         await evaluateBackground(baseline,false);
@@ -465,7 +495,10 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
         // lightweight source pass, run the full source recipe-discovery pass
         // so newly unlocked secondary-income recipes are never missed.
         if(best!==baseline && bestFromSource && input.roster && source?.proveSourceBound){
-            const fullSource=await consolidateSource(await runSource(true));
+            const fullSource=await consolidateSource(await runSource(true,{
+                paceState:source.paceState??null,
+                initialWitness:source.initialWitness??null,
+            }));
             if(fullSource){
                 const prevCoins=source.plan.rate_per_second??0;
                 source=fullSource;

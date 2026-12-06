@@ -4,7 +4,7 @@ import {planSearchOptions,runPlanModel,searchStopped} from './highs-solve.js';
 // physical building and balance. Omitting a recipe's work-conservation rules
 // enlarges its feasible set, so its MIP dual bound also bounds the full model.
 // A primal from this relaxation still needs the caller's full production audit.
-export function solveEconomicBound(highs, problem, {seed, scope = [], timeLimit = 2, discovery = false, exact = false, relativeGap = 0, exactGap = false, deferExactGap = false, incomeTarget, onRecipes, floorCertify = null, maxNodes} = {}) {
+export function solveEconomicBound(highs, problem, {seed, scope = [], timeLimit = 2, discovery = false, exact = false, relativeGap = 0, exactGap = false, deferExactGap = false, incomeTarget, onRecipes, floorCertify = null, maxNodes, relaxedTolerance = false, randomSeed = null, pscostMinReliable = null, mipAllowCutSeparationAtNodes = null} = {}) {
     const keys = problem.variable_keys;
     if (!problem.production_only || problem.continuousRestricted || !problem.primary_objective?.length
         || keys?.length !== problem.variables || !problem.recipe_options || !(timeLimit > 0)) return null;
@@ -15,12 +15,13 @@ export function solveEconomicBound(highs, problem, {seed, scope = [], timeLimit 
     // with presolve='off' and relaxed 1e-7 tolerances is proven infeasible within a small
     // deterministic node budget, no exact (1e-9) integer shift can earn >= incomeTarget.
     if (!useFloor && floorCertify !== false && exact && certifyIncome && problem.lp?.includes('\nBounds\n')) {
-        const probeLp = problem.lp.replace('\nBounds\n',
-            `\n certify_floor: ${problem.primary_objective.map(([v, c]) => `${c < 0 ? '-' : '+'} ${Math.abs(c)} x${v}`).join(' ')} >= ${incomeTarget - floorEps}\nBounds\n`);
+        const primaryExpr = problem.primary_objective.map(([v, c]) => `${c < 0 ? '-' : '+'} ${Math.abs(c)} x${v}`).join(' ');
+        const noTiebreakLp = problem.lp.replace(/^Maximize\n[\s\S]*?\nSubject To\n/, `Maximize\n obj: ${primaryExpr}\nSubject To\n`);
+        const probeLp = noTiebreakLp.replace('\nBounds\n', `\n certify_floor: ${primaryExpr} >= ${incomeTarget - floorEps}\nBounds\n`);
         const probe = highs.createModel({format:'lp', data:probeLp});
         try {
             probe.options.set({
-                presolve: 'off',
+                presolve: 'on',
                 primal_feasibility_tolerance: 1e-7,
                 mip_feasibility_tolerance: 1e-7,
                 mip_abs_gap: 0,
@@ -31,14 +32,30 @@ export function solveEconomicBound(highs, problem, {seed, scope = [], timeLimit 
                 mip_allow_restart: false,
                 mip_pscost_minreliable: 2,
             });
-            probe.run({[highs.constants.callbackType.mipInterrupt]: event => {
+            const stopOnFeasible = {[highs.constants.callbackType.mipInterrupt]: event => {
                 // Only prove infeasibility here; stop as soon as any shift >= incomeTarget is found.
                 // HiGHS initializes mip_primal_bound to -1e200 (finite!) before an incumbent exists.
                 const lo = event.data.mip_primal_bound;
                 if (Number.isFinite(lo) && lo >= incomeTarget - 2 * floorEps) event.interrupt();
-            }});
+            }};
+            probe.run(stopOnFeasible);
             if (probe.getModelStatus() === highs.constants.modelStatus.infeasible) {
-                return {upper:incomeTarget, proven:true, scope:[...scope]};
+                const infoNum = (name) => { try { return probe.info?.get(name); } catch { return null; } };
+                let confirmed = true;
+                if (infoNum('mip_node_count') === 0 && infoNum('simplex_iteration_count') === 0) {
+                    const stripInt = (lp) => lp.replace(/\nGeneral\n[\s\S]*?\nEnd/, '\nEnd');
+                    const lpCheck = highs.solve(stripInt(probeLp), {presolve: 'off', primal_feasibility_tolerance: 1e-7});
+                    if (lpCheck.Status !== 'Infeasible') {
+                        const baseCheck = highs.solve(stripInt(noTiebreakLp), {presolve: 'on', primal_feasibility_tolerance: 1e-7});
+                        if (baseCheck.Status === 'Infeasible') {
+                            probe.clearSolver();
+                            probe.options.set({presolve: 'off'});
+                            probe.run(stopOnFeasible);
+                            confirmed = probe.getModelStatus() === highs.constants.modelStatus.infeasible;
+                        }
+                    }
+                }
+                if (confirmed) return {upper:incomeTarget, proven:true, scope:[...scope]};
             }
         } finally {
             probe.dispose();
@@ -54,12 +71,18 @@ export function solveEconomicBound(highs, problem, {seed, scope = [], timeLimit 
         const indices = Array.from({length:numCols}, (_, i) => Number(model.getColName(i).slice(1)));
         if (indices.some(v => !Number.isInteger(v) || v < 0 || v >= keys.length)) return null;
         const precision = {mip_abs_gap:0, mip_rel_gap:exactGap || (certifyIncome && !exact) ? 0 : relativeGap,
-            primal_feasibility_tolerance:useFloor||discovery?1e-7:1e-9, mip_feasibility_tolerance:useFloor?1e-7:discovery?1e-8:1e-9,
-            ...(exact && certifyIncome && !useFloor ? {mip_allow_restart:false, mip_heuristic_run_rins:false, mip_heuristic_effort:0.01, mip_pscost_minreliable:2} : {}),
+            primal_feasibility_tolerance:useFloor||discovery||relaxedTolerance?1e-7:1e-9, mip_feasibility_tolerance:useFloor||relaxedTolerance?1e-7:discovery?1e-8:1e-9,
             ...(useFloor ? {presolve:'off'} : {})};
-        const {incumbentIterations,...nativeOptions} = exact ? precision : planSearchOptions({time_limit:timeLimit,...precision});
+        const {incumbentIterations,mipIterations,...nativeOptions} = exact ? precision : planSearchOptions({time_limit:timeLimit,...precision});
         if (discovery) nativeOptions.mip_max_nodes = Math.ceil(128*timeLimit);
         else if (maxNodes != null) nativeOptions.mip_max_nodes = maxNodes;
+        else if (exact) nativeOptions.mip_max_nodes = 4096;
+        if (Number.isInteger(randomSeed)) nativeOptions.random_seed = randomSeed;
+        if (Number.isInteger(pscostMinReliable)) nativeOptions.mip_pscost_minreliable = pscostMinReliable;
+        else if (!exact && !useFloor && !discovery) {
+            nativeOptions.mip_pscost_minreliable = 2;
+        }
+        if (typeof mipAllowCutSeparationAtNodes === 'boolean') nativeOptions.mip_allow_cut_separation_at_nodes = mipAllowCutSeparationAtNodes;
         model.options.set(nativeOptions);
         // A partial integer start can make HiGHS 1.15.1 report its repaired
         // incumbent as Optimal. Use it only for discovery, which supplies no bound.
@@ -82,7 +105,7 @@ export function solveEconomicBound(highs, problem, {seed, scope = [], timeLimit 
             if (warm.indices.length) model.setSolution(warm);
         }
         const run = () => {
-            const maxIter = !exact && (seed || discovery) ? Math.ceil(timeLimit * 4000) : undefined;
+            const maxIter = !exact && (seed || discovery) ? Math.ceil(timeLimit * 4000) : (exact ? 480000 : undefined);
             if (!certifyIncome) return runPlanModel(model,highs,maxIter,undefined,incumbentIterations);
             // A relaxed shift may earn more than the already verified physical
             // shift. Its relative gap alone cannot certify that physical income.
@@ -131,12 +154,18 @@ export function solveEconomicBound(highs, problem, {seed, scope = [], timeLimit 
                 run();
             }
         }
+        const prevEarned = certifyIncome ? incomeTarget / (1 + relativeGap) : 0;
+        if (!useFloor && !discovery && certifyIncome && model.getModelStatus() === statuses.optimal
+            && model.getObjectiveValue() < prevEarned - 1e-6) {
+            model.clearSolver();
+            model.options.set({primal_feasibility_tolerance:1e-7, mip_feasibility_tolerance:1e-7, presolve:'off'});
+            run();
+        }
         // A native gap stop can leave the physical target between the
         // incumbent and its upper bound. When the relaxed incumbent already
         // beats the prior verified income (incomeTarget / (1 + relativeGap)),
         // let the caller try restoring it first before paying for a full restart.
         let needsExactGap = false;
-        const prevEarned = incomeTarget / (1 + relativeGap);
         if (certifyIncome && model.getModelStatus() === statuses.optimal && model.info.get('mip_gap') > 0
             && model.getObjectiveValue() < incomeTarget && model.info.get('mip_dual_bound') > incomeTarget) {
             if (deferExactGap && model.getObjectiveValue() > prevEarned + 1e-7) {

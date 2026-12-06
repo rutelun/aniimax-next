@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import highsModule from '../web/vendor/highs/highs.mjs';
-import { buildPrismanaSearchRoster, substituteOwnedNonPrismanas } from '../web/prismana-roster.js';
+import { buildPrismanaSearchRoster, substituteOwnedInPlan, substituteOwnedNonPrismanas, bestPersonalitiesForCard } from '../web/prismana-roster.js';
 import { compactMeasuredTeam } from '../web/measured-team.js';
 import { buildReactiveDispatch, measuredDispatchWork, permanentWorkers } from '../web/reactive-dispatch.js';
 import { cropPeakInput, selectCropPeakTeam } from '../web/crop-peaks.js';
@@ -2283,9 +2283,9 @@ test('Stage 2 Phase 2B prefers higher active Water level (Sherro Water 3) over u
         },
         fixed_homeland: {
             groups: [
-                { facility: 'Farmland', count: 8, level: 8, environment: 'Cool', lit: false, powered: false },
-                { facility: 'Well', count: 1, level: 5, environment: null, lit: false, powered: false },
-                { facility: 'Bouncy Brew Keg', count: 1, level: 5, environment: null, lit: false, powered: false },
+                { facility: 'Farmland', count: 8, level: 8, temperature: 'Cool', lit: false, powered: false },
+                { facility: 'Well', count: 1, level: 5, temperature: null, lit: false, powered: false },
+                { facility: 'Bouncy Brew Keg', count: 1, level: 5, temperature: null, lit: false, powered: false },
             ],
             climate: { 'Cooling Unit': 1 },
             generators: 0,
@@ -2347,4 +2347,163 @@ test('Stage 2 Phase 2B prefers higher active Water level (Sherro Water 3) over u
     assert.ok(out, 'Stage 2 succeeds');
     assert.equal(out.active_owned_counts[0], 1, `Sherro (Water 3) should be picked; counts=${JSON.stringify(out.active_owned_counts)} s1Workload=${JSON.stringify(s1Plan.roster_workload)} sugg=${JSON.stringify(out.suggested_templates)}`);
     assert.equal(out.active_owned_counts[1], 0, 'Glameep (Water 2, unused Grass 3) should stay unassigned');
+});
+
+test('substituteOwnedInPlan losslessly replaces climate, matching resident, crop, and slack workshop templates', () => {
+    const userRoster = [
+        { name: 'Flamerion', catalogId: 'flamerion', count: 2, abilities: { Fire: 3 }, personalities: [], family: null },
+        { name: 'Ice Prismana', catalogId: 'frost-prismana', count: 1, abilities: { Ice: 4, Light: 3, Hauling: 4 }, personalities: [], family: null },
+        { name: 'Sherro', catalogId: 'sherro', count: 1, abilities: { Water: 3, Leisure: 3 }, personalities: [], family: '1019' },
+        { name: 'Gracewing', catalogId: 'gracewing', count: 1, abilities: { Earth: 2, Wind: 3, Leisure: 3 }, personalities: [], family: '1023' },
+        { name: 'Pouchwisp Faithful', catalogId: 'pouchwisp', count: 1, abilities: { Dark: 3, Leisure: 3 }, personalities: ['Faithful'], family: '1063' },
+    ];
+    const templates = {
+        5: { name: 'Tpl Fire', catalogId: 'flamerion', count: 12, abilities: { Fire: 3 }, personalities: ['Practical'], family: null },
+        6: { name: 'Tpl Ice', catalogId: 'glacipuff', count: 12, abilities: { Ice: 3, Hauling: 3 }, personalities: [], family: null },
+        7: { name: 'Tpl Sherro', catalogId: 'sherro', count: 6, abilities: { Water: 3, Leisure: 3 }, personalities: ['Judicious'], family: '1019' },
+        8: { name: 'Tpl Pouchwisp', catalogId: 'pouchwisp', count: 6, abilities: { Dark: 3, Leisure: 3 }, personalities: ['Faithful'], family: '1063' },
+        9: { name: 'Tpl Water', catalogId: 'erlath', count: 12, abilities: { Water: 3 }, personalities: ['Energetic'], family: null },
+        10: { name: 'Tpl Wind', catalogId: 'gracewing', count: 12, abilities: { Wind: 3 }, personalities: ['Tenacious'], family: null },
+    };
+    const plan = {
+        success: true,
+        rate_per_second: 160,
+        staffing: [
+            ['Heat Furnace', 5, 2],
+            ['Cooling Unit', 6, 1],
+        ],
+        coin_items: [
+            { status: 'producing', facility: 'Tidewhisper Sandcastle', item_name: 'quick_pearl', crew: 7, facility_count: 1, busy_units: 1 },
+            { status: 'producing', facility: 'Starfall Hammock', item_name: 'gold_speck_cap', crew: 8, facility_count: 1, busy_units: 1 },
+            { status: 'producing', facility: 'Carousel Mill', item_name: 'pearl_powder', crew: 10, facility_count: 1, busy_units: 0.2 },
+        ],
+        roster_routes: [
+            { member: 9, facility: 'Farmland', item: 'rose', jobs: [['Watering', 0.3]], walking: 0.05, visits: 2 },
+            { member: 10, facility: 'Carousel Mill', item: 'pearl_powder', jobs: [['Craft', 0.2]], walking: 0.01, visits: 1 },
+        ],
+        crop_assignments: [['Water', 1, 9, 0.3]],
+        roster_posts: [['Heat Furnace', 5, 2], ['Cooling Unit', 6, 1], ['Starfall Hammock', 8, 1]],
+        workplace_anchors: [[5, 2], [6, 1], [7, 1], [8, 1]],
+        hauling_staffing: [],
+        movement_staffing: [[9, 0.05], [10, 0.01]],
+        mobile_work: [['rose', 'Farmland', 9, 2, true], ['pearl_powder', 'Carousel Mill', 10, 1, false]],
+        fixed_site_jobs: [],
+        schedule_sources: [],
+        roster_workload: [0, 0, 0, 0, 0, 2, 1, 1, 1, 0.35, 0.21],
+    };
+
+    const out = substituteOwnedInPlan(plan, userRoster, templates);
+    assert.deepEqual(out.staffing.find(([b, m]) => b === 'Heat Furnace' && m === 0), ['Heat Furnace', 0, 2], '2x Flamerion replace Heat Furnace template');
+    assert.deepEqual(out.staffing.find(([b, m]) => b === 'Cooling Unit' && m === 1), ['Cooling Unit', 1, 1], 'idle Ice Prismana replaces Cooling Unit template');
+    assert.equal(out.coin_items.find(s => s.facility === 'Tidewhisper Sandcastle').crew, 7, 'traitless owned Sherro does not replace Judicious resident template');
+    assert.equal(out.coin_items.find(s => s.facility === 'Starfall Hammock').crew, 4, 'Faithful owned Pouchwisp replaces Faithful resident template');
+    assert.equal(out.roster_routes.find(r => r.facility === 'Farmland').member, 2, 'owned Sherro takes crop-only Water work');
+    assert.equal(out.roster_routes.find(r => r.facility === 'Carousel Mill').member, 3, 'owned Gracewing takes slack Wind workshop');
+    assert.ok(out.roster_workload[3] > 0.24 && out.roster_workload[3] < 0.26, 'slack workshop busy time reflects 1.2x without Tenacious');
+    assert.equal(out.roster_workload[5], 0);
+    assert.equal(out.roster_workload[6], 0);
+    assert.equal(out.roster_workload[8], 0);
+    assert.equal(out.roster_workload[9], 0);
+    assert.equal(out.roster_workload[10], 0);
+    assert.deepEqual(out.active_owned_counts, [2, 1, 1, 1, 1]);
+    assert.ok(out.suggested_templates[7], 'preserves suggested_templates');
+});
+
+test('substituteOwnedInPlan prefers non-hauling multi-crop owned helpers across recipe_schedule and active Mine', () => {
+    const userRoster = [
+        { name: 'Grizbo', catalogId: 'grizbo', count: 1, abilities: { Earth: 4, Hauling: 4 }, personalities: [], family: null },
+        { name: 'Pawney', catalogId: 'pawney', count: 2, abilities: { Dark: 4, Hauling: 4 }, personalities: [], family: null },
+        { name: 'Gracewing', catalogId: 'gracewing', count: 1, abilities: { Earth: 2, Wind: 3, Leisure: 3 }, personalities: [], family: '1023' },
+        { name: 'Sherro', catalogId: 'sherro', count: 1, abilities: { Water: 3, Leisure: 3 }, personalities: [], family: '1019' },
+        { name: 'DualCrop', catalogId: 'dualcrop', count: 1, abilities: { Earth: 2, Water: 2 }, personalities: [], family: null },
+        { name: 'TripleCrop', catalogId: 'triplecrop', count: 1, abilities: { Earth: 2, Grass: 2, Water: 2 }, personalities: [], family: null },
+    ];
+    const templates = {
+        6: { name: 'Bailite', catalogId: 'bailite', count: 12, abilities: { Earth: 3, Hauling: 3 }, personalities: [], family: null },
+        7: { name: 'Erlath', catalogId: 'erlath', count: 12, abilities: { Water: 3 }, personalities: [], family: null },
+    };
+    const plan = {
+        success: true,
+        rate_per_second: 160,
+        staffing: [],
+        coin_items: [
+            { status: 'producing', facility: 'Mine', item_name: 'rock', crew: 0, facility_count: 1, busy_units: 1 },
+            { status: 'producing', facility: 'Woodworking Bench', item_name: 'rough_lumber', electric_level: 4, facility_count: 4, busy_units: 3.5 },
+        ],
+        roster_routes: [
+            { member: 6, facility: 'Farmland', item: 'quick_agave', jobs: [['Reclaiming', 0.12]], walking: 0.04, visits: 2 },
+            { member: 7, facility: 'Farmland', item: 'quick_agave', jobs: [['Watering', 0.15]], walking: 0.04, visits: 2 },
+        ],
+        crop_assignments: [
+            ['Earth', 1, 6, 0.12],
+            ['Grass', 1, 5, 0.08],
+            ['Water', 1, 7, 0.15],
+        ],
+        roster_posts: [['Mine', 0, 1]],
+        workplace_anchors: [[0, 1]],
+        hauling_staffing: [[6, 0.2], [1, 0.2]],
+        movement_staffing: [[6, 0.04], [7, 0.04]],
+        mobile_work: [['quick_agave', 'Farmland', 6, 10, true], ['quick_agave', 'Farmland', 7, 10, true]],
+        fixed_site_jobs: [],
+        schedule_sources: [],
+        recipe_schedule: {
+            jobs: [{ id: 'j1', facility: 'Woodworking Bench', item: 'rough_lumber', electric_level: 4, haulingWorkers: { '6': 0.2 } }],
+            fixedProduction: [],
+            workerProfiles: { '0': [1, 1], '1': [0.2, 0.2], '5': [0.08, 0.08], '6': [0.36, 0.36], '7': [0.19, 0.19] },
+            haulingProfiles: { '6': [1, 1], '1': [1, 1] },
+        },
+        roster_workload: [1, 0, 0, 0, 0, 0.08, 0.16, 0.19],
+    };
+
+    const out = substituteOwnedInPlan(plan, userRoster, templates, 46);
+    const reclaimRoute = out.roster_routes.find(r => r.jobs.some(([n]) => n === 'Reclaiming'));
+    const waterRoute = out.roster_routes.find(r => r.jobs.some(([n]) => n === 'Watering'));
+    // TripleCrop (3 active crop abilities: Earth+Grass+Water, no Hauling) takes both crop-only templates or is ranked first
+    assert.equal(reclaimRoute.member, 5, 'triple crop helper without Hauling beats Bailite and single-crop workers');
+    assert.equal(waterRoute.member, 5, 'triple crop helper without Hauling beats single-crop Sherro on Watering');
+    assert.equal(out.roster_workload[6], 0, 'Bailite crop workload cleared');
+    assert.equal(out.roster_workload[7], 0, 'Erlath crop workload cleared');
+    assert.equal(out.hauling_staffing.find(([m]) => m === 6), undefined, 'Bailite hauling offloaded to owned Pawney');
+    assert.ok((out.hauling_staffing.find(([m]) => m === 1)?.[1] || 0) > 0.39, 'owned Pawney absorbed Bailite hauling');
+
+    // Without TripleCrop, DualCrop (Earth+Water) beats Water-only Sherro, and Gracewing (Earth:2, no Hauling) replaces Bailite even with Mine active
+    const userNoTriple = userRoster.slice(0, 5);
+    const plan2 = {
+        ...plan,
+        crop_assignments: [['Earth', 1, 6, 0.12], ['Water', 1, 7, 0.15]],
+        roster_workload: [1, 0, 0, 0, 0, 0, 0.16, 0.19],
+        recipe_schedule: {
+            ...plan.recipe_schedule,
+            workerProfiles: { '0': [1, 1], '1': [0.2, 0.2], '6': [0.36, 0.36], '7': [0.19, 0.19] },
+        },
+    };
+    const out2 = substituteOwnedInPlan(plan2, userNoTriple, templates, 46);
+    assert.equal(out2.roster_routes.find(r => r.jobs.some(([n]) => n === 'Watering')).member, 4, 'dual Earth+Water helper beats Water-only Sherro');
+    assert.notEqual(out2.roster_routes.find(r => r.jobs.some(([n]) => n === 'Reclaiming')).member, 6, 'Bailite replaced despite active Mine');
+});
+
+test('bestPersonalitiesForCard and buildPrismanaSearchRoster populate only relevant built-facility traits when enabled', () => {
+    const facilities = {
+        Mine: [{ count: 10, level: 7 }],
+        'Chimney Kiln': [{ count: 4, level: 4 }],
+        'Tidewhisper Sandcastle': [{ count: 2, level: 4 }],
+        'Dewy House': [{ count: 2, level: 2 }],
+    };
+    const recipes = [
+        { name: 'quick_pearl', facility: 'Tidewhisper Sandcastle', family: '1019', facility_level: 1 },
+        { name: 'quick_aromathyst', facility: 'Dewy House', family: '1035', facility_level: 1 },
+    ];
+    const grizbo = { name: 'Grizbo (Prismana Form)', catalogId: 'grizbo-prismana', count: 5, abilities: { Earth: 4, Dark: 3, Hauling: 4 }, personalities: [], family: null };
+    const sherro = { name: 'Sherro (Prismana Form)', catalogId: 'sherro-prismana', count: 1, abilities: { Water: 4, Leisure: 4 }, personalities: ['Instinctive'], family: '1019' };
+
+    assert.deepEqual(bestPersonalitiesForCard(grizbo, { facilities, recipes }), ['Playful'], 'only built Mine trait (Playful) is included for Grizbo');
+    assert.deepEqual(bestPersonalitiesForCard(sherro, { facilities, recipes }), ['Judicious'], 'Sherro gets Sandcastle trait (Judicious) for family 1019, not Dewy House');
+
+    const off = buildPrismanaSearchRoster({ userRoster: [grizbo, sherro], catalog: [], facilities, recipes, useBestPersonalities: false });
+    assert.deepEqual(off.members[0].personalities, []);
+    assert.deepEqual(off.members[1].personalities, ['Instinctive']);
+
+    const on = buildPrismanaSearchRoster({ userRoster: [grizbo, sherro], catalog: [], facilities, recipes, useBestPersonalities: true });
+    assert.deepEqual(on.members[0].personalities, ['Playful']);
+    assert.deepEqual(on.members[1].personalities, ['Judicious']);
 });
