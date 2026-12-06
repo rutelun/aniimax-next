@@ -17,7 +17,7 @@ import {productionTeamJobs} from './production-team-jobs.js';
 import { analyzePowerNetworks, powerJobDetails } from './power-islands.js?v=independent-grids';
 import { questIncome } from './quest-income.js';
 import { splitProductionSites } from './physical-production.js';
-import { cropPeakInput, selectCropPeakTeam, criticalCropJob } from './crop-peaks.js?v=team-support-2';
+import { cropPeakInput, selectCropPeakTeam, criticalCropJob } from './crop-peaks.js?v=team-support-3';
 import { withCropSupport } from './crop-support.js?v=team-support';
 import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-59';
 
@@ -3431,11 +3431,28 @@ function renderHomelandLayout(plan, keepLayout = false) {
                     if (!slowsActiveOpenProc(m)) idleOwnedCropHelpers.push(u);
                 }
                 if (idleOwnedCropHelpers.length) {
+                    const jobMinLv = cropInput.jobs.map(j => {
+                        let bestLv = 0;
+                        for (const id of j.eligibleMembers || []) {
+                            if ((cropInput.counts[id] || 0) > (permanent[id] || 0)) {
+                                bestLv = Math.max(bestLv, cropMembers[id]?.abilities?.[j.ability] || 0);
+                            }
+                        }
+                        return bestLv >= 3 ? 3 : Math.max(j.level || 1, bestLv);
+                    });
                     for (const u of idleOwnedCropHelpers) {
-                        if (cropInput.jobs.some(j => Number.isFinite(j.seconds[u]))) {
+                        const ab = cropMembers[u]?.abilities || {};
+                        const matchedJobs = [];
+                        for (let ji = 0; ji < cropInput.jobs.length; ji++) {
+                            const j = cropInput.jobs[ji];
+                            if (Number.isFinite(j.seconds[u]) && (ab[j.ability] || 0) >= jobMinLv[ji]) {
+                                matchedJobs.push(j);
+                            }
+                        }
+                        if (matchedJobs.length) {
                             cropInput.members[u] = { ...cropInput.members[u], count: cropMembers[u].count || 0 };
-                            for (const j of cropInput.jobs) {
-                                if (Number.isFinite(j.seconds[u]) && Array.isArray(j.eligibleMembers) && !j.eligibleMembers.includes(u)) {
+                            for (const j of matchedJobs) {
+                                if (Array.isArray(j.eligibleMembers) && !j.eligibleMembers.includes(u)) {
                                     j.eligibleMembers.push(u);
                                 }
                             }
@@ -5937,8 +5954,6 @@ function renderRosterSummary(plan) {
         busy[member] += share;
         assigned[member] += Math.ceil(share - 1e-6);
     }
-    const working = assigned.slice(0, roster.length).reduce((sum, n) => sum + n, 0);
-    const reserves = assigned.slice(roster.length).reduce((sum, n) => sum + n, 0);
     const workload = share => {
         const percent = share * 100;
         if (percent > 0 && percent < 0.01) return '<0.01%';
@@ -5946,6 +5961,28 @@ function renderRosterSummary(plan) {
         return `${formatNumber(percent)}%`;
     };
     const shifts = rosterCopyShifts(plan, members, regular, walking);
+    // Drop trailing 0%-busy empty copies (e.g. from 0-rate workplace_anchors or
+    // rounding dust) unless they are genuine Crop support peak helpers.
+    for (let i = 0; i < shifts.length; i++) {
+        const cropBase = plan.crop_peaks?.baseCounts?.[i] ?? Infinity;
+        const cropTotal = plan.crop_peaks?.counts?.[i] ?? 0;
+        const dedCnt = dedicatedCounts.get(i) || 0;
+        while (shifts[i].length > dedCnt && assigned[i] > dedCnt) {
+            const lastIdx = shifts[i].length - 1;
+            const last = shifts[i][lastIdx];
+            const isCropSupportCopy = lastIdx >= cropBase && lastIdx < cropTotal;
+            const hasPhasePeak = (last?.phaseBusy || []).some(v => v > 1e-6);
+            if (last && last.busy <= 1e-6 && last.tasks.size === 0 && !hasPhasePeak && !isCropSupportCopy) {
+                shifts[i].pop();
+                assigned[i]--;
+                if (regular[i] > assigned[i] - dedCnt) regular[i] = Math.max(0, assigned[i] - dedCnt);
+            } else {
+                break;
+            }
+        }
+    }
+    const working = assigned.slice(0, roster.length).reduce((sum, n) => sum + n, 0);
+    const reserves = assigned.slice(roster.length).reduce((sum, n) => sum + n, 0);
     const unassigned = { active: false, summary: translate('Unassigned'), tasks: [], lines: [] };
     const copyWork = (i, copy) => {
         const shift = shifts[i][copy];

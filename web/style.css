@@ -3188,7 +3188,14 @@ details.explain p {
 .roster-tile small { color: var(--text-muted); font-size: 0.7rem; }
 .roster-svg-defs { position: absolute; }
 .roster-portrait {
-    --hex: url(#roster-hex);
+    --hex: polygon(
+        44.5% 2.7%, 50% 1.35%, 55.5% 2.7%,
+        94.5% 22.2%, 98.625% 25.8%, 100% 31%,
+        100% 69%, 98.625% 74.2%, 94.5% 77.8%,
+        55.5% 97.3%, 50% 98.65%, 44.5% 97.3%,
+        5.5% 77.8%, 1.375% 74.2%, 0% 69%,
+        0% 31%, 1.375% 25.8%, 5.5% 22.2%
+    );
     position: relative;
     display: grid;
     place-items: center;
@@ -4321,7 +4328,14 @@ html { scroll-padding-top: 0.8rem; }
 .production-portrait, .production-portrait-art {
     display: grid;
     place-items: center;
-    clip-path: url(#roster-hex);
+    clip-path: polygon(
+        44.5% 2.7%, 50% 1.35%, 55.5% 2.7%,
+        94.5% 22.2%, 98.625% 25.8%, 100% 31%,
+        100% 69%, 98.625% 74.2%, 94.5% 77.8%,
+        55.5% 97.3%, 50% 98.65%, 44.5% 97.3%,
+        5.5% 77.8%, 1.375% 74.2%, 0% 69%,
+        0% 31%, 1.375% 25.8%, 5.5% 22.2%
+    );
 }
 .production-portrait {
     width: 1.75rem;

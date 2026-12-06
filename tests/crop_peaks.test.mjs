@@ -126,3 +126,30 @@ test('selectCropPeakTeam avoids recommending weaker dominated crop workers when 
     assert.ok(result.additions.length>0,'Phase 2 recommends crop support');
     assert.ok(result.additions.every(a=>a.member===1),'recommends Earth 3 Bailite instead of extra Earth 2 Gracewing');
 });
+
+test('selectCropPeakTeam prunes redundant Phase 1 owned helpers once Phase 2 specialist covers the peak',()=>{
+    const multiJobs=Array.from({length:12},(_,i)=>[
+        {
+            id:`r${i}`,key:'Farmland|agave|Earth',name:'Reclaiming',ability:'Earth',level:1,
+            point:[0,(i%4)*2],order:i,cycle:1800,weight:1,
+            eligibleMembers:[0,1,2],
+            seconds:[6,10,5],
+        },
+        {
+            id:`s${i}`,previous:`r${i}`,key:'Farmland|agave|Grass',name:'Sowing',ability:'Grass',level:1,
+            point:[0,(i%4)*2],order:i,cycle:1800,weight:1,
+            eligibleMembers:[0,2],
+            seconds:[6,Infinity,5],
+        },
+    ]).flat();
+    const result=selectCropPeakTeam({
+        members:[
+            {count:1,abilities:{Earth:3,Grass:3},name:'Erlath'},
+            {count:2,abilities:{Earth:2},name:'Gracewing (Timberline Form)'},
+            {count:0,abilities:{Earth:3,Grass:3},name:'Shrubclaw',catalogTemplate:true,assumed:true},
+        ],
+        counts:[1,0,0],limit:6,jobs:multiJobs,recommend:true,
+    });
+    assert.equal(result.recommendedTargetMet,true,'meets crop peak target');
+    assert.ok(result.counts[1]<2,'trims redundant weak Phase 1 owned helpers after Phase 2 specialist is added');
+});

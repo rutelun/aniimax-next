@@ -360,26 +360,24 @@ export function selectCropPeakTeam({members,counts,permanent=[],jobs,outside=[],
             allocation[best.id]++;current=best.result;
         }
         // Remove any now-redundant additions, without touching mean-production staff.
-        for(let id=0;id<members.length;id++)while(allocation[id]>(floor[id]||0)){
-            const wasSuggested=isSuggested(id,allocation[id]);
+        // Prune suggested additions first, then weaker Phase-1 helpers.
+        const pruneIds=Array.from({length:members.length},(_,id)=>id).sort((a,b)=>{
+            const sA=isSuggested(a,allocation[a])?0:1;
+            const sB=isSuggested(b,allocation[b])?0:1;
+            if(sA!==sB)return sA-sB;
+            return a-b;
+        });
+        for(const id of pruneIds)while(allocation[id]>(floor[id]||0)){
             allocation[id]--;const candidate=evaluate(allocation);
-            const redundantSuggested=!meetsTarget(current) && wasSuggested
+            const redundant=!meetsTarget(current)
                 && (candidate.uncovered||0)<=(current.uncovered||0)
                 && !improvesMeaningfully(current,candidate);
-            if(meetsTarget(candidate) || redundantSuggested)current=candidate;
+            if(meetsTarget(candidate) || redundant)current=candidate;
             else {allocation[id]++;break;}
         }
         return current;
     };
     result=improve(active,result,(id,allocation)=>members[id]&&(!members[id].assumed||members[id].catalogTemplate)&&allocation[id]<(members[id].count??0));
-    // Measure a single removal with the final team and the same eight arrival
-    // scenarios. Copies of a pool are interchangeable for this comparison.
-    const withoutHelper=active.map((n,id)=>{
-        if(n<=counts[id])return null;
-        const remaining=[...active];
-        remaining[id]--;
-        return evaluate(remaining).completion;
-    });
     const isRarePool=m=>Boolean(m&&(m.rare||/\b(?:Prismana|Legendary|Irisalis|Somniwing)\b/i.test(`${m.name||''} ${m.form||''}`)||/(?:prismana|legendary|irisalis|somniwing)/i.test(m.catalogId||'')));
     const hasNonRareForJob=id=>{
         const myJobs=jobs.filter(j=>(!j.eligibleMembers||j.eligibleMembers.includes(id))&&Number.isFinite(j.seconds[id]));
@@ -397,7 +395,27 @@ export function selectCropPeakTeam({members,counts,permanent=[],jobs,outside=[],
     const recommendable=id=>(!isRarePool(members[id])||!hasNonRareForJob(id))&&!isStrictlyDominatedForCrops(id);
     const proposed=[...active];
     const recommendation=recommend&&!meetsTarget(result)
-        ?improve(proposed,result,recommendable,active):result;
+        ?improve(proposed,result,recommendable,counts):result;
+    // If Phase 2 added a stronger specialist that made Phase 1 owned helpers redundant,
+    // trim those redundant Phase 1 helpers out of `active` too (never below base `counts`).
+    if (recommend && !meetsTarget(result)) {
+        let trimmedPhase1 = false;
+        for (let id = 0; id < active.length; id++) {
+            if (proposed[id] < active[id]) {
+                active[id] = Math.max(counts[id] || 0, proposed[id]);
+                trimmedPhase1 = true;
+            }
+        }
+        if (trimmedPhase1) result = evaluate(active, true);
+    }
+    // Measure a single removal with the final team and the same eight arrival
+    // scenarios. Copies of a pool are interchangeable for this comparison.
+    const withoutHelper=active.map((n,id)=>{
+        if(n<=counts[id])return null;
+        const remaining=[...active];
+        remaining[id]--;
+        return evaluate(remaining).completion;
+    });
     const required=[...proposed];
     const shortfall = recommend && !meetsTarget(recommendation)
         ? improve(required,recommendation,recommendable,proposed,required.reduce((a,b)=>a+b,0)+8) : recommendation;
