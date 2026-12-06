@@ -16,23 +16,19 @@ const highs = await highsModule({
 
 const personalities = Object.fromEntries(FACILITIES.filter(f => f.personality).map(f => [f.name, f.personality]));
 
-test('collapses identical owned roster members on my-mixed-rv17 (27 -> 24) and rv21-custom31 (31 -> 27)', () => {
-    const mix = JSON.parse(fs.readFileSync(
-        new URL('../target/roster-latency/before/my-mixed-rv17-magical_wonder_night-inputs.json', import.meta.url),
-        'utf8',
-    ))[0].input;
-    const cMix = collapseRosterInput(mix);
-    assert.equal(mix.roster.members.length, 27);
-    assert.equal(cMix.input.roster.members.length, 24);
-    assert.equal(cMix.input.roster._collapsed, true);
-    assert.equal(
-        cMix.input.roster.members.reduce((s, m) => s + m.count, 0),
-        mix.roster.members.reduce((s, m) => s + m.count, 0),
-    );
-    // Already collapsed input is skipped
-    const skip = collapseRosterInput(cMix.input);
-    assert.equal(skip.map, null);
-    assert.equal(skip.input, cMix.input);
+test('collapses identical owned roster members on rv21-custom31 (31 -> 27) and local my-mixed-rv17 (27 -> 24)', () => {
+    const mixPath = new URL('../target/roster-latency/before/my-mixed-rv17-magical_wonder_night-inputs.json', import.meta.url);
+    if (fs.existsSync(mixPath)) {
+        const mix = JSON.parse(fs.readFileSync(mixPath, 'utf8'))[0].input;
+        const cMix = collapseRosterInput(mix);
+        assert.equal(mix.roster.members.length, 27);
+        assert.equal(cMix.input.roster.members.length, 24);
+        assert.equal(cMix.input.roster._collapsed, true);
+        assert.equal(
+            cMix.input.roster.members.reduce((s, m) => s + m.count, 0),
+            mix.roster.members.reduce((s, m) => s + m.count, 0),
+        );
+    }
 
     const sessions = JSON.parse(fs.readFileSync(new URL('./fixtures/session-configs.json', import.meta.url), 'utf8'));
     const entry31 = sessions.find(s => s.id === 'rv21-custom31-mwn');
@@ -44,10 +40,15 @@ test('collapses identical owned roster members on my-mixed-rv17 (27 -> 24) and r
     const c31 = collapseRosterInput(draft31);
     assert.equal(draft31.roster.members.length, 31);
     assert.equal(c31.input.roster.members.length, 27);
+    assert.equal(c31.input.roster._collapsed, true);
     assert.equal(
         c31.input.roster.members.reduce((s, m) => s + m.count, 0),
         draft31.roster.members.reduce((s, m) => s + m.count, 0),
     );
+    // Already collapsed input is skipped
+    const skip = collapseRosterInput(c31.input);
+    assert.equal(skip.map, null);
+    assert.equal(skip.input, c31.input);
 });
 
 test('no-merge roster returns map: null and respects dispatch / movement differences', () => {
