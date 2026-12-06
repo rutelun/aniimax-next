@@ -31,12 +31,12 @@ async function getHighs(wasmModule) {
 async function evaluate({id, kind, problem, options, reportRecipes, wasmModule}) {
     const highs = await getHighs(wasmModule);
     if (kind === 'bound') {
-        const {solveEconomicBound} = await import('./economic-bound.js' + version);
+        const {solveEconomicBound} = await import('./economic-bound.js');
         if (reportRecipes) options.onRecipes = recipes => self.postMessage({id, recipes});
         return solveEconomicBound(highs, problem, options);
     }
     if (kind === 'solve') {
-        const {planSearchOptions, polishSolution, solveWithIncumbent} = await import('./highs-solve.js' + version);
+        const {planSearchOptions, polishSolution, solveWithIncumbent} = await import('./highs-solve.js');
         const {warm, polish = false, retryPresolveOff = true, rawOptions = false, ...rest} = options ?? {};
         const opts = rawOptions ? rest : planSearchOptions(rest);
         let result = solveWithIncumbent(highs, problem, opts, warm, !rawOptions);
@@ -60,7 +60,7 @@ async function evaluate({id, kind, problem, options, reportRecipes, wasmModule})
         }
         return solved;
     }
-    const {economicRecipeCounts} = await import('./economic-recipe-counts.js' + version);
+    const {economicRecipeCounts} = await import('./economic-recipe-counts.js');
     const counts = economicRecipeCounts(highs, problem, options);
     return counts && {entries:[...counts], upper:counts.upper, infeasible:Boolean(counts.infeasible)};
 }

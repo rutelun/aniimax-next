@@ -21,18 +21,18 @@ import {economicRecipeCounts, pricePoolsOnLp} from './economic-recipe-counts.js'
 
 const plannerWorkerUrl = import.meta.url;
 const load = new URL(plannerWorkerUrl).search;
-const incumbentSolver = import('./highs-solve.js' + load);
-const materialSearch = import('./material-search.js' + load);
-const comparisonSearch = import('./comparison-search.js' + load);
-const prioritySearch = import('./priority-search.js' + load);
+const incumbentSolver = import('./highs-solve.js');
+const materialSearch = import('./material-search.js');
+const comparisonSearch = import('./comparison-search.js');
+const prioritySearch = import('./priority-search.js');
 let priorityPlanner;
 function loadPriorityPlanner() {
-    return priorityPlanner ??= import('./continuous-priority-plan.js' + load).catch(error=>{
+    return priorityPlanner ??= import('./continuous-priority-plan.js').catch(error=>{
         priorityPlanner=null;
         throw error;
     });
 }
-const boundTightening = import('./bound-tightening.js' + load);
+const boundTightening = import('./bound-tightening.js');
 const ready = import(new URL('./pkg/aniimax.js' + load, import.meta.url).href).then(async (pkg) => {
     await pkg.default({ module_or_path: fetch(new URL('./pkg/aniimax_bg.wasm'+load, import.meta.url)) });
     return pkg;

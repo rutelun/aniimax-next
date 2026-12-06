@@ -85,8 +85,8 @@ async function buildLayout(event) {
         try {
             const query = new URL(import.meta.url).search;
             const [refineJSON,{fastLayoutSeed,refineFastLayout,polishFastLayout},{layoutKeepsIncome}]=await Promise.all([
-                loadRefinement(),import(`./fast-layout.js${query}`),
-                import(`./group-layout.js${query}`),
+                loadRefinement(),import('./fast-layout.js'),
+                import('./group-layout.js'),
             ]);
             if(refineJSON) {
                 fastRefine = { refineJSON, refineFastLayout, polishFastLayout, layoutKeepsIncome };
