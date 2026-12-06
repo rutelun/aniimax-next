@@ -1,4 +1,4 @@
-import { attachProductionFlow, flowBuildings } from './production-flow.js?v=ux-refresh-7';
+import { attachProductionFlow, flowBuildings } from './production-flow.js?v=ux-refresh-8';
 import {siteSchedule,scheduledRate,scheduledRates} from './recipe-timeline.js';
 import {elapsed as scheduleTime, facilitySchedule, renderRecipeSchedule} from './recipe-schedule-view.js?v=ux-refresh-3';
 import {switchingWorkshops} from './material-flow-schedule.js';
@@ -19,7 +19,7 @@ import { questIncome } from './quest-income.js';
 import { splitProductionSites } from './physical-production.js';
 import { cropPeakInput, selectCropPeakTeam, criticalCropJob } from './crop-peaks.js?v=team-support-3';
 import { withCropSupport } from './crop-support.js?v=team-support';
-import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-59';
+import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-61';
 
 const multiStageUi = initMultiStageUi({
     getHomeLevel: () => selectedHomeLevel(),
@@ -7329,15 +7329,20 @@ function buildStageRecipeMeta(plan) {
             }
         }
         const prev = meta[key];
+        const unitEntry = { electric, loadPct, workers: electric ? [] : workers, busy };
         if (prev) {
             const merged = [...(prev.workers || [])];
             for (const w of workers) {
                 if (!merged.some(m => m.name === w.name)) merged.push(w);
             }
+            const unitMetas = [...(prev.unitMetas || []), unitEntry].sort((a, b) =>
+                Number(a.electric) - Number(b.electric) || (b.busy || 0) - (a.busy || 0)
+            );
             meta[key] = {
                 electric: prev.electric && electric,
                 loadPct: prev.loadPct ?? loadPct,
                 workers: merged,
+                unitMetas,
                 elecBusy: (prev.elecBusy || 0) + (electric ? busy : 0),
                 workerBusy: (prev.workerBusy || 0) + (!electric ? busy : 0),
             };
@@ -7346,6 +7351,7 @@ function buildStageRecipeMeta(plan) {
                 electric,
                 loadPct,
                 workers,
+                unitMetas: [unitEntry],
                 elecBusy: electric ? busy : 0,
                 workerBusy: !electric ? busy : 0,
             };
@@ -7373,10 +7379,13 @@ function buildFlowCarryInfo(plan, stage = activeMultiStage, prevStage = activePr
             carryOut.set(id, Math.round(qty));
         }
     }
+    const planHorizon = currentUpgradeHorizonSec(plan);
+    const stageDaysSec = Number.isFinite(stage?.days) && stage.days > 0 ? stage.days * 86400 : null;
     return {
         carryIn,
         carryOut,
-        stageSeconds: currentUpgradeHorizonSec(plan),
+        stageSeconds: (stageDaysSec && (!planHorizon || stageDaysSec > planHorizon)) ? stageDaysSec : planHorizon,
+        stageSwitches: Array.isArray(stage?.switches) ? stage.switches : null,
     };
 }
 
@@ -9151,14 +9160,15 @@ function revealPlanResults(plan = lastPlan) {
 // keystroke.
 function displayPlan(plan, keepLayout = false, revealImmediately = false) {
     const scheduleCard=document.getElementById('recipe-schedule-container');
-    scheduleCard.innerHTML=renderRecipeSchedule(plan.recipe_schedule,{
+    const useRareStageSwitches = Boolean(activeMultiStage && Array.isArray(activeMultiStage.switches));
+    scheduleCard.innerHTML = useRareStageSwitches ? '' : renderRecipeSchedule(plan.recipe_schedule,{
         itemName:prettyItem,
         buildingIcon:facilityIconUrl,
         buildingName:b=>`${translate(b.facility)} #${b.id.split(':').at(-1)}`,
         tr:translate,
         formatSummary:formatScheduleSummary,
     });
-    if(!plan.recipe_schedule&&plan.recipe_switching_note){const note=document.createElement('p');note.className='hint';note.textContent=plan.recipe_switching_note;scheduleCard.append(note);}
+    if(!useRareStageSwitches&&!plan.recipe_schedule&&plan.recipe_switching_note){const note=document.createElement('p');note.className='hint';note.textContent=plan.recipe_switching_note;scheduleCard.append(note);}
     const resultsSection = document.getElementById('results-section');
     const errorEl = document.getElementById('error-message');
     const resultsContent = document.getElementById('results-content');

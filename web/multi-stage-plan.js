@@ -448,14 +448,156 @@ function extractUsedFacilities(plan, ownedFacilities, recipeLevelByName = null, 
     return out;
 }
 
-function extractPlanRecipesByFacility(plan) {
+function facilityOwnedCount(ownedFacilities, facility) {
+    return (ownedFacilities?.[facility] || []).reduce((s, t) => s + (t?.count || 0), 0);
+}
+
+function peelDedicatedTailTiers(active, M) {
+    let mSub = M;
+    let lSub = active.length;
+    let totalBusy = active.reduce((s, a) => s + a.busy, 0);
+    while (lSub > 2 && mSub > 1) {
+        const last = active[lSub - 1];
+        const needUnits = Math.max(1, Math.ceil(last.busy - 1e-4));
+        const prefixBusy = totalBusy - last.busy;
+        if (needUnits === 1 && prefixBusy <= (mSub - 1) - 1e-4) {
+            totalBusy = prefixBusy;
+            mSub -= 1;
+            lSub -= 1;
+        } else {
+            break;
+        }
+    }
+    return { mSub, lSub };
+}
+
+function packSharedMaterialChain(steps, chain, ownedCount = 0) {
+    const byItem = new Map();
+    let maxFacCount = 0;
+    for (const s of steps) {
+        const busy = s.busy_units ?? s.facility_count ?? s.units ?? 0;
+        if (!(busy > 1e-4)) continue;
+        const fc = Math.round(s.facility_count || 0);
+        if (fc > maxFacCount) maxFacCount = fc;
+        const prev = byItem.get(s.item_name) || { item: s.item_name, busy: 0, electricBusy: 0 };
+        prev.busy += busy;
+        if (s.electric_level != null) prev.electricBusy += busy;
+        byItem.set(s.item_name, prev);
+    }
+    const active = [...byItem.values()].sort((a, b) => {
+        const ia = chain.indexOf(a.item);
+        const ib = chain.indexOf(b.item);
+        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+    });
+    const totalBusy = active.reduce((s, a) => s + a.busy, 0);
+    const ceilSum = active.reduce((s, a) => s + Math.ceil(a.busy - 1e-4), 0);
+    const M = Math.max(1, Math.ceil(totalBusy - 1e-4), maxFacCount, ownedCount || 0);
+    const initial = new Map();
+    const initialElec = new Map();
+    // If every active tier fits on its own dedicated physical machine(s), no switching is needed.
+    if (ceilSum <= M) {
+        for (const a of active) {
+            const cnt = Math.max(1, Math.ceil(a.busy - 1e-4));
+            const elecCnt = Math.min(cnt, Math.ceil(a.electricBusy - 1e-4));
+            initial.set(a.item, cnt);
+            if (elecCnt > 0) initialElec.set(a.item, elecCnt);
+        }
+        return { initial, initialElec };
+    }
+    // Tail-merge Day-0 assignment: dedicated fixed machines for head tiers (0..split-1) and
+    // merge tiny tail tiers (split..L-1) onto the remaining machine(s), starting on `split`.
+    if (active.length >= 3 && M >= 2) {
+        for (let split = active.length - 2; split >= 1; split--) {
+            let mHead = 0;
+            const headCounts = [];
+            for (let i = 0; i < split; i++) {
+                const cnt = Math.max(1, Math.ceil(active[i].busy - 1e-4));
+                headCounts.push(cnt);
+                mHead += cnt;
+            }
+            const mTail = M - mHead;
+            if (mTail < 1) continue;
+            let tailBusy = 0;
+            for (let i = split; i < active.length; i++) tailBusy += active[i].busy;
+            if (tailBusy <= mTail - 0.01) {
+                for (let i = 0; i < split; i++) {
+                    initial.set(active[i].item, headCounts[i]);
+                    const ec = Math.min(headCounts[i], Math.ceil(active[i].electricBusy - 1e-4));
+                    if (ec > 0) initialElec.set(active[i].item, ec);
+                }
+                initial.set(active[split].item, mTail);
+                if (active[split].electricBusy > 1e-4) initialElec.set(active[split].item, mTail);
+                return { initial, initialElec };
+            }
+        }
+    }
+    // Peel off dedicated higher tiers (T3, T2) that fit on fixed machines without switching.
+    const { mSub, lSub } = peelDedicatedTailTiers(active, M);
+    for (let i = lSub; i < active.length; i++) {
+        const a = active[i];
+        initial.set(a.item, 1);
+        if (a.electricBusy > 1e-4) initialElec.set(a.item, 1);
+    }
+    const sub = active.slice(0, lSub);
+    // 2-switch overflow pattern: M_sub - 1 machines stay on T0, machine #M_sub starts on T1.
+    if (lSub === 2 && mSub >= 2 && sub[0].busy > (mSub - 1) + 1e-4 && sub[0].busy < mSub - 1e-4
+        && (sub[0].busy - (mSub - 1)) <= 0.45) {
+        initial.set(sub[0].item, mSub - 1);
+        initial.set(sub[1].item, 1);
+        const e0 = Math.min(mSub - 1, Math.floor(sub[0].electricBusy + 1e-4));
+        if (e0 > 0) initialElec.set(sub[0].item, e0);
+        if (sub[1].electricBusy > 1e-4) initialElec.set(sub[1].item, 1);
+        return { initial, initialElec };
+    }
+    const fractional = [];
+    for (const entry of sub) {
+        const whole = Math.floor(entry.busy + 1e-4);
+        const elecWhole = Math.min(whole, Math.floor(entry.electricBusy + 1e-4));
+        if (whole > 0) initial.set(entry.item, (initial.get(entry.item) || 0) + whole);
+        if (elecWhole > 0) initialElec.set(entry.item, (initialElec.get(entry.item) || 0) + elecWhole);
+        const rem = entry.busy - whole;
+        if (rem > 1e-4 && rem < 1 - 1e-4) {
+            fractional.push({ item: entry.item, share: rem, electric: entry.electricBusy - elecWhole > 1e-4 });
+        }
+    }
+    let cursor = 0;
+    for (const r of fractional) {
+        if (cursor <= 1e-4) {
+            initial.set(r.item, (initial.get(r.item) || 0) + 1);
+            if (r.electric) initialElec.set(r.item, (initialElec.get(r.item) || 0) + 1);
+        }
+        cursor += r.share;
+        if (cursor >= 1 - 1e-4) cursor = Math.max(0, cursor - 1);
+    }
+    return { initial, initialElec };
+}
+
+function extractPlanRecipesByFacility(plan, ownedFacilities = null, initialByFacility = null) {
     const map = new Map();
     if (plan?.coin_items?.length) {
+        const byFac = new Map();
         for (const s of plan.coin_items) {
             if (s.status !== 'producing' || !s.item_name) continue;
-            if (!map.has(s.facility)) map.set(s.facility, new Map());
-            const fm = map.get(s.facility);
-            fm.set(s.item_name, (fm.get(s.item_name) || 0) + Math.max(1, Math.round(s.facility_count || 1)));
+            if (!byFac.has(s.facility)) byFac.set(s.facility, []);
+            byFac.get(s.facility).push(s);
+        }
+        for (const [facility, steps] of byFac) {
+            if (initialByFacility?.has(facility)) {
+                const override = initialByFacility.get(facility);
+                if (override?.size) { map.set(facility, new Map(override)); continue; }
+            }
+            const chain = materialChains[facility];
+            const hasTurns = chain && steps.some(s => /takes turns with/i.test(s.reason || ''));
+            if (hasTurns) {
+                const { initial } = packSharedMaterialChain(steps, chain, facilityOwnedCount(ownedFacilities, facility));
+                if (initial.size) map.set(facility, initial);
+                continue;
+            }
+            const fm = new Map();
+            for (const s of steps) {
+                fm.set(s.item_name, (fm.get(s.item_name) || 0) + Math.max(1, Math.round(s.facility_count || 1)));
+            }
+            map.set(facility, fm);
         }
         return map;
     }
@@ -468,13 +610,28 @@ function extractPlanRecipesByFacility(plan) {
     return map;
 }
 
-function extractElectricByFacility(plan) {
+function extractElectricByFacility(plan, ownedFacilities = null) {
     const map = new Map();
+    const byFac = new Map();
     for (const s of plan?.coin_items || []) {
-        if (s.status !== 'producing' || !s.item_name || !s.electric_level) continue;
-        if (!map.has(s.facility)) map.set(s.facility, new Map());
-        const fm = map.get(s.facility);
-        fm.set(s.item_name, (fm.get(s.item_name) || 0) + Math.max(1, Math.round(s.facility_count || 1)));
+        if (s.status !== 'producing' || !s.item_name) continue;
+        if (!byFac.has(s.facility)) byFac.set(s.facility, []);
+        byFac.get(s.facility).push(s);
+    }
+    for (const [facility, steps] of byFac) {
+        const chain = materialChains[facility];
+        const hasTurns = chain && steps.some(s => /takes turns with/i.test(s.reason || ''));
+        if (hasTurns) {
+            const { initialElec } = packSharedMaterialChain(steps, chain, facilityOwnedCount(ownedFacilities, facility));
+            if (initialElec.size) map.set(facility, initialElec);
+            continue;
+        }
+        const fm = new Map();
+        for (const s of steps) {
+            if (!s.electric_level) continue;
+            fm.set(s.item_name, (fm.get(s.item_name) || 0) + Math.max(1, Math.round(s.facility_count || 1)));
+        }
+        if (fm.size) map.set(facility, fm);
     }
     return map;
 }
@@ -561,7 +718,7 @@ function extractPlanTeam(plan, rosterMembers = null) {
     return roster;
 }
 
-export function computeStageDiff(prevPlan, currPlan, upgrades = [], recipeLevelByName = null, rosterMembers = null) {
+export function computeStageDiff(prevPlan, currPlan, upgrades = [], recipeLevelByName = null, rosterMembers = null, ownedFacilities = null, currInitialByFac = null, prevInitialByFac = null) {
     const prevTeam = extractPlanTeam(prevPlan, rosterMembers);
     const currTeam = extractPlanTeam(currPlan, rosterMembers);
     const prevCounts = new Map();
@@ -619,10 +776,10 @@ export function computeStageDiff(prevPlan, currPlan, upgrades = [], recipeLevelB
     const team = [...teamGrouped.values()];
 
     const recipes = [];
-    const prevRec = extractPlanRecipesByFacility(prevPlan);
-    const currRec = extractPlanRecipesByFacility(currPlan);
-    const prevElec = prevPlan ? extractElectricByFacility(prevPlan) : new Map();
-    const currElec = extractElectricByFacility(currPlan);
+    const prevRec = extractPlanRecipesByFacility(prevPlan, ownedFacilities, prevInitialByFac);
+    const currRec = extractPlanRecipesByFacility(currPlan, ownedFacilities, currInitialByFac);
+    const prevElec = prevPlan ? extractElectricByFacility(prevPlan, ownedFacilities) : new Map();
+    const currElec = extractElectricByFacility(currPlan, ownedFacilities);
     const allFacs = new Set([...prevRec.keys(), ...currRec.keys()]);
     for (const facility of [...allFacs].sort()) {
         const pMap = prevRec.get(facility) || new Map();
@@ -848,9 +1005,13 @@ function updateStockAfterStage(currentStock, costItems, plan, durationDays, dail
     return next;
 }
 
-function withWorkshopSwitching(stageInput, alwaysRunning, rvCostItems = [], forcedFacs = null) {
+function withWorkshopSwitching(stageInput, alwaysRunning, rvCostItems = [], forcedFacs = null, normalRecipes = null, maxElecOneRecipes = null) {
+    const extraNormal = {
+        ...(Array.isArray(normalRecipes) && normalRecipes.length ? { recipe_switching_normal_recipes: normalRecipes } : {}),
+        ...(Array.isArray(maxElecOneRecipes) && maxElecOneRecipes.length ? { recipe_switching_max_electric_one: maxElecOneRecipes } : {}),
+    };
     if (forcedFacs?.length) {
-        return { ...stageInput, recipe_switching_relaxation: true, recipe_switching_facilities: forcedFacs, recipe_switching_normal_only: false };
+        return { ...stageInput, recipe_switching_relaxation: true, recipe_switching_facilities: forcedFacs, recipe_switching_normal_only: false, ...extraNormal };
     }
     const baseFacs = alwaysRunning ? switchingWorkshops(stageInput) : [];
     const costNames = new Set((rvCostItems || []).map(([name]) => name));
@@ -864,22 +1025,757 @@ function withWorkshopSwitching(stageInput, alwaysRunning, rvCostItems = [], forc
         return neededDepth > ownedCount;
     });
     return swFacs.length > 0
-        ? { ...stageInput, recipe_switching_relaxation: true, recipe_switching_facilities: swFacs, recipe_switching_normal_only: false }
-        : stageInput;
+        ? { ...stageInput, recipe_switching_relaxation: true, recipe_switching_facilities: swFacs, recipe_switching_normal_only: false, ...extraNormal }
+        : (Object.keys(extraNormal).length ? { ...stageInput, ...extraNormal } : stageInput);
+}
+
+const CHAIN_RAW_ITEM = {
+    'Woodworking Bench': 'wood_block',
+    'Chimney Kiln': 'mineral_sand',
+};
+const CHAIN_DEFAULT_REQS = [8, 8, 8, 4];
+
+function computeUpstreamRawRate(plan, rawItem, itemsByName) {
+    if (!rawItem || !itemsByName) return 0;
+    let rate = 0;
+    for (const s of plan?.coin_items || []) {
+        if (s.status !== 'producing' || !(s.cycle_time > 0) || !s.item_name) continue;
+        const info = itemsByName.get(s.item_name);
+        if (!info) continue;
+        const units = s.busy_units ?? s.facility_count ?? s.units ?? 0;
+        if (!(units > 0)) continue;
+        if (info.byproduct_item === rawItem && info.byproduct?.[1] > 0) {
+            rate += (units / s.cycle_time) * info.byproduct[1];
+        } else if (s.item_name === rawItem) {
+            rate += (units / s.cycle_time) * (info.yield_amount || 1);
+        }
+    }
+    return rate;
 }
 
 /**
- * Compute timed workshop recipe switches (Woodworking Bench & Chimney Kiln) for finite stages.
- * Packs fractional machine shares across `[0, durationDays]` in chain order.
+ * Exact piecewise-linear causal simulator for a serial workshop chain (T0 -> T1 -> ... -> T_{L-1}).
+ * Tracks inventory conservation and caps each tier at its planned target batch count so intermediate
+ * outputs needed directly (e.g. Standard Planks for an RV upgrade) are preserved.
  */
-export function computeStageSwitches(plan, durationDays, switchedFacilities = null) {
+export function simulateMaterialChainSchedule(spec, phases = [], { overflowSingleDrain = false, tailMerge = null } = {}) {
+    const { M, L, rawRate, rawTotalNeed, rates, reqs, targetBatches, initInv } = spec;
+    const mSub = spec.mSub ?? M;
+    const lSub = spec.lSub ?? L;
+    const inv = initInv ? [...initInv] : new Array(L + 1).fill(0);
+    const produced = new Array(L).fill(0);
+    let rawDelivered = 0;
+    let t = 0;
+    const events = [];
+    let prevAssign = null;
+    let initAssign = null;
+
+    const withTail = (subAssign) => {
+        const full = new Array(L).fill(0);
+        for (let i = 0; i < lSub; i++) full[i] = subAssign[i] || 0;
+        for (let i = lSub; i < L; i++) full[i] = 1;
+        return full;
+    };
+    const allSubOn = (k) => {
+        const sub = new Array(lSub).fill(0);
+        sub[k] = mSub;
+        return withTail(sub);
+    };
+
+    const recordAssign = (assign) => {
+        if (!prevAssign) {
+            initAssign = [...assign];
+        } else if (assign.some((v, i) => v !== prevAssign[i])) {
+            events.push({ sec: t, from: [...prevAssign], to: [...assign] });
+        }
+        prevAssign = [...assign];
+    };
+
+    const advanceSub = (dt, assign, inflow0) => {
+        if (dt <= 1e-9) return;
+        let rem = dt;
+        for (let iter = 0; iter < 16 && rem > 1e-9; iter++) {
+            const r = new Array(L).fill(0);
+            const dInv = new Array(L + 1).fill(0);
+            dInv[0] = inflow0;
+            for (let i = 0; i < L; i++) {
+                const remTarget = targetBatches ? Math.max(0, targetBatches[i] - produced[i]) : Infinity;
+                if (assign[i] > 0 && remTarget > 1e-9) {
+                    const cap = assign[i] * rates[i];
+                    const inRate = dInv[i];
+                    r[i] = inv[i] > 1e-9 ? cap : Math.min(cap, Math.max(0, inRate) / reqs[i]);
+                    dInv[i] -= r[i] * reqs[i];
+                    dInv[i + 1] += r[i];
+                }
+            }
+            let step = rem;
+            for (let i = 0; i < L; i++) {
+                if (inv[i] > 1e-9 && dInv[i] < -1e-12) {
+                    const hit = inv[i] / (-dInv[i]);
+                    if (hit < step) step = hit;
+                }
+                if (targetBatches && r[i] > 1e-12) {
+                    const remTarget = targetBatches[i] - produced[i];
+                    if (remTarget > 1e-9) {
+                        const hitT = remTarget / r[i];
+                        if (hitT < step) step = hitT;
+                    }
+                }
+            }
+            for (let i = 0; i <= L; i++) inv[i] = Math.max(0, inv[i] + dInv[i] * step);
+            for (let i = 0; i < L; i++) produced[i] += r[i] * step;
+            t += step;
+            rem -= step;
+        }
+    };
+
+    for (const ph of phases) {
+        if (ph.endSec <= t + 1e-9) continue;
+        recordAssign(ph.assign);
+        const dur = ph.endSec - t;
+        const rawRem = Math.max(0, rawTotalNeed - rawDelivered);
+        if (rawRem > 1e-9 && rawRate > 1e-12) {
+            const tRaw = rawRem / rawRate;
+            if (tRaw < dur - 1e-9) {
+                rawDelivered += rawRate * tRaw;
+                advanceSub(tRaw, ph.assign, rawRate);
+                advanceSub(dur - tRaw, ph.assign, 0);
+            } else {
+                rawDelivered += rawRate * dur;
+                advanceSub(dur, ph.assign, rawRate);
+            }
+        } else {
+            advanceSub(dur, ph.assign, 0);
+        }
+    }
+
+    // End-of-stage drain
+    if (tailMerge) {
+        // Dedicated prefix tiers (0..split-1) stay fixed forever; machine #M drains tail tiers split..L-1
+        // one by one (e.g. #4 switches ONCE Refined Ore -> Microcrystalline Ore Plate after T0..T2 finish).
+        const { split, headCounts } = tailMerge;
+        const makeTailAssign = (tailTier) => {
+            const a = new Array(L).fill(0);
+            for (let i = 0; i < split; i++) a[i] = headCounts[i];
+            a[tailTier] = M - headCounts.reduce((s, v) => s + v, 0);
+            return a;
+        };
+        const aInit = makeTailAssign(split);
+        recordAssign(aInit);
+        const rawRem = Math.max(0, rawTotalNeed - rawDelivered);
+        if (rawRem > 1e-6 && rawRate > 1e-12) {
+            const tRaw = rawRem / rawRate;
+            rawDelivered = rawTotalNeed;
+            advanceSub(tRaw, aInit, rawRate);
+        }
+        // Drain any tiny residual on prefix tiers 0..split while #M is still on `split`.
+        for (let k = 0; k <= split; k++) {
+            const remK = targetBatches ? Math.max(0, targetBatches[k] - produced[k]) : (inv[k] / reqs[k]);
+            const batchesK = Math.min(remK, inv[k] / reqs[k]);
+            if (batchesK > 1e-6 && aInit[k] > 0) {
+                advanceSub(batchesK / (aInit[k] * rates[k]), aInit, 0);
+            }
+        }
+        // Now switch ONLY the tail machine(s) sequentially through split+1 .. L-1, snapping each
+        // switch up to a whole hour so upstream tiers are 100% done before the UI switch timestamp.
+        for (let k = split + 1; k < L; k++) {
+            const snappedT = Math.max(t, Math.ceil(t / 3600) * 3600);
+            if (snappedT > t + 1e-9) advanceSub(snappedT - t, prevAssign, 0);
+            const ak = makeTailAssign(k);
+            recordAssign(ak);
+            const remK = targetBatches ? Math.max(0, targetBatches[k] - produced[k]) : (inv[k] / reqs[k]);
+            const batchesK = Math.min(remK, inv[k] / reqs[k]);
+            if (batchesK > 1e-6 && ak[k] > 0) {
+                advanceSub(batchesK / (ak[k] * rates[k]), ak, 0);
+            }
+        }
+        return {
+            doneSec: t,
+            doneDays: t / 86400,
+            produced,
+            inv,
+            events,
+            initAssign: initAssign || aInit,
+        };
+    }
+
+    // End-of-stage drain for the switching sub-chain (0..lSub-1); dedicated tail tiers (lSub..L-1)
+    // run continuously on their own fixed machines with zero switches.
+    const need0 = targetBatches ? Math.max(0, targetBatches[0] - produced[0]) : Infinity;
+    if (need0 > 1e-6 && (rawTotalNeed - rawDelivered > 1e-6 || inv[0] > 1e-6)) {
+        const a0 = allSubOn(0);
+        recordAssign(a0);
+        const rawRem = Math.max(0, rawTotalNeed - rawDelivered);
+        if (rawRem > 1e-6 && rawRate > 1e-12) {
+            const tRaw = rawRem / rawRate;
+            rawDelivered = rawTotalNeed;
+            advanceSub(tRaw, a0, rawRate);
+        }
+        const rem0 = targetBatches ? Math.max(0, targetBatches[0] - produced[0]) : (inv[0] / reqs[0]);
+        const batches0 = Math.min(rem0, inv[0] / reqs[0]);
+        if (batches0 > 1e-6) {
+            advanceSub(batches0 / (mSub * rates[0]), a0, 0);
+        }
+    }
+    if (overflowSingleDrain && lSub === 2 && mSub >= 2) {
+        // Keep the (mSub - 1) T0 machines untouched and switch ONLY machine #mSub back to T1.
+        const rem1 = targetBatches ? Math.max(0, targetBatches[1] - produced[1]) : (inv[1] / reqs[1]);
+        const batches1 = Math.min(rem1, inv[1] / reqs[1]);
+        if (batches1 > 1e-6) {
+            const a1 = withTail([mSub - 1, 1]);
+            recordAssign(a1);
+            advanceSub(batches1 / rates[1], a1, 0);
+        }
+    } else {
+        for (let k = 1; k < lSub; k++) {
+            const remK = targetBatches ? Math.max(0, targetBatches[k] - produced[k]) : (inv[k] / reqs[k]);
+            const batchesK = Math.min(remK, inv[k] / reqs[k]);
+            if (batchesK > 1e-6) {
+                const ak = allSubOn(k);
+                recordAssign(ak);
+                advanceSub(batchesK / (mSub * rates[k]), ak, 0);
+            }
+        }
+    }
+    // Finish any tiny residual on the dedicated tail tiers without switching any machine.
+    if (lSub < L) {
+        const curA = prevAssign || allSubOn(Math.min(1, lSub - 1));
+        for (let k = lSub; k < L; k++) {
+            const remK = targetBatches ? Math.max(0, targetBatches[k] - produced[k]) : (inv[k] / reqs[k]);
+            const batchesK = Math.min(remK, inv[k] / reqs[k]);
+            if (batchesK > 1e-6) {
+                advanceSub(batchesK / rates[k], curA, 0);
+            }
+        }
+    }
+
+    return {
+        doneSec: t,
+        doneDays: t / 86400,
+        produced,
+        inv,
+        events,
+        initAssign: initAssign || allSubOn(0),
+    };
+}
+
+function extractMaterialChainSpec(plan, facility, durationDays, switchedFacilities = null, itemsByName = null, ownedFacilities = null) {
+    const chain = materialChains[facility];
+    if (!chain) return null;
+    const facSteps = (plan?.coin_items || []).filter(s => s.status === 'producing' && s.facility === facility && s.item_name);
+    if (facSteps.length < 2) return null;
+    const hasTurns = facSteps.some(s => /takes turns with/i.test(s.reason || ''));
+    const isSwitchedFac = (Array.isArray(switchedFacilities) && switchedFacilities.includes(facility)) || hasTurns;
+    const byItem = new Map();
+    let maxFacCount = 0;
+    for (const step of facSteps) {
+        const busy = isSwitchedFac
+            ? (step.busy_units ?? step.facility_count ?? step.units ?? 0)
+            : (step.facility_count ?? step.units ?? step.busy_units ?? 0);
+        if (!(busy > 1e-4)) continue;
+        const fc = Math.round(step.facility_count || 0);
+        if (fc > maxFacCount) maxFacCount = fc;
+        const cyc = Number.isFinite(step.cycle_time) && step.cycle_time > 0 ? step.cycle_time : 22.7;
+        const rate = 1 / cyc;
+        const prev = byItem.get(step.item_name) || { item: step.item_name, busy: 0, electricBusy: 0, rateWeight: 0, physCap: 0, physUnits: 0 };
+        prev.busy += busy;
+        if (step.electric_level != null) prev.electricBusy += busy;
+        prev.rateWeight += busy * rate;
+        const stepUnits = Math.max(1, Math.ceil(busy - 1e-4));
+        prev.physCap += stepUnits * rate;
+        prev.physUnits += stepUnits;
+        byItem.set(step.item_name, prev);
+    }
+    const active = [...byItem.values()]
+        .map(e => {
+            const mixed = e.electricBusy > 1e-4 && (e.busy - e.electricBusy) > 1e-4;
+            const totalUnits = Math.max(1, Math.ceil(e.busy - 1e-4));
+            // When a tier mixes manual (#1) + E-mode (#2), its true per-unit physical capacity
+            // across `totalUnits` machines is `physCap / physUnits` (not busy-weighted average!).
+            const capRate = mixed && e.physUnits >= totalUnits
+                ? (e.physCap / e.physUnits)
+                : (e.busy > 0 ? e.rateWeight / e.busy : 1 / 22.7);
+            return {
+                item: e.item,
+                chainIdx: chain.indexOf(e.item),
+                busy: e.busy,
+                electricBusy: e.electricBusy,
+                rateWeight: e.rateWeight,
+                rate: capRate,
+            };
+        })
+        .filter(e => e.chainIdx >= 0)
+        .sort((a, b) => a.chainIdx - b.chainIdx);
+    if (active.length < 2) return null;
+
+    let totalBusy = 0;
+    let ceilSum = 0;
+    let fractionalCount = 0;
+    for (const a of active) {
+        totalBusy += a.busy;
+        const whole = Math.floor(a.busy + 1e-4);
+        ceilSum += Math.ceil(a.busy - 1e-4);
+        const rem = a.busy - whole;
+        if (rem > 1e-4 && rem < 1 - 1e-4) fractionalCount++;
+    }
+    const ownedCount = facilityOwnedCount(ownedFacilities, facility);
+    const M = Math.max(1, Math.ceil(totalBusy - 1e-4), isSwitchedFac ? maxFacCount : 0, ownedCount);
+    if (fractionalCount < 2 || ceilSum <= M) return null;
+
+    const { mSub, lSub } = peelDedicatedTailTiers(active, M);
+    const L = active.length;
+    const Dsec = (Number.isFinite(durationDays) && durationDays > 1e-3) ? durationDays * 86400 : 86400;
+    const rates = active.map(a => a.rate);
+    const reqs = active.map(a => {
+        const info = itemsByName?.get(a.item);
+        const r = info?.required_amount?.[0];
+        return Number.isFinite(r) && r > 0 ? r : (CHAIN_DEFAULT_REQS[a.chainIdx] ?? 8);
+    });
+    const targetBatches = active.map((a, i) => (a.rateWeight ?? (a.busy * rates[i])) * Dsec);
+    const initInv = new Array(L + 1).fill(0);
+    for (let i = 1; i < L; i++) {
+        const deficit = targetBatches[i] * reqs[i] - targetBatches[i - 1];
+        if (deficit > 1e-6) initInv[i] = deficit;
+    }
+
+    const rawItem = active[0].chainIdx === 0 ? CHAIN_RAW_ITEM[facility] : chain[active[0].chainIdx - 1];
+    const minRawRate = (targetBatches[0] * reqs[0]) / Dsec;
+    const upstreamRate = computeUpstreamRawRate(plan, rawItem, itemsByName);
+    const leftoverRaw = ((plan?.level_up?.leftovers || plan?.level_up_preview?.leftovers || [])
+        .find(([name]) => name === rawItem)?.[1]) || 0;
+    const leftoverRate = leftoverRaw > 0 ? (targetBatches[0] * reqs[0] + leftoverRaw) / Dsec : 0;
+    const rawRate = Math.max(minRawRate, upstreamRate, leftoverRate);
+    const rawTotalNeed = targetBatches[0] * reqs[0];
+
+    return {
+        facility,
+        M,
+        mSub,
+        L,
+        lSub,
+        active,
+        items: active.map(a => a.item),
+        busy: active.map(a => a.busy),
+        isElectric: active.map(a => a.electricBusy > a.busy * 0.5),
+        rates,
+        reqs,
+        targetBatches,
+        initInv,
+        rawItem,
+        rawRate,
+        rawTotalNeed,
+        durationDays: Dsec / 86400,
+    };
+}
+
+function planRareWorkshopSchedule(spec, goalDays = null) {
+    const { M, L, rawRate, rawTotalNeed, rates, reqs, targetBatches, durationDays } = spec;
+    const mSub = spec.mSub ?? M;
+    const lSub = spec.lSub ?? L;
+    const Dsec = durationDays * 86400;
+    const rawStopSec = rawRate > 1e-12 ? rawTotalNeed / rawRate : 0;
+    const b0Raw = rawRate / (rates[0] * reqs[0]);
+    const w0Sec = targetBatches[0] / rates[0];
+    const w1Sec = targetBatches[1] / rates[1];
+
+    const withTail = (sub) => {
+        const full = new Array(L).fill(0);
+        for (let i = 0; i < lSub; i++) full[i] = sub[i] || 0;
+        for (let i = lSub; i < L; i++) full[i] = 1;
+        return full;
+    };
+    const allT0 = withTail([mSub]);
+    const splitT1 = withTail(mSub >= 2 ? [mSub - 1, 1] : [0, 1]);
+
+    const cands = [];
+    // K = 0: pure all-mSub serial cascade (only lSub - 1 bulk switches across the whole stage)
+    cands.push({ K: 0, dedicated: false, overflow: false, minMidDays: Infinity, sim: simulateMaterialChainSchedule(spec, []) });
+
+    // Dedicated split when fewer than mSub machines already exceed raw inflow
+    const m0Needed = Math.max(1, Math.ceil(b0Raw - 1e-4));
+    if (mSub >= 2 && m0Needed < mSub && rawStopSec > 0) {
+        const sub = new Array(lSub).fill(0);
+        sub[0] = m0Needed;
+        sub[1] = mSub - m0Needed;
+        cands.push({
+            K: 0,
+            dedicated: true,
+            overflow: false,
+            minMidDays: rawStopSec / 86400,
+            sim: simulateMaterialChainSchedule(spec, [{ endSec: rawStopSec, assign: withTail(sub) }]),
+        });
+    }
+
+    // 2-Switch Overflow pattern when only [T0, T1] share mSub >= 2 machines and T0 overflow is small
+    // (e.g. Kiln #1 Fire 4 covers 95.6% of raw; Kiln #2 starts on T1, helps T0 briefly before rawStop,
+    // then returns to T1 — only 2 single-machine switches total across the entire stage!).
+    if (lSub === 2 && mSub >= 2 && b0Raw > (mSub - 1) + 1e-4 && b0Raw < mSub - 1e-4 && rawStopSec > 7200) {
+        const fixedRawCap = (mSub - 1) * rates[0] * reqs[0];
+        const overflowRaw = Math.max(0, rawTotalNeed - fixedRawCap * rawStopSec);
+        const clearDur = Math.min(rawStopSec * 0.85, (overflowRaw / (rates[0] * reqs[0])) * 1.03);
+        const tHelpStart = Math.max(3600, rawStopSec - clearDur);
+        const overflowPhases = [
+            { endSec: tHelpStart, assign: splitT1 },
+            { endSec: rawStopSec, assign: allT0 },
+        ];
+        cands.push({
+            K: 0,
+            dedicated: false,
+            overflow: true,
+            minMidDays: Math.min(tHelpStart, rawStopSec - tHelpStart) / 86400,
+            sim: simulateMaterialChainSchedule(spec, overflowPhases, { overflowSingleDrain: true }),
+        });
+    }
+
+    // K = 1, 2, 3 rare mid-stage T1 windows on machine #mSub + end-of-stage all-mSub cascade
+    let tailT2plus = 0;
+    for (let i = 2; i < lSub; i++) tailT2plus += targetBatches[i] / (mSub * rates[i]);
+
+    for (const K of [1, 2, 3]) {
+        const horizons = [rawStopSec];
+        if (Dsec - tailT2plus > rawStopSec + 3600) horizons.push(Dsec - tailT2plus);
+        let bestForK = null;
+        for (const H of horizons) {
+            const maxOff = Math.max(0, mSub * H - w0Sec);
+            const t2Total = Math.min(w1Sec * 0.98, maxOff * 0.96);
+            if (t2Total <= 3600) continue;
+            const t1Total = H - t2Total;
+            if (t1Total <= 3600) continue;
+            const dt2 = t2Total / K;
+            const t0ProdRate = Math.min(mSub * rates[0], rawRate / reqs[0]);
+            const t0NetDrainInT2 = Math.max(0, rates[1] * reqs[1] - (mSub - 1) * rates[0]);
+            const minFirstT0 = Math.min(t1Total * 0.8, (t0NetDrainInT2 * dt2) / Math.max(1e-12, t0ProdRate) * 1.02);
+            const rawPileRate = Math.max(0, rawRate - (mSub - 1) * rates[0] * reqs[0]);
+            const rawDrainRate = Math.max(1e-9, mSub * rates[0] * reqs[0] - rawRate);
+            const wantLastT0 = H <= rawStopSec + 60
+                ? Math.min(t1Total * 0.5, (rawPileRate / rawDrainRate) * dt2 * 1.03)
+                : Math.min(t1Total * 0.5, (H - rawStopSec) + Math.max(0, (rawPileRate * dt2 - (mSub * rates[0] * reqs[0]) * (H - rawStopSec)) / rawDrainRate));
+            const lastT0 = Math.max(0, Math.min(t1Total - minFirstT0, wantLastT0));
+            const remT0 = Math.max(0, t1Total - lastT0);
+            const firstT0 = K === 1 ? remT0 : Math.max(minFirstT0, remT0 / K);
+            const otherT0 = K > 1 ? Math.max(0, (remT0 - firstT0) / (K - 1)) : 0;
+
+            const phases = [];
+            let cur = 0;
+            let minMidSec = dt2;
+            for (let c = 0; c < K; c++) {
+                const d0 = c === 0 ? firstT0 : otherT0;
+                if (d0 > 60) {
+                    minMidSec = Math.min(minMidSec, d0);
+                    cur += d0;
+                    phases.push({ endSec: cur, assign: allT0 });
+                }
+                cur += dt2;
+                phases.push({ endSec: cur, assign: splitT1 });
+            }
+            if (lastT0 > 60) {
+                minMidSec = Math.min(minMidSec, lastT0);
+                cur += lastT0;
+                phases.push({ endSec: cur, assign: allT0 });
+            }
+            const sim = simulateMaterialChainSchedule(spec, phases);
+            if (!bestForK || sim.doneSec < bestForK.sim.doneSec) {
+                bestForK = { K, dedicated: false, overflow: false, minMidDays: minMidSec / 86400, sim };
+            }
+        }
+        if (bestForK) cands.push(bestForK);
+    }
+
+    // Tail-merge pattern: give dedicated fixed machines to the busy head tiers (0..split-1) and
+    // merge the tiny tail tiers (split..L-1, e.g. T2+T3 on #4) onto the remaining machine(s).
+    // Produces just 1 switch (#4: T2 -> T3) for RV 21->22, stays 100% mode-pure (never toggles
+    // manual <-> E-mode on the same machine), and keeps #3 & #4 in E-mode!
+    let tailMergeCand = null;
+    if (L >= 3 && M >= 2) {
+        for (let split = L - 2; split >= 1; split--) {
+            const headCounts = [];
+            let mHead = 0;
+            for (let i = 0; i < split; i++) {
+                const cnt = Math.max(1, Math.ceil(spec.busy[i] - 1e-4));
+                headCounts.push(cnt);
+                mHead += cnt;
+            }
+            const mTail = M - mHead;
+            if (mTail < 1) continue;
+            let tailBusy = 0;
+            for (let i = split; i < L; i++) tailBusy += spec.busy[i];
+            if (tailBusy > mTail - 0.01) continue;
+            const tailModePure = !spec.isElectric || spec.isElectric.slice(split).every(v => v === spec.isElectric[split]);
+            let sim = simulateMaterialChainSchedule(spec, [], { tailMerge: { split, headCounts } });
+            // If a single end-of-stage T_{L-1} drain delays the whole stage by >= ~5h (e.g. +8h on
+            // RV 21->22 Microcrystalline Ore Plate), run one pre-drain pass on machine #M just
+            // before rawStopSec so ~97% of T_{L-1} is crafted early and the stage finishes on time!
+            const goalBound = goalDays ?? durationDays;
+            if (mTail === 1 && split === L - 2 && sim.doneDays > goalBound + 0.15 && rawStopSec > 7200) {
+                const drainFinalSec = targetBatches[L - 1] / rates[L - 1];
+                const catchupSec = Math.max(7200, Math.ceil((spec.busy[split] * (drainFinalSec + 7200) * 1.35) / 3600) * 3600);
+                const tBack = Math.floor((rawStopSec - catchupSec) / 3600) * 3600;
+                const tStart = Math.floor((tBack - Math.ceil(drainFinalSec / 3600) * 3600) / 3600) * 3600;
+                if (tStart >= 3600 && tBack >= tStart + 3600 && rawStopSec >= tBack + 3600) {
+                    const aInit = new Array(L).fill(0);
+                    const aFinal = new Array(L).fill(0);
+                    for (let i = 0; i < split; i++) { aInit[i] = headCounts[i]; aFinal[i] = headCounts[i]; }
+                    aInit[split] = 1;
+                    aFinal[L - 1] = 1;
+                    const simPre = simulateMaterialChainSchedule(
+                        spec,
+                        [{ endSec: tStart, assign: aInit }, { endSec: tBack, assign: aFinal }],
+                        { tailMerge: { split, headCounts } },
+                    );
+                    if (simPre.doneDays < sim.doneDays - 0.20) {
+                        sim = simPre;
+                    }
+                }
+            }
+            const cand = {
+                K: 0,
+                dedicated: false,
+                overflow: false,
+                tailMerge: true,
+                tailSlotNum: mTail === 1 ? M : null,
+                tailModePure,
+                minMidDays: rawStopSec / 86400,
+                sim,
+            };
+            if (!tailMergeCand
+                || (cand.tailModePure && !tailMergeCand.tailModePure)
+                || (cand.tailModePure === tailMergeCand.tailModePure
+                    && (cand.sim.doneDays < tailMergeCand.sim.doneDays - 0.10
+                        || (cand.sim.doneDays <= tailMergeCand.sim.doneDays + 0.10
+                            && (cand.sim.events.length < tailMergeCand.sim.events.length
+                                || (cand.sim.events.length === tailMergeCand.sim.events.length && cand.sim.doneSec < tailMergeCand.sim.doneSec)))))) {
+                tailMergeCand = cand;
+            }
+        }
+    }
+
+    const finalizeCandidate = (cand) => {
+        if (!cand?.sim) return cand;
+        if (cand.tailMerge) return cand;
+        const rawEvents = cand.sim.events || [];
+        if (!rawEvents.length) return cand;
+        if (cand.overflow) {
+            // 2-switch overflow: snap the first switch (T1 -> T0) down to whole hour so raw
+            // finishes <= rawStop, then ceiling-snap the return switch (T0 -> T1).
+            const ev0 = rawEvents[0];
+            const tHelpSnap = Math.max(3600, Math.floor(ev0.sec / 3600) * 3600);
+            const phases = [
+                { endSec: tHelpSnap, assign: splitT1 },
+                { endSec: rawStopSec, assign: allT0 },
+            ];
+            const sim = simulateMaterialChainSchedule(spec, phases, { overflowSingleDrain: true });
+            const events = sim.events.map(e => ({ ...e }));
+            let shiftSec = 0;
+            if (events.length >= 2) {
+                const shifted = events[1].sec;
+                const snapped = Math.max(events[0].sec + 3600, Math.ceil(shifted / 3600) * 3600);
+                shiftSec = snapped - events[1].sec;
+                events[1].sec = snapped;
+            }
+            const finalDoneSec = sim.doneSec + shiftSec + (lSub < L ? 900 : 0);
+            return { ...cand, sim: { ...sim, events, doneSec: finalDoneSec, doneDays: finalDoneSec / 86400 } };
+        }
+        // Identify where the final all-mSub end-of-stage cascade begins (mSub machines moving
+        // monotonically up tiers 1 -> 2 -> ... -> lSub-1).
+        let cascadeStart = rawEvents.length;
+        for (let i = rawEvents.length - 1; i >= 0; i--) {
+            const to = rawEvents[i].to;
+            const singleTier = to.slice(0, lSub).findIndex(v => v === mSub);
+            if (singleTier >= 1) cascadeStart = i;
+            else break;
+        }
+        const snappedMidPhases = [];
+        let curSec = 0;
+        let curAssign = cand.sim.initAssign;
+        for (let i = 0; i < cascadeStart; i++) {
+            const ev = rawEvents[i];
+            const prevSec = i === 0 ? 0 : rawEvents[i - 1].sec;
+            const snapSec = (ev.sec - prevSec) >= 7200
+                ? Math.max(curSec + 3600, Math.round(ev.sec / 3600) * 3600)
+                : Math.max(curSec + 60, Math.ceil(ev.sec / 60) * 60);
+            snappedMidPhases.push({ endSec: snapSec, assign: curAssign });
+            curSec = snapSec;
+            curAssign = ev.to;
+        }
+        const sim = simulateMaterialChainSchedule(spec, snappedMidPhases);
+        const events = sim.events.map(e => ({ ...e }));
+        let shiftSec = 0;
+        for (let i = 0; i < events.length; i++) {
+            const ev = events[i];
+            const isCascade = ev.to.slice(0, lSub).some((v, idx) => idx >= 1 && v === mSub);
+            if (!isCascade) continue;
+            const shifted = ev.sec + shiftSec;
+            const prevEvSec = i > 0 ? events[i - 1].sec : 0;
+            const durBefore = shifted - prevEvSec;
+            const snapped = durBefore >= 7200
+                ? Math.max(prevEvSec + 3600, Math.ceil(shifted / 3600) * 3600)
+                : Math.max(prevEvSec + 60, Math.ceil(shifted / 60) * 60);
+            shiftSec = snapped - ev.sec;
+            ev.sec = snapped;
+        }
+        const finalDoneSec = sim.doneSec + shiftSec;
+        return {
+            ...cand,
+            sim: {
+                ...sim,
+                events,
+                doneSec: finalDoneSec,
+                doneDays: finalDoneSec / 86400,
+            },
+        };
+    };
+
+    const minAllowedMidDays = Math.min(1.5, durationDays * 0.15);
+    const targetDays = goalDays ?? durationDays;
+    let best = cands[0];
+    for (let i = 1; i < cands.length; i++) {
+        const c = cands[i];
+        if (c.dedicated || c.overflow) {
+            const betterTime = c.sim.doneDays < best.sim.doneDays - 0.05;
+            const fewerSwSameTime = c.sim.events.length < best.sim.events.length && c.sim.doneDays <= best.sim.doneDays + 0.05;
+            if (betterTime || fewerSwSameTime) best = c;
+            continue;
+        }
+        if (c.minMidDays < minAllowedMidDays) continue;
+        if (best.sim.doneDays <= targetDays + 0.02) continue;
+        const saveDays = best.sim.doneDays - c.sim.doneDays;
+        if (saveDays >= 0.25 || (c.sim.doneDays <= targetDays + 0.02 && saveDays >= 0.10)) {
+            best = c;
+        }
+    }
+    const finalizedHead = finalizeCandidate(best);
+    if (tailMergeCand) {
+        const headEvents = finalizedHead?.sim?.events?.length ?? Infinity;
+        const tailEvents = tailMergeCand.sim.events.length;
+        const headDone = finalizedHead?.sim?.doneDays ?? Infinity;
+        const tailDone = tailMergeCand.sim.doneDays;
+        const headMixesModes = Boolean(spec.isElectric && lSub >= 2 && spec.isElectric[0] !== spec.isElectric[1]);
+        const preferForPurity = headMixesModes && tailMergeCand.tailModePure && tailDone <= headDone + 0.50;
+        const preferForFewerSwitches = tailEvents < headEvents && tailDone <= Math.max(headDone, targetDays) + 0.40;
+        const preferForSpeed = tailDone < headDone - 0.05 && tailEvents <= headEvents;
+        if (preferForPurity || preferForFewerSwitches || preferForSpeed) {
+            return tailMergeCand;
+        }
+    }
+    return finalizedHead;
+}
+
+/**
+ * Compute the true causal completion time (in days) across all switched material-chain workshops
+ * under rare-switch schedules. Returns `durationDays` when no switching is needed.
+ */
+export function evaluateWorkshopCausalDays(plan, durationDays, switchedFacilities = null, itemsByName = null, ownedFacilities = null) {
+    if (!Number.isFinite(durationDays) || durationDays <= 1e-3) return durationDays;
+    let maxDays = durationDays;
+    for (const facility of Object.keys(materialChains)) {
+        const spec = extractMaterialChainSpec(plan, facility, durationDays, switchedFacilities, itemsByName, ownedFacilities);
+        if (!spec) continue;
+        const chosen = planRareWorkshopSchedule(spec, durationDays);
+        if (chosen?.sim?.doneDays > maxDays) maxDays = chosen.sim.doneDays;
+    }
+    return maxDays;
+}
+
+/**
+ * Compute timed workshop recipe switches (Woodworking Bench & Chimney Kiln) for a stage.
+ * For finite stages, uses a causally verified rare-switch schedule (dedicated tail machines where
+ * possible, 2-switch overflow when a fast Fire/Artisanship worker covers almost all intake, or
+ * a handful of multi-day mid-stage switches on machine #mSub plus an end-of-stage cascade drain).
+ */
+function computeStageSwitchesAndInitial(plan, durationDays, switchedFacilities = null, itemsByName = null, ownedFacilities = null) {
+    const initialByFacility = new Map();
     const merged = new Map();
     const pushSwitch = (sw) => {
-        const key = `${sw.recurringDaily ? 'd' : 'f'}:${sw.afterHours}:${sw.facility}:${sw.buildingNum || 0}:${sw.fromItem}:${sw.toItem}`;
+        const mins = Number.isFinite(sw.afterMinutes) ? sw.afterMinutes : (sw.afterHours || 0) * 60;
+        const key = `${sw.recurringDaily ? 'd' : 'f'}:${mins}:${sw.facility}:${sw.buildingNum || 0}:${sw.fromItem}:${sw.toItem}`;
         const prev = merged.get(key);
         if (prev) prev.count += sw.count || 1;
         else merged.set(key, { ...sw, count: sw.count || 1 });
     };
+
+    const handledMaterialFacs = new Set();
+    if (Number.isFinite(durationDays) && durationDays > 1e-3) {
+        const specs = [];
+        let stageGoalDays = durationDays;
+        for (const facility of Object.keys(materialChains)) {
+            handledMaterialFacs.add(facility);
+            const spec = extractMaterialChainSpec(plan, facility, durationDays, switchedFacilities, itemsByName, ownedFacilities);
+            if (!spec) {
+                // Even when 0 switches are needed (ceilSum <= M), populate initialByFacility
+                // from the actual producing tiers so a solver's 24h recipe_schedule or
+                // fallback packing never hides higher-tier dedicated units (#3, #4).
+                const chain = materialChains[facility];
+                const facSteps = (plan?.coin_items || []).filter(s => s.status === 'producing' && s.facility === facility && s.item_name);
+                if (facSteps.length > 0) {
+                    const hasTurns = facSteps.some(s => /takes turns with/i.test(s.reason || ''));
+                    const hasSched = Boolean(plan?.recipe_schedule?.buildings?.some(b => b.facility === facility));
+                    if (hasTurns || hasSched || (Array.isArray(switchedFacilities) && switchedFacilities.includes(facility))) {
+                        const fm = new Map();
+                        const byItem = new Map();
+                        for (const s of facSteps) {
+                            const b = s.busy_units ?? s.facility_count ?? s.units ?? 0;
+                            if (b > 1e-4) byItem.set(s.item_name, (byItem.get(s.item_name) || 0) + b);
+                        }
+                        for (const item of chain) {
+                            const b = byItem.get(item);
+                            if (b > 1e-4) fm.set(item, Math.max(1, Math.ceil(b - 1e-4)));
+                        }
+                        if (fm.size) initialByFacility.set(facility, fm);
+                    }
+                }
+                continue;
+            }
+            const probe = planRareWorkshopSchedule(spec, durationDays);
+            if (probe?.sim?.doneDays > stageGoalDays) stageGoalDays = probe.sim.doneDays;
+            specs.push(spec);
+        }
+        for (const spec of specs) {
+            const chosen = planRareWorkshopSchedule(spec, stageGoalDays);
+            const initAssign = chosen?.sim?.initAssign;
+            if (initAssign?.length === spec.L) {
+                const fm = new Map();
+                for (let i = 0; i < spec.L; i++) {
+                    if (initAssign[i] > 0) fm.set(spec.items[i], initAssign[i]);
+                }
+                if (fm.size) initialByFacility.set(spec.facility, fm);
+            }
+            const events = chosen?.sim?.events || [];
+            for (const ev of events) {
+                const fromTiers = [];
+                const toTiers = [];
+                for (let i = 0; i < spec.L; i++) {
+                    const delta = ev.to[i] - ev.from[i];
+                    if (delta < 0) fromTiers.push({ i, count: -delta });
+                    else if (delta > 0) toTiers.push({ i, count: delta });
+                }
+                let fi = 0;
+                let ti = 0;
+                while (fi < fromTiers.length && ti < toTiers.length) {
+                    const moved = Math.min(fromTiers[fi].count, toTiers[ti].count);
+                    const afterDays = ev.sec / 86400;
+                    const afterMinutes = Math.max(1, Math.round(ev.sec / 60));
+                    const afterHours = Math.max(1, Math.round(ev.sec / 3600));
+                    const slotNum = chosen.tailMerge ? chosen.tailSlotNum : (spec.mSub ?? spec.M);
+                    pushSwitch({
+                        afterDays,
+                        afterHours,
+                        afterMinutes,
+                        facility: spec.facility,
+                        buildingNum: moved === 1 ? slotNum : null,
+                        count: moved,
+                        fromItem: spec.items[fromTiers[fi].i],
+                        toItem: spec.items[toTiers[ti].i],
+                        recurringDaily: false,
+                        causalDoneDays: chosen.sim.doneDays,
+                    });
+                    fromTiers[fi].count -= moved;
+                    toTiers[ti].count -= moved;
+                    if (fromTiers[fi].count === 0) fi++;
+                    if (toTiers[ti].count === 0) ti++;
+                }
+            }
+        }
+    }
 
     if (plan?.recipe_schedule?.phases?.length > 1) {
         const schedule = plan.recipe_schedule;
@@ -900,6 +1796,7 @@ export function computeStageSwitches(plan, durationDays, switchedFacilities = nu
                 const job = jobById.get(a.job);
                 const info = bldgInfo.get(a.building);
                 if (!job?.item || !info?.facility) continue;
+                if (handledMaterialFacs.has(info.facility)) continue;
                 const prevItem = lastItemByBuilding.get(a.building);
                 if (prevItem && prevItem !== job.item && elapsed > 0) {
                     const afterDays = (elapsed / totalSec) * horizonDays;
@@ -918,75 +1815,94 @@ export function computeStageSwitches(plan, durationDays, switchedFacilities = nu
             }
             elapsed += phase.duration || 0;
         }
-        if (merged.size > 0) {
-            return Array.from(merged.values()).sort((a, b) => a.afterHours - b.afterHours || a.facility.localeCompare(b.facility) || (a.buildingNum || 0) - (b.buildingNum || 0));
-        }
     }
 
-    if (Number.isFinite(durationDays) && durationDays > 1e-3) {
-        for (const facility of Object.keys(materialChains)) {
-            const chain = materialChains[facility];
-            const isSwitchedFac = Array.isArray(switchedFacilities) && switchedFacilities.includes(facility);
-            const byItem = new Map();
-            for (const step of plan?.coin_items || []) {
-                if (step.status !== 'producing' || step.facility !== facility || !step.item_name) continue;
-                const busy = isSwitchedFac
-                    ? (step.busy_units ?? step.facility_count ?? step.units ?? 0)
-                    : (step.facility_count ?? step.units ?? step.busy_units ?? 0);
-                if (!(busy > 1e-4)) continue;
-                const prev = byItem.get(step.item_name) || { item: step.item_name, busy: 0 };
-                prev.busy += busy;
-                byItem.set(step.item_name, prev);
-            }
-            const fractional = [];
-            let totalWhole = 0;
-            for (const entry of byItem.values()) {
-                const whole = Math.floor(entry.busy + 1e-4);
-                totalWhole += whole;
-                const rem = entry.busy - whole;
-                if (rem > 1e-4 && rem < 1 - 1e-4) {
-                    fractional.push({ item: entry.item, share: rem });
-                }
-            }
-            if (fractional.length < 2) continue;
-            fractional.sort((a, b) => {
-                const ia = chain.indexOf(a.item);
-                const ib = chain.indexOf(b.item);
-                return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
-            });
-            let machineNum = totalWhole + 1;
-            let cursor = 0;
-            let prevItem = null;
-            for (const r of fractional) {
-                if (cursor > 0.01 && cursor < 0.99 && prevItem && prevItem !== r.item) {
-                    const afterDays = cursor * durationDays;
-                    pushSwitch({
-                        afterDays,
-                        afterHours: Math.max(1, Math.round(afterDays * 24)),
-                        facility,
-                        buildingNum: machineNum,
-                        count: 1,
-                        fromItem: prevItem,
-                        toItem: r.item,
-                        recurringDaily: false,
-                    });
-                }
-                cursor += r.share;
-                if (cursor >= 1 - 1e-4) {
-                    cursor -= 1;
-                    machineNum += 1;
-                    if (cursor <= 0.01) {
-                        cursor = 0;
-                        prevItem = null;
-                        continue;
-                    }
-                }
-                prevItem = r.item;
+    const switches = Array.from(merged.values()).map(({ _single, ...rest }) => rest).sort((a, b) =>
+        (a.afterMinutes ?? a.afterHours * 60) - (b.afterMinutes ?? b.afterHours * 60)
+        || a.facility.localeCompare(b.facility)
+        || (a.buildingNum || 0) - (b.buildingNum || 0));
+    return { switches, initialByFacility };
+}
+
+/**
+ * Identify ONLY the E-mode bottleneck recipe(s) (typically Tier 0: Coarse Sifted Ore / Rough Lumber)
+ * on material-chain facilities that currently need switching. Higher tiers (#2, #3, #4) stay in E-mode.
+ */
+function findSwitchingBottleneckRecipes(plan, durationDays, swFacs, itemsByName, ownedFacilities) {
+    const byFac = new Map();
+    const recipes = [];
+    if (!plan?.coin_items?.length || !(Number.isFinite(durationDays) && durationDays > 1e-3)) {
+        return { byFac, recipes };
+    }
+    const elecItems = new Set(
+        plan.coin_items
+            .filter(s => s.status === 'producing' && s.item_name && s.electric_level != null)
+            .map(s => `${s.facility}|${s.item_name}`)
+    );
+    for (const facility of Object.keys(materialChains)) {
+        const spec = extractMaterialChainSpec(plan, facility, durationDays, swFacs, itemsByName, ownedFacilities);
+        if (!spec) continue;
+        const planned = planRareWorkshopSchedule(spec, durationDays);
+        if (!(planned?.sim?.events?.length > 0)) continue;
+        const picked = [];
+        for (let i = 0; i < spec.lSub; i++) {
+            const item = spec.items[i];
+            if (!elecItems.has(`${facility}|${item}`)) continue;
+            if (i === 0 || spec.busy[i] > 1.0 - 1e-3) {
+                picked.push(item);
             }
         }
+        if (picked.length) {
+            byFac.set(facility, picked);
+            recipes.push(...picked);
+        }
     }
+    return { byFac, recipes };
+}
 
-    return Array.from(merged.values()).sort((a, b) => a.afterHours - b.afterHours || a.facility.localeCompare(b.facility) || (a.buildingNum || 0) - (b.buildingNum || 0));
+function summarizeRareSwitches(plan, durationDays, swFacs, itemsByName, ownedFacilities) {
+    const sw = computeStageSwitches(plan, durationDays, swFacs, itemsByName, ownedFacilities);
+    const byFac = new Map();
+    let maxCausalDays = durationDays;
+    for (const s of sw) {
+        const cur = byFac.get(s.facility) || { switches: 0, doneDays: durationDays };
+        cur.switches += s.count || 1;
+        if ((s.causalDoneDays || 0) > cur.doneDays) cur.doneDays = s.causalDoneDays;
+        byFac.set(s.facility, cur);
+        if ((s.causalDoneDays || 0) > maxCausalDays) maxCausalDays = s.causalDoneDays;
+    }
+    return {
+        switches: sw,
+        totalSwitches: sw.reduce((sum, s) => sum + (s.count || 1), 0),
+        maxCausalDays,
+        byFac,
+    };
+}
+
+/**
+ * Among bottleneck recipes forced manual, find those that STILL need > 1 machine (e.g. 1.08–1.30),
+ * so machine #1 can run a fast manual worker while machine #2 uses E-mode overflow (<= 1 electric unit)
+ * instead of hiring a second manual Aniimo.
+ */
+function splitOverflowForMaxElecOne(plan, recipesList) {
+    const busyByItem = new Map();
+    for (const s of plan?.coin_items || []) {
+        if (s.status !== 'producing' || !s.item_name) continue;
+        const b = s.busy_units ?? s.facility_count ?? 0;
+        if (b > 1e-4) busyByItem.set(s.item_name, (busyByItem.get(s.item_name) || 0) + b);
+    }
+    const keepNormal = [];
+    const maxElecOne = [];
+    for (const r of recipesList || []) {
+        const b = busyByItem.get(r) || 0;
+        if (b > 1.0 + 1e-3 && b <= 1.35) maxElecOne.push(r);
+        else keepNormal.push(r);
+    }
+    return { keepNormal, maxElecOne };
+}
+
+export function computeStageSwitches(plan, durationDays, switchedFacilities = null, itemsByName = null, ownedFacilities = null) {
+    return computeStageSwitchesAndInitial(plan, durationDays, switchedFacilities, itemsByName, ownedFacilities).switches;
 }
 
 const PROC_MAX_DAYS = 30;
@@ -1033,7 +1949,7 @@ async function solveJointMilpContinuous({
             ...s.stageInput,
             always_running: cleanBase.always_running,
             compact_dispatch: true,
-        }, cleanBase.always_running, s.rvCostItems, s.useWorkshopSwitching),
+        }, cleanBase.always_running, s.rvCostItems, s.useWorkshopSwitching, s.useWorkshopSwitchingNormalRecipes, s.useWorkshopSwitchingMaxElecOne),
         floors: s.floors,
         duration_days: s.days,
         rv_cost: s.rvCostItems,
@@ -3599,12 +4515,88 @@ export async function planMultiStage({
                     }
                 } catch (_) { /* fall back to runCandidate */ }
                 if (!coinPlan?.success) return null;
+                let chosenInp = swInp;
+                let chosenSwNormalRecipes = null;
+                let chosenSwMaxElecOne = null;
+                if (useSw && swFacs.length) {
+                    const curSum = summarizeRareSwitches(coinPlan, swDays, swFacs, itemsByName, candFacilities);
+                    const { byFac: bnByFac, recipes: bnRecipes } = findSwitchingBottleneckRecipes(coinPlan, swDays, swFacs, itemsByName, candFacilities);
+                    if (bnRecipes.length > 0 && (curSum.totalSwitches > 0 || curSum.maxCausalDays > swDays + 0.15)) {
+                        const tryNormalRecipes = (recipesList, maxElecOneList = []) => {
+                            const normalInp = {
+                                ...swInp,
+                                recipe_switching_normal_only: false,
+                                ...(recipesList.length ? { recipe_switching_normal_recipes: recipesList } : {}),
+                                ...(maxElecOneList.length ? { recipe_switching_max_electric_one: maxElecOneList } : {}),
+                            };
+                            const normalCoinRes = lpPruneSolve({ ...normalInp, relax_pair_coverage: false }, { floors, pace: pace * 0.999 }, null, {
+                                mip_rel_gap: isRosterPlan ? 0.01 : 0.002,
+                                mip_max_nodes: 128,
+                                mipIterations: 60000,
+                            });
+                            if (!normalCoinRes?.sol || !Number.isFinite(normalCoinRes.sol.objective)
+                                || normalCoinRes.sol.objective < Math.max(baselineRatePerSec, coinPlan.rate_per_second || 0) * 0.995) {
+                                return null;
+                            }
+                            const normalDec = JSON.parse(pkg.exact_plan(normalCoinRes.inpJson, JSON.stringify({ floors, pace: pace * 0.999 }), JSON.stringify({
+                                values: normalCoinRes.sol.values,
+                                proven: normalCoinRes.sol.proven,
+                                bound: Number.isFinite(normalCoinRes.sol.upper) ? normalCoinRes.sol.upper : normalCoinRes.sol.objective,
+                            })));
+                            if (!normalDec?.success) return null;
+                            return { normalInp, normalCoinRes, normalDec, summary: summarizeRareSwitches(normalDec, swDays, swFacs, itemsByName, candFacilities) };
+                        };
+                        try {
+                            let trial = tryNormalRecipes(bnRecipes);
+                            if (trial && (trial.summary.totalSwitches < curSum.totalSwitches || trial.summary.maxCausalDays < curSum.maxCausalDays - 0.05)) {
+                                // Keep manual override ONLY for facilities where it actually reduced switches or causal days.
+                                if (bnByFac.size > 1) {
+                                    const helpful = [];
+                                    for (const [fac, recs] of bnByFac) {
+                                        const cFac = curSum.byFac.get(fac) || { switches: 0, doneDays: swDays };
+                                        const nFac = trial.summary.byFac.get(fac) || { switches: 0, doneDays: swDays };
+                                        if (nFac.switches < cFac.switches || nFac.doneDays < cFac.doneDays - 0.05) {
+                                            helpful.push(...recs);
+                                        }
+                                    }
+                                    if (helpful.length > 0 && helpful.length < bnRecipes.length) {
+                                        const trimmed = tryNormalRecipes(helpful);
+                                        if (trimmed && trimmed.summary.totalSwitches <= trial.summary.totalSwitches && trimmed.summary.maxCausalDays <= trial.summary.maxCausalDays + 0.05) {
+                                            trial = trimmed;
+                                            bnRecipes.splice(0, bnRecipes.length, ...helpful);
+                                        }
+                                    }
+                                }
+                                // When a bottleneck recipe still uses 2 units (#1 100% + #2 small overflow),
+                                // let #2 run in E-mode (<= 1 electric unit) instead of hiring a second manual worker!
+                                let finalNormal = [...bnRecipes];
+                                let finalMaxElecOne = [];
+                                const { keepNormal, maxElecOne } = splitOverflowForMaxElecOne(trial.normalDec, bnRecipes);
+                                if (maxElecOne.length > 0) {
+                                    const hybrid = tryNormalRecipes(keepNormal, maxElecOne);
+                                    if (hybrid && hybrid.summary.totalSwitches <= trial.summary.totalSwitches && hybrid.summary.maxCausalDays <= trial.summary.maxCausalDays + 0.05) {
+                                        trial = hybrid;
+                                        finalNormal = keepNormal;
+                                        finalMaxElecOne = maxElecOne;
+                                    }
+                                }
+                                coinPlan = trial.normalDec;
+                                chosenInp = trial.normalInp;
+                                chosenSwNormalRecipes = finalNormal.length ? finalNormal : null;
+                                chosenSwMaxElecOne = finalMaxElecOne.length ? finalMaxElecOne : null;
+                                baselineRatePerSec = Math.max(baselineRatePerSec, trial.normalCoinRes.sol.objective);
+                            }
+                        } catch (_) { /* keep E-mode switching plan */ }
+                    }
+                }
                 return {
                     plan: coinPlan,
                     days: swDays * 1.0001,
-                    inp: swInp,
+                    inp: chosenInp,
                     fastSwitched: useSw,
                     swFacs,
+                    swNormalRecipes: chosenSwNormalRecipes,
+                    swMaxElecOne: chosenSwMaxElecOne,
                     fastFloors: floors,
                     baselineRatePerSec: Math.max(baselineRatePerSec, coinPlan.rate_per_second || 0),
                 };
@@ -3763,6 +4755,8 @@ export async function planMultiStage({
             .map(p => [p.target, p.per_second]);
         let stageDays = chosen.days;
         let stageSwitchFacs = chosen.fastSwitched ? chosen.swFacs : null;
+        let stageSwitchNormalRecipes = chosen.fastSwitched ? (chosen.swNormalRecipes || null) : null;
+        let stageSwitchMaxElecOne = chosen.fastSwitched ? (chosen.swMaxElecOne || null) : null;
         let swDecodedPlan = chosen.fastSwitched ? chosen.plan : null;
         if (!chosen.fastSwitched && useJointModel && cleanBase.always_running && typeof pkg?.exact_priority_problem === 'function') {
             try {
@@ -3887,11 +4881,10 @@ export async function planMultiStage({
                     if (swSol && swSol.objective > 1e-9) {
                         const swDays = 1 / swSol.objective;
                         if (swDays < stageDays - 0.05) {
-                            stageDays = swDays * 1.0001;
-                            stageSwitchFacs = swFacs;
+                            let dec = null;
                             try {
                                 const swStageJson = JSON.stringify({ floors, pace: swSol.objective });
-                                const dec = JSON.parse(pkg.exact_plan(
+                                const parsed = JSON.parse(pkg.exact_plan(
                                     solveInpJson,
                                     swStageJson,
                                     JSON.stringify({
@@ -3900,8 +4893,94 @@ export async function planMultiStage({
                                         bound: Number.isFinite(swSol.upper) ? swSol.upper : swSol.objective,
                                     }),
                                 ));
-                                if (dec?.success) swDecodedPlan = dec;
-                            } catch (_) { /* keep chosen.plan */ }
+                                if (parsed?.success) dec = parsed;
+                            } catch (_) { /* fall back */ }
+                            const curSum = dec
+                                ? summarizeRareSwitches(dec, swDays, swFacs, itemsByName, ownedFacilities)
+                                : { totalSwitches: 0, maxCausalDays: swDays, byFac: new Map() };
+                            const causalDays = curSum.maxCausalDays;
+                            const effectiveSwDays = Math.max(swDays, causalDays);
+                            if (effectiveSwDays < stageDays - 0.05) {
+                                stageDays = swDays * 1.0001;
+                                stageSwitchFacs = swFacs;
+                                if (dec) swDecodedPlan = dec;
+                                // Only move bottleneck Tier-0 recipe(s) out of E-mode onto fast manual
+                                // workers (e.g. Fire 4 / Artisanship 4) when it genuinely reduces switches
+                                // or speeds up causal completion; keep higher tiers (#2, #3, #4) in E-mode.
+                                const { byFac: bnByFac, recipes: bnRecipes } = dec
+                                    ? findSwitchingBottleneckRecipes(dec, swDays, swFacs, itemsByName, ownedFacilities)
+                                    : { byFac: new Map(), recipes: [] };
+                                if (dec && bnRecipes.length > 0 && (curSum.totalSwitches > 0 || causalDays > swDays + 0.15)) {
+                                    const tryNormStage = (recipesList, maxElecOneList = []) => {
+                                        const normInp = {
+                                            ...swInp,
+                                            recipe_switching_normal_only: false,
+                                            ...(recipesList.length ? { recipe_switching_normal_recipes: recipesList } : {}),
+                                            ...(maxElecOneList.length ? { recipe_switching_max_electric_one: maxElecOneList } : {}),
+                                            include_recipes: [...keepRecipes],
+                                        };
+                                        const normInpJson = JSON.stringify(normInp);
+                                        const normProb = JSON.parse(pkg.exact_priority_problem(normInpJson, JSON.stringify({ floors }), 'level_up'));
+                                        if (!normProb?.lp) return null;
+                                        const normSol = solveLp(highs, normProb, {
+                                            mip_rel_gap: isRosterPlan ? 0.005 : 0.0005,
+                                            mip_max_nodes: 256,
+                                            mip_heuristic_effort: isRosterPlan ? 0.15 : 0.4,
+                                            mipIterations: 80000,
+                                        });
+                                        if (!normSol || !(normSol.objective > 1e-9) || (1 / normSol.objective) > swDays * 1.005) return null;
+                                        const normDays = 1 / normSol.objective;
+                                        const normDec = JSON.parse(pkg.exact_plan(
+                                            normInpJson,
+                                            JSON.stringify({ floors, pace: normSol.objective }),
+                                            JSON.stringify({
+                                                values: normSol.values,
+                                                proven: normSol.proven,
+                                                bound: Number.isFinite(normSol.upper) ? normSol.upper : normSol.objective,
+                                            }),
+                                        ));
+                                        if (!normDec?.success) return null;
+                                        return { normDays, normDec, summary: summarizeRareSwitches(normDec, normDays, swFacs, itemsByName, ownedFacilities) };
+                                    };
+                                    try {
+                                        let trial = tryNormStage(bnRecipes);
+                                        if (trial && (trial.summary.totalSwitches < curSum.totalSwitches || trial.summary.maxCausalDays < causalDays - 0.05)) {
+                                            if (bnByFac.size > 1) {
+                                                const helpful = [];
+                                                for (const [fac, recs] of bnByFac) {
+                                                    const cFac = curSum.byFac.get(fac) || { switches: 0, doneDays: swDays };
+                                                    const nFac = trial.summary.byFac.get(fac) || { switches: 0, doneDays: trial.normDays };
+                                                    if (nFac.switches < cFac.switches || nFac.doneDays < cFac.doneDays - 0.05) {
+                                                        helpful.push(...recs);
+                                                    }
+                                                }
+                                                if (helpful.length > 0 && helpful.length < bnRecipes.length) {
+                                                    const trimmed = tryNormStage(helpful);
+                                                    if (trimmed && trimmed.summary.totalSwitches <= trial.summary.totalSwitches && trimmed.summary.maxCausalDays <= trial.summary.maxCausalDays + 0.05) {
+                                                        trial = trimmed;
+                                                        bnRecipes.splice(0, bnRecipes.length, ...helpful);
+                                                    }
+                                                }
+                                            }
+                                            let finalNormal = [...bnRecipes];
+                                            let finalMaxElecOne = [];
+                                            const { keepNormal, maxElecOne } = splitOverflowForMaxElecOne(trial.normDec, bnRecipes);
+                                            if (maxElecOne.length > 0) {
+                                                const hybrid = tryNormStage(keepNormal, maxElecOne);
+                                                if (hybrid && hybrid.summary.totalSwitches <= trial.summary.totalSwitches && hybrid.summary.maxCausalDays <= trial.summary.maxCausalDays + 0.05) {
+                                                    trial = hybrid;
+                                                    finalNormal = keepNormal;
+                                                    finalMaxElecOne = maxElecOne;
+                                                }
+                                            }
+                                            stageDays = trial.normDays * 1.0001;
+                                            stageSwitchNormalRecipes = finalNormal.length ? finalNormal : null;
+                                            stageSwitchMaxElecOne = finalMaxElecOne.length ? finalMaxElecOne : null;
+                                            swDecodedPlan = trial.normDec;
+                                        }
+                                    } catch (_) { /* keep E-mode switching plan */ }
+                                }
+                            }
                         }
                     }
                 }
@@ -3931,6 +5010,8 @@ export async function planMultiStage({
             toRv: nextRv,
             days: stageDays * (1 + 1e-4),
             useWorkshopSwitching: stageSwitchFacs,
+            useWorkshopSwitchingNormalRecipes: stageSwitchNormalRecipes,
+            useWorkshopSwitchingMaxElecOne: stageSwitchMaxElecOne,
             rvCoinCost: rvCost.coins,
             upgradeCoinCost: stageUpCoins,
             rvCostItems: rvCost.items,
@@ -3946,7 +5027,7 @@ export async function planMultiStage({
             },
         });
 
-        const diff = computeStageDiff(prevPlan, finalStagePlan, chosenUpgrades, recipeLevelByName, cleanBase.roster?.members || null);
+        const diff = computeStageDiff(prevPlan, finalStagePlan, chosenUpgrades, recipeLevelByName, cleanBase.roster?.members || null, ownedFacilities);
         rushStages.push({
             id: `rv_${k}_${nextRv}`,
             kind: 'level_up',
@@ -3957,6 +5038,7 @@ export async function planMultiStage({
             upgradeCoinCost: stageUpCoins,
             baselineCoinsPerDay: Math.max(chosen.baselineRatePerSec || 0, chosen.plan.rate_per_second || 0, finalStagePlan.rate_per_second || 0) * 86400,
             useWorkshopSwitching: stageSwitchFacs,
+            ownedFacilities: structuredClone(ownedFacilities),
             plan: finalStagePlan,
             stageInput: chosen.inp ? { ...chosen.inp, ...(baseInput.roster ? { roster: baseInput.roster } : {}) } : null,
             carry,
@@ -4040,6 +5122,7 @@ export async function planMultiStage({
                 jointSolved = true;
                 rushStages = [];
             prevPlan = null;
+            let prevInitialByFac = null;
             const S = stageSpecs.length;
             for (let k = 0; k < S; k++) {
                 const spec = stageSpecs[k];
@@ -4048,23 +5131,28 @@ export async function planMultiStage({
                     .filter(([item, q]) => item !== 'coins' && q >= 1)
                     .map(([item, q]) => [item, Math.round(q)])
                     .sort((a, b) => b[1] - a[1]);
-                const diff = computeStageDiff(prevPlan, stPlan, spec.upgrades, recipeLevelByName, baseInput.roster?.members || null);
-                const switches = computeStageSwitches(stPlan, spec.days, spec.useWorkshopSwitching);
+                const { switches, initialByFacility } = computeStageSwitchesAndInitial(stPlan, spec.days, spec.useWorkshopSwitching, itemsByName, spec.stageInput?.facilities);
+                const diff = computeStageDiff(prevPlan, stPlan, spec.upgrades, recipeLevelByName, baseInput.roster?.members || null, spec.stageInput?.facilities, initialByFacility, prevInitialByFac);
+                const maxCausalDays = switches.reduce((m, sw) => Math.max(m, sw.causalDoneDays || 0), spec.days);
+                const honestDays = Math.max(spec.days, maxCausalDays);
                 diff.switches = switches;
                 rushStages.push({
                     id: spec.id,
                     kind: 'level_up',
                     fromRv: spec.fromRv,
                     toRv: spec.toRv,
-                    days: spec.days,
+                    days: honestDays,
                     rvCoinCost: spec.rvCoinCost,
                     upgradeCoinCost: spec.upgradeCoinCost,
+                    useWorkshopSwitching: spec.useWorkshopSwitching,
+                    ownedFacilities: spec.stageInput?.facilities,
                     plan: stPlan,
                     carry,
                     diff,
                     switches,
                 });
                 prevPlan = stPlan;
+                prevInitialByFac = initialByFacility;
             }
 
             if (jm.hasProcStage) {
@@ -4074,7 +5162,7 @@ export async function planMultiStage({
                 if (netGain > 1e-3 && coinRate > finalCoinsPerDay * 1.001) {
                     c6NetGain = netGain;
                     const procDiff = computeStageDiff(prevPlan, procPlan, finalUpgradeCost.upgrades, recipeLevelByName, baseInput.roster?.members || null);
-                    const procSwitches = computeStageSwitches(procPlan, jm.tProc);
+                    const procSwitches = computeStageSwitches(procPlan, jm.tProc, null, itemsByName);
                     procDiff.switches = procSwitches;
                     processingStages.push({
                         id: `proc_${toRv}`,
@@ -4202,7 +5290,7 @@ export async function planMultiStage({
             const st = rushStages[idx];
             st.plan = expandPlan(st.plan);
             const oldSw = st.diff?.switches;
-            st.diff = computeStageDiff(prevPlan, st.plan, stageSpecs[idx]?.upgrades || [], recipeLevelByName, baseInput.roster?.members || null);
+            st.diff = computeStageDiff(prevPlan, st.plan, stageSpecs[idx]?.upgrades || [], recipeLevelByName, baseInput.roster?.members || null, stageSpecs[idx]?.stageInput?.facilities || ownedFacilities);
             if (oldSw) st.diff.switches = oldSw;
             prevPlan = st.plan;
         }
@@ -4216,7 +5304,7 @@ export async function planMultiStage({
     }
     finalPlan = expandPlan(finalPlan);
     const finalDiff = computeStageDiff(prevPlan, finalPlan, processingStages.length ? [] : finalUpgradeCost.upgrades, recipeLevelByName, baseInput.roster?.members || null);
-    const finalSwitches = computeStageSwitches(finalPlan, null);
+    const finalSwitches = computeStageSwitches(finalPlan, null, null, itemsByName);
     finalDiff.switches = finalSwitches;
     const finalStage = {
         id: `final_${toRv}`,
@@ -4231,11 +5319,27 @@ export async function planMultiStage({
     };
 
     const stages = [...rushStages, ...processingStages, finalStage];
+    let prevStagePlan = null;
+    let prevStageInit = null;
     for (const st of stages) {
         if (!st.switches) {
-            st.switches = computeStageSwitches(st.plan, st.days, st.useWorkshopSwitching);
+            const stOwned = st.ownedFacilities || st.stageInput?.facilities || null;
+            const { switches, initialByFacility } = computeStageSwitchesAndInitial(st.plan, st.days, st.useWorkshopSwitching, itemsByName, stOwned);
+            st.switches = switches;
+            if (initialByFacility.size && st.diff) {
+                const recomputed = computeStageDiff(prevStagePlan, st.plan, st.diff.upgrades || [], recipeLevelByName, baseInput.roster?.members || null, stOwned, initialByFacility, prevStageInit);
+                st.diff.recipes = recomputed.recipes;
+            }
             if (st.diff) st.diff.switches = st.switches;
+            if (Number.isFinite(st.days) && st.switches.length) {
+                const maxCausalDays = st.switches.reduce((m, sw) => Math.max(m, sw.causalDoneDays || 0), st.days);
+                if (maxCausalDays > st.days) st.days = maxCausalDays;
+            }
+            prevStageInit = initialByFacility;
+        } else {
+            prevStageInit = null;
         }
+        prevStagePlan = st.plan;
     }
     const workshopSwitches = { totalSwitches: 0, stagesWithSwitches: 0, byFacility: {} };
     for (const st of stages) {

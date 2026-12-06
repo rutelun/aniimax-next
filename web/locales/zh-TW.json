@@ -1325,5 +1325,6 @@
   "Click any Aniimo marked ? to set its personalities ({n} not set).": "點擊標有 ? 的伊莫以設定性格（尚有 {n} 隻未設定）。",
   "Remove one": "減少一隻",
   "{n} off": "{n} 停用",
+  "Daily switch after {h}h {m}m": "每日 {h}小時{m}分 後切換",
   "These take a rare currency to unlock. Enabled by default — untick any you don't have yet.": "需使用稀有貨幣解鎖。預設全部啟用——請取消勾選尚未擁有的配方。"
 }

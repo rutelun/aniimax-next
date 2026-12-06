@@ -876,10 +876,16 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         return Array.from(merged.values()).sort((a, b) => a.afterHours - b.afterHours || a.facility.localeCompare(b.facility) || (a.buildingNum || 0) - (b.buildingNum || 0));
     };
 
-    const computeWorkshopInitialSlots = (plan, switches = []) => {
+    const computeWorkshopInitialSlots = (plan, switches = [], hasAuthoritativeSwitches = false) => {
         const switchedFacs = new Set((switches || []).map(sw => sw.facility));
         const slotsByKey = new Map();
         const switchedSet = new Set();
+        // When a multi-stage planner already computed authoritative stage switches & Day-0
+        // diff.recipes (including 0-switch rare schedules), never let the solver's 24h cyclic
+        // recipe_schedule override diff.recipes or hide higher-tier units (#3, #4).
+        if (hasAuthoritativeSwitches) {
+            return { slotsByKey, switchedSet, switchedFacs };
+        }
         const schedule = plan?.recipe_schedule;
         if (schedule?.phases?.length > 0 && schedule.buildings?.length > 0) {
             const jobById = new Map((schedule.jobs || []).map(j => [j.id, j]));
@@ -915,52 +921,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 slotsByKey.get(kMode).push(meta.num);
             }
         }
-        for (const fac of RV_MAT_FACILITIES) {
-            if (switchedSet.has(fac) || !switchedFacs.has(fac)) continue;
-            switchedSet.add(fac);
-            const chain = materialChains[fac] || [];
-            const byItem = new Map();
-            for (const step of plan?.coin_items || []) {
-                if (step.status !== 'producing' || step.facility !== fac || !step.item_name) continue;
-                const busy = step.busy_units ?? step.facility_count ?? step.units ?? 0;
-                if (!(busy > 1e-4)) continue;
-                byItem.set(step.item_name, (byItem.get(step.item_name) || 0) + busy);
-            }
-            let nextWhole = 1;
-            const fractional = [];
-            for (const [item, busy] of byItem.entries()) {
-                const whole = Math.floor(busy + 1e-4);
-                const slots = [];
-                for (let j = 0; j < whole; j++) slots.push(nextWhole++);
-                const rem = busy - whole;
-                if (rem > 1e-4 && rem < 1 - 1e-4) {
-                    fractional.push({ item, share: rem, slots });
-                }
-                slotsByKey.set(`${fac}|${item}`, slots);
-            }
-            if (fractional.length >= 2) {
-                fractional.sort((a, b) => {
-                    const ia = chain.indexOf(a.item);
-                    const ib = chain.indexOf(b.item);
-                    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
-                });
-                let machineNum = nextWhole;
-                let cursor = 0;
-                for (const f of fractional) {
-                    if (cursor <= 0.01) f.slots.push(machineNum);
-                    cursor += f.share;
-                    if (cursor >= 1 - 1e-4) {
-                        cursor -= 1;
-                        machineNum += 1;
-                        if (cursor > 1e-4) f.slots.push(machineNum);
-                        else cursor = 0;
-                    }
-                }
-            } else if (fractional.length === 1) {
-                fractional[0].slots.push(nextWhole);
-            }
-        }
-        return { slotsByKey, switchedSet };
+        return { slotsByKey, switchedSet, switchedFacs };
     };
 
     const sortRecipesForCards = (recipes = []) => [...recipes].sort((a, b) => {
@@ -1036,7 +997,11 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         const limit = Math.min(upToIdx, Math.max(0, stages.length - 1));
         for (let si = 0; si <= limit; si++) {
             const stage = stages[si];
-            const wsInit = computeWorkshopInitialSlots(stage?.plan, stage?.switches || stage?.diff?.switches || []);
+            const wsInit = computeWorkshopInitialSlots(
+                stage?.plan,
+                stage?.switches || stage?.diff?.switches || [],
+                Array.isArray(stage?.switches)
+            );
             const recList = sortRecipesForCards(normalizeRecipesForCards(stage?.diff?.recipes || []));
             const stageEntries = [];
             const usedWsKey = new Set();
@@ -1094,7 +1059,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             }
             if (si === limit) {
                 targetEntries = stageEntries;
-                targetSwitched = wsInit.switchedSet;
+                targetSwitched = new Set([...wsInit.switchedSet, ...(wsInit.switchedFacs || [])]);
             }
         }
         return { entries: targetEntries, maxSlotByFac, switchedSet: targetSwitched };
@@ -1149,12 +1114,14 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         pushUpgrades((d.upgrades || []).filter(u => u.kind === 'module'), 'Modules', 'up');
         pushUpgrades((d.upgrades || []).filter(u => u.kind !== 'module'), 'Upgrades', 'up');
 
-        const stageSwitches = (st?.switches?.length ? st.switches : null)
-            || (d.switches?.length ? d.switches : null)
-            || extractScheduleSwitches(st?.plan || stagePlan, st?.days ?? stagePlanDays);
+        const hasAuthoritativeSwitches = Array.isArray(st?.switches);
+        const stageSwitches = hasAuthoritativeSwitches
+            ? st.switches
+            : ((d.switches?.length ? d.switches : null)
+                || extractScheduleSwitches(st?.plan || stagePlan, st?.days ?? stagePlanDays));
         const stageListForSlots = (isMultiStageVisible && lastResult?.stages?.length)
             ? lastResult.stages
-            : [{ diff: d, plan: st?.plan || stagePlan, switches: stageSwitches }];
+            : [{ diff: d, plan: st?.plan || stagePlan, switches: hasAuthoritativeSwitches ? stageSwitches : undefined }];
         const slotIdx = (isMultiStageVisible && lastResult?.stages?.length) ? activeStageIdx : 0;
         const { entries: recipeEntries, maxSlotByFac, switchedSet } = computePersistentStageSlots(stageListForSlots, slotIdx);
 
@@ -1221,16 +1188,31 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 });
             };
 
-            if (!isRemove && !isCrop && !isRes && it.kind !== 'mode'
-                && baseMeta?.elecBusy > 1e-4 && baseMeta?.workerBusy > 1e-4 && countNum >= 2) {
-                const elecN = Math.min(countNum - 1, Math.max(1, Math.round(baseMeta.elecBusy)));
-                const workerN = countNum - elecN;
-                const elecSlots = slots?.length ? slots.slice(0, elecN) : [];
-                const workerSlots = slots?.length ? slots.slice(elecN) : [];
-                const elecMeta = stageRecipeMeta[`${it.facility}|${itemKeyId}|e`] || { electric: true, loadPct: baseMeta.loadPct, workers: [] };
-                const workerMeta = stageRecipeMeta[`${it.facility}|${itemKeyId}|w`] || { electric: false, loadPct: baseMeta.loadPct, workers: baseMeta.workers };
-                pushRecipeCard(elecN, elecSlots, elecMeta, ':e');
-                pushRecipeCard(workerN, workerSlots, workerMeta, ':w');
+            if (!isRemove && !isCrop && !isRes && it.kind !== 'mode' && countNum >= 2
+                && (showSlotNum || (baseMeta?.elecBusy > 1e-4 && baseMeta?.workerBusy > 1e-4))) {
+                // Split multi-unit Processing cards into individual numbered stations (#1, #2, ...)
+                // so manual workers and E-mode units (or different workers/loads) are never merged.
+                const hasMixed = baseMeta?.elecBusy > 1e-4 && baseMeta?.workerBusy > 1e-4;
+                const elecMeta = stageRecipeMeta[`${it.facility}|${itemKeyId}|e`] || { electric: true, loadPct: baseMeta?.loadPct, workers: [] };
+                const workerMeta = stageRecipeMeta[`${it.facility}|${itemKeyId}|w`] || { electric: false, loadPct: baseMeta?.loadPct, workers: baseMeta?.workers || [] };
+                const unitMetas = Array.isArray(baseMeta?.unitMetas) ? baseMeta.unitMetas : [];
+                let perUnit = [];
+                if (hasMixed) {
+                    const elecN = Math.min(countNum - 1, Math.max(1, Math.round(baseMeta.elecBusy)));
+                    const workerN = countNum - elecN;
+                    const manEntries = unitMetas.filter(u => !u.electric);
+                    const elecEntries = unitMetas.filter(u => u.electric);
+                    for (let j = 0; j < workerN; j++) perUnit.push(manEntries[j] || workerMeta);
+                    for (let j = 0; j < elecN; j++) perUnit.push(elecEntries[j] || elecMeta);
+                } else if (unitMetas.length >= countNum) {
+                    perUnit = unitMetas.slice(0, countNum);
+                } else {
+                    for (let j = 0; j < countNum; j++) perUnit.push(unitMetas[j] || baseMeta);
+                }
+                for (let j = 0; j < countNum; j++) {
+                    const unitSlot = slots?.length ? [slots[j]].filter(s => s != null) : [];
+                    pushRecipeCard(1, unitSlot, perUnit[j], `:u${j}`);
+                }
             } else {
                 pushRecipeCard(countNum, slots, baseMeta);
             }
@@ -1320,8 +1302,19 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         }
         card.hidden = false;
 
-        const formatSwitchAfter = (afterHours, recurringDaily) => {
-            const hTotal = Math.max(1, Math.round(afterHours || 0));
+        const formatSwitchAfter = (sw) => {
+            const recurringDaily = !!sw.recurringDaily;
+            if (recurringDaily && Number.isFinite(sw.afterMinutes)) {
+                const h = Math.floor(sw.afterMinutes / 60);
+                const m = sw.afterMinutes % 60;
+                if (m > 0) {
+                    return translate('Daily switch after {h}h {m}m')
+                        .replace('{h}', String(h))
+                        .replace('{m}', String(m));
+                }
+                return translate('Daily switch after {h}h').replace('{h}', String(Math.max(1, h)));
+            }
+            const hTotal = Math.max(1, Math.round(sw.afterHours || 0));
             if (recurringDaily) {
                 return translate('Daily switch after {h}h').replace('{h}', String(hTotal));
             }
@@ -1337,15 +1330,16 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             const toName = formatName(sw.toItem);
             const countTxt = (sw.count || 1) > 1 ? ` ×${sw.count}` : '';
             const slotLabel = sw.buildingNum ? `#${sw.buildingNum}` : '';
-            const swKey = `sw:${sw.recurringDaily ? 'd' : 'f'}:${sw.afterHours}:${sw.facility}:${sw.buildingNum || 0}:${sw.fromItem}:${sw.toItem}`;
-            const swGroupId = `sw:${sw.recurringDaily ? 'daily:' : ''}${String(sw.afterHours).padStart(6, '0')}`;
-            const timeLabel = formatSwitchAfter(sw.afterHours, sw.recurringDaily);
+            const swMins = Number.isFinite(sw.afterMinutes) ? sw.afterMinutes : (sw.afterHours || 0) * 60;
+            const swKey = `sw:${sw.recurringDaily ? 'd' : 'f'}:${swMins}:${sw.facility}:${sw.buildingNum || 0}:${sw.fromItem}:${sw.toItem}`;
+            const swGroupId = `sw:${sw.recurringDaily ? 'daily:' : ''}${String(swMins).padStart(6, '0')}`;
+            const timeLabel = formatSwitchAfter(sw);
             const swMeta = stageRecipeMeta[`${sw.facility}|${sw.toItem}`] || stageRecipeMeta[sw.toItem] || null;
             cards.push({
                 cat: 'Switches',
                 group: swGroupId,
                 groupLabel: `⏱ ${timeLabel}`,
-                switchAfterHours: sw.afterHours,
+                switchAfterHours: swMins / 60,
                 tagCls: 'rec',
                 facIconName: sw.facility,
                 fromSpriteId: sw.fromItem,

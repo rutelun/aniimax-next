@@ -1450,6 +1450,7 @@
   "Switch after {d}d": "Переключить через {d}д",
   "Switch after {h}h": "Переключить через {h}ч",
   "Daily switch after {h}h": "Ежедневно через {h}ч",
+  "Daily switch after {h}h {m}m": "Ежедневно через {h}ч {m}м",
   "Top earner": "Главный доход",
   "Level up & save goods": "Ап RV и накопление",
   "Level up to RV {rv}": "Ап до RV {rv}",

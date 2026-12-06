@@ -837,6 +837,14 @@ pub struct JsPlanInput {
     pub recipe_switching_facilities: Vec<String>,
     #[serde(default)]
     pub recipe_switching_normal_only: bool,
+    /// Base recipe names that must stay manual (non-electric) instead of taking E-mode,
+    /// so only the bottleneck tier(s) use fast manual workers while other tiers keep E-mode.
+    #[serde(default)]
+    pub recipe_switching_normal_recipes: Vec<String>,
+    /// Base recipe names whose electric variant is capped at 1 unit (e.g. #1 manual Fire 4/Art 4
+    /// + #2 E-mode overflow on the same Tier-1 recipe instead of hiring a second manual worker).
+    #[serde(default)]
+    pub recipe_switching_max_electric_one: Vec<String>,
 }
 
 /// The player's Aniimo, and what the page knows of the facilities they work (see
@@ -1984,7 +1992,11 @@ fn finalize_exact_plan(
                 &mut extra_electric, active, &report_counts, &prepared.requirements, &power.grid,
             );
             let existing: std::collections::HashSet<_> = prepared.items.iter().map(|item| item.name.as_str()).collect();
-            extra_electric.retain(|item| !existing.contains(item.name.as_str()) && !(prepared.input.recipe_switching_normal_only && report_counts.takes_turns(item)));
+            extra_electric.retain(|item| {
+                !existing.contains(item.name.as_str())
+                    && !(prepared.input.recipe_switching_normal_only && report_counts.takes_turns(item))
+                    && !prepared.input.recipe_switching_normal_recipes.iter().any(|name| name == crate::models::base_item_name(&item.name))
+            });
             extra_electric.extend(prepared.items.iter().cloned());
             if let Some(candidate) = crate::exact::prefer_electric_staffing(
                 &exact, &extra_electric, &currency, &report_counts, &prepared.module_levels, level_up,
@@ -2648,6 +2660,7 @@ impl PreparedInput {
         facility_counts.restrict_to_checked_recipes(input.always_running && input.restrict_to_checked_recipes);
         facility_counts.set_recipe_switching_relaxation(input.recipe_switching_relaxation);
         facility_counts.set_recipe_switching_facilities(input.recipe_switching_facilities.clone());
+        facility_counts.set_recipe_switching_max_electric_one(input.recipe_switching_max_electric_one.clone());
         facility_counts.set_relax_pair_coverage(input.relax_pair_coverage);
         facility_counts.set_relax_work_posts(input.relax_work_posts);
         facility_counts.set_compact_dispatch(input.compact_dispatch);
@@ -2835,6 +2848,12 @@ impl PreparedInput {
         }
         if input.recipe_switching_normal_only && input.recipe_switching_relaxation {
             items.retain(|item| !facility_counts.takes_turns(item) || crate::power::electric_level(&item.name).is_none());
+        }
+        if !input.recipe_switching_normal_recipes.is_empty() {
+            items.retain(|item| {
+                crate::power::electric_level(&item.name).is_none()
+                    || !input.recipe_switching_normal_recipes.iter().any(|name| name == crate::models::base_item_name(&item.name))
+            });
         }
         if let Some(allowed_variants) = &input.include_variants {
             let allowed_set: std::collections::HashSet<&str> = allowed_variants

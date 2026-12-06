@@ -1374,6 +1374,7 @@ pub struct FacilityCounts {
     restrict_to_checked_recipes: bool,
     recipe_site_limits: std::collections::HashMap<String,u32>,
     recipe_switching_facilities: Vec<String>,
+    recipe_switching_max_electric_one: std::collections::HashSet<String>,
     relax_pair_coverage: bool,
     relax_work_posts: bool,
     compact_dispatch: bool,
@@ -1430,6 +1431,7 @@ impl Default for FacilityCounts {
             restrict_to_checked_recipes: false,
             recipe_site_limits: Default::default(),
             recipe_switching_facilities: Vec::new(),
+            recipe_switching_max_electric_one: std::collections::HashSet::new(),
             relax_pair_coverage: false,
             relax_work_posts: false,
             compact_dispatch: false,
@@ -1459,6 +1461,10 @@ impl FacilityCounts {
 
     pub fn set_recipe_switching_facilities(&mut self, facilities: Vec<String>) {
         self.recipe_switching_facilities = facilities;
+    }
+
+    pub fn set_recipe_switching_max_electric_one(&mut self, recipes: Vec<String>) {
+        self.recipe_switching_max_electric_one = recipes.into_iter().collect();
     }
 
     pub fn set_relax_pair_coverage(&mut self, enabled: bool) {
@@ -1525,6 +1531,9 @@ impl FacilityCounts {
                 if watts > 0.0 && power.grid.watts > 0 {
                     cap = cap.min(((power.grid.watts as f64 + 1e-6) / watts).floor() as u32);
                 }
+            }
+            if self.recipe_switching_max_electric_one.contains(base_item_name(&recipe.name)) {
+                cap = cap.min(1);
             }
         }
         if let (Some(member), Some(crew)) = (recipe.crew, self.crew()) {
