@@ -1664,8 +1664,11 @@ function opportunityIndividualLoads(plan, input) {
     for (const [index, ability, level, count, family] of plan.assumed_aniimo || []) {
         members[index] = { count, abilities: { [ability]: level }, family };
     }
-    const dedicated = new Map(plan.dedicated_delivery || []);
-    const regular = members.map((_, index) => (assignments.get(index) || 0) - Math.ceil((dedicated.get(index) || 0) - 1e-6));
+    const dedicated = new Map((plan.dedicated_delivery || []).map(([m, share, count]) => [
+        m,
+        share > 1e-6 ? Math.max(1, count || 0, Math.ceil(share - 1e-6)) : 0,
+    ]));
+    const regular = members.map((_, index) => (assignments.get(index) || 0) - (dedicated.get(index) || 0));
     const walking = members.map(() => 0);
     for (const [member, share] of [...(plan.movement_staffing || []), ...(plan.layout_walking || [])]) {
         if (members[member]) walking[member] += share;
@@ -3282,11 +3285,36 @@ function renderHomelandLayout(plan, keepLayout = false) {
                     const lv = m?.abilities?.[p.ability] || 0;
                     return lv >= p.level && (!p.family || m.family === p.family) && p.maxLv > lv;
                 });
+                const CROP_ABILITY_BY_JOB = {
+                    Reclaiming: 'Earth', Sowing: 'Grass', Watering: 'Water',
+                    Collecting: 'Grass', Reaping: 'Grass', Logging: 'Grass',
+                };
+                const activeCropAbilities = new Set();
+                for (const [ab, , , share] of plan.crop_assignments || []) {
+                    if (share > 1e-9 && ab) activeCropAbilities.add(ab);
+                }
+                for (const r of plan.roster_routes || []) {
+                    if (r.facility !== 'Farmland' && r.facility !== 'Woodland') continue;
+                    for (const [jName, w] of r.jobs || []) {
+                        if (w > 1e-9 && CROP_ABILITY_BY_JOB[jName]) activeCropAbilities.add(CROP_ABILITY_BY_JOB[jName]);
+                    }
+                }
+                const activeMobileAbilities = new Set(activeCropAbilities);
+                for (const p of activeOpenProcs) activeMobileAbilities.add(p.ability);
+                for (const step of plan.coin_items || []) {
+                    if (step.status !== 'producing' || step.electric_level != null || RESIDENT_FACILITIES.has(step.facility)) continue;
+                    if (!((step.busy_units ?? step.facility_count) > 1e-6)) continue;
+                    const rec = recipeIndex.find(x => x.facility === step.facility && x.name === step.item_name);
+                    if (rec?.aniimo?.[0]) activeMobileAbilities.add(rec.aniimo[0]);
+                }
+                const dedicatedCopiesOf = (share, count = 0) => (
+                    share > 1e-6 ? Math.max(1, count || 0, Math.ceil(share - 1e-6)) : 0
+                );
                 const computeDeliveryStats = (mRes, dedicatedList = []) => {
                     const gSet = new Set((plan.roster_routes || []).filter(r => r.facility === 'Farmland' || r.facility === 'Woodland').map(r => r.member));
                     const wMap = new Map(mRes.walking || []);
                     const dedSet = new Set(dedicatedList.map(([id]) => id));
-                    let realDedicated = dedicatedList.reduce((s, [, share]) => s + Math.max(1, Math.ceil(share - 1e-6)), 0);
+                    let realDedicated = dedicatedList.reduce((s, [, share, cnt]) => s + dedicatedCopiesOf(share, cnt), 0);
                     let pureDedicated = realDedicated;
                     let totalHaul = dedicatedList.reduce((s, [, share]) => s + share, 0);
                     let excess = 0;
@@ -3317,38 +3345,47 @@ function renderHomelandLayout(plan, keepLayout = false) {
                 const countCurrentTeam = (mRes, dedicatedList = []) => {
                     const wMap = new Map(mRes.walking || []);
                     const dMap = new Map(mRes.delivery || []);
-                    const dedMap = new Map(dedicatedList);
+                    const dedMap = new Map(dedicatedList.map(([id, share, cnt]) => [id, dedicatedCopiesOf(share, cnt)]));
                     return mRes.context.members.reduce((sum, m, i) => {
                         const extraDeliv = dedMap.has(i) ? 0 : (dMap.get(i) || 0);
                         const load = (busy[i] || 0) + (wMap.get(i) || 0) + extraDeliv;
                         const baseCnt = Math.min(m?.count ?? 0, Math.max(permanent[i] || 0, Math.ceil(load - 1e-6)));
-                        const dedCnt = dedMap.has(i) ? Math.max(1, Math.ceil(dedMap.get(i) - 1e-6)) : 0;
+                        const dedCnt = dedMap.get(i) || 0;
                         return sum + Math.min(m?.count ?? (baseCnt + dedCnt), baseCnt + dedCnt);
                     }, 0);
                 };
-                let dedicatedDelivery = [];
-                let delivStats = computeDeliveryStats(measured);
-                const initialDelivPeaks = evaluateDeliveryPeaks({
-                    layout, hauling: haulingWork, recipes: recipeIndex,
-                    dedicatedCouriers: Math.max(1, Math.round(delivStats.realDedicated)),
-                    totalTeam: countCurrentTeam(measured), limit,
-                });
-                const unassignedHaul = (plan.coin_items || []).some(step => step.status === 'producing' && step.cycle_time > 0
+                const hasUnassignedHaul = (pol) => (plan.coin_items || []).some(step => step.status === 'producing' && step.cycle_time > 0
                     && (step.busy_units ?? step.facility_count) > 0
-                    && !policy[`${step.facility}|${step.item_name}|Hauling`]?.length);
-                // Promote an idle owned Hauling >= 3 copy (within RV cap) whenever deliveries overflow,
-                // peak waits exceed target, a hybrid workshop/crop courier is near saturation (>85%),
-                // or all hauling (>=20%) is piggybacking with zero dedicated couriers.
-                const needCourier = Boolean(
-                    delivStats.excess > 1e-6
-                    || unassignedHaul
-                    || (initialDelivPeaks && !initialDelivPeaks.targetMet && initialDelivPeaks.additions > 0)
-                    || delivStats.saturatedHybrid
-                    || (delivStats.pureDedicated < 0.85 && delivStats.totalHaul >= 0.20),
-                );
-                if (needCourier && !lastPlanInput?.fixed_homeland && countCurrentTeam(measured) < limit) {
+                    && !pol[`${step.facility}|${step.item_name}|Hauling`]?.length);
+                let dedicatedDelivery = [];
+                const promotedOwned = new Map();
+                const promotedBase = new Map();
+                let reserveId = null;
+                let reserveCount = 0;
+                const evalDeliveryState = () => {
+                    const stats = computeDeliveryStats(measured, dedicatedDelivery);
+                    const peaks = evaluateDeliveryPeaks({
+                        layout, hauling: haulingWork, recipes: recipeIndex,
+                        dedicatedCouriers: Math.floor(stats.realDedicated + 0.15),
+                        totalTeam: countCurrentTeam(measured, dedicatedDelivery), limit,
+                    });
+                    const unassigned = hasUnassignedHaul(policy);
+                    const needMore = Boolean(
+                        stats.excess > 1e-6
+                        || unassigned
+                        || (peaks && !peaks.targetMet && peaks.additions > 0)
+                        || stats.saturatedHybrid
+                        || (stats.pureDedicated < 0.85 && stats.totalHaul >= 0.20),
+                    );
+                    return { stats, peaks, unassigned, needMore };
+                };
+                let delivState = evalDeliveryState();
+                let delivStats = delivState.stats;
+                // Iteratively promote clean idle owned Hauling >= 3 copies (avoiding crop-overlapping
+                // workers so they stay available for crop bursts) or spawn clean Hauling:3 reserves
+                // until overflow, saturation, and delivery peak waits are met within the RV limit.
+                for (let iter = 0; iter < 6 && delivState.needMore && !lastPlanInput?.fixed_homeland && countCurrentTeam(measured, dedicatedDelivery) < limit; iter++) {
                     const wMap = new Map(measured.walking || []);
-                    const dMap = new Map(measured.delivery || []);
                     const courierCands = [];
                     for (let u = 0; u < roster.length; u++) {
                         const m = members[u];
@@ -3357,61 +3394,65 @@ function renderHomelandLayout(plan, keepLayout = false) {
                         if (slowsActiveOpenProc(m)) continue;
                         const ownedCount = roster[u]?.count || 0;
                         const baseLoad = (busy[u] || 0) + (wMap.get(u) || 0);
-                        const baseAssigned = Math.max(permanent[u] || 0, Math.ceil(baseLoad - 1e-6));
-                        if (baseAssigned < ownedCount) {
-                            courierCands.push({ u, hLv, baseAssigned, ownedCount, curLoad: baseLoad + (dMap.get(u) || 0) });
-                        }
+                        const baseAssigned = promotedBase.has(u)
+                            ? promotedBase.get(u)
+                            : Math.max(permanent[u] || 0, Math.ceil(baseLoad - 1e-6));
+                        const alreadyPromoted = promotedOwned.get(u) || 0;
+                        if (baseAssigned + alreadyPromoted >= ownedCount) continue;
+                        const abs = Object.keys(m.abilities || {}).filter(ab => ab !== 'Hauling' && (m.abilities[ab] || 0) > 0);
+                        if (abs.some(ab => activeCropAbilities.has(ab))) continue;
+                        const distractions = abs.filter(ab => activeMobileAbilities.has(ab)).length;
+                        courierCands.push({ u, hLv, baseAssigned, alreadyPromoted, ownedCount, distractions });
                     }
-                    courierCands.sort((a, b) => b.hLv - a.hLv || a.baseAssigned - b.baseAssigned || a.u - b.u);
+                    courierCands.sort((a, b) => a.distractions - b.distractions || b.hLv - a.hLv || a.baseAssigned - b.baseAssigned || a.u - b.u);
                     if (courierCands.length) {
                         const chosen = courierCands[0];
-                        const deliveryCopies = [];
-                        deliveryCopies[chosen.u] = chosen.baseAssigned + 1;
-                        const promoMembers = measured.context.members.map((m, i) => (
-                            i === chosen.u ? { ...m, count: chosen.ownedCount, assumed: false } : m
-                        ));
-                        const promoContext = { ...measured.context, members: promoMembers };
-                        const rePolicy = buildReactiveDispatch({ ...promoContext, previous: null, deliveryCopies });
-                        const reWork = measuredDispatchWork(plan, rePolicy, recipeIndex);
-                        measured = { context: promoContext, policy: rePolicy, ...reWork };
-                        policy = rePolicy;
-                        const promotedShare = measured.delivery.find(([id]) => id === chosen.u)?.[1] || 0;
-                        if (promotedShare > 1e-6) {
-                            const maxDedicated = Math.max(1, chosen.ownedCount - chosen.baseAssigned);
-                            dedicatedDelivery.push([chosen.u, Math.min(promotedShare, maxDedicated)]);
-                        }
-                    } else if (delivStats.excess > 1e-6 || unassignedHaul
-                        || (initialDelivPeaks && !initialDelivPeaks.targetMet && initialDelivPeaks.additions > 0)) {
-                        // Spawn a clean trailing Hauling:3 reserve (never hijacking a Mine/Well template).
-                        const reserveId = measured.context.members.length;
-                        const neededReserves = Math.min(
-                            limit - countCurrentTeam(measured),
-                            Math.max(1, Math.ceil(delivStats.excess - 1e-7), initialDelivPeaks?.additions || 0),
-                        );
-                        if (neededReserves > 0) {
-                            const resMembers = [...measured.context.members, {
-                                count: neededReserves, abilities: { Hauling: 3 }, personalities: [], assumed: true,
-                            }];
-                            const resContext = {
-                                ...measured.context,
-                                members: resMembers,
-                                busy: [...measured.context.busy, 0],
-                                permanent: [...measured.context.permanent, 0],
-                            };
-                            const deliveryCopies = [];
-                            deliveryCopies[reserveId] = neededReserves;
-                            const rePolicy = buildReactiveDispatch({ ...resContext, previous: null, deliveryCopies });
-                            const reWork = measuredDispatchWork(plan, rePolicy, recipeIndex);
-                            measured = { context: resContext, policy: rePolicy, ...reWork };
-                            policy = rePolicy;
-                        }
+                        if (!promotedBase.has(chosen.u)) promotedBase.set(chosen.u, chosen.baseAssigned);
+                        promotedOwned.set(chosen.u, chosen.alreadyPromoted + 1);
+                    } else {
+                        if (reserveId == null) reserveId = members.length;
+                        reserveCount++;
                     }
+                    const nextMembers = members.map((m, i) => {
+                        if (!promotedOwned.has(i)) return m;
+                        const cap = Math.min(roster[i]?.count || 0, (promotedBase.get(i) || 0) + promotedOwned.get(i));
+                        return { ...m, count: cap, assumed: false };
+                    });
+                    const nextBusy = [...busy];
+                    const nextPerm = [...permanent];
+                    const deliveryCopies = [];
+                    for (const [u, added] of promotedOwned) {
+                        deliveryCopies[u] = (promotedBase.get(u) || 0) + added;
+                    }
+                    if (reserveId != null && reserveCount > 0) {
+                        nextMembers.push({ count: reserveCount, abilities: { Hauling: 3 }, personalities: [], assumed: true });
+                        nextBusy.push(0);
+                        nextPerm.push(0);
+                        deliveryCopies[reserveId] = reserveCount;
+                    }
+                    const nextContext = { ...context, members: nextMembers, busy: nextBusy, permanent: nextPerm };
+                    const rePolicy = buildReactiveDispatch({ ...nextContext, previous: null, deliveryCopies });
+                    const reWork = measuredDispatchWork(plan, rePolicy, recipeIndex);
+                    measured = { context: nextContext, policy: rePolicy, ...reWork };
+                    policy = rePolicy;
+                    const nextDedicated = [];
+                    for (const [u, added] of promotedOwned) {
+                        const share = measured.delivery.find(([id]) => id === u)?.[1] || 0;
+                        if (share > 1e-6) nextDedicated.push([u, share, added]);
+                    }
+                    if (reserveId != null && reserveCount > 0) {
+                        const share = measured.delivery.find(([id]) => id === reserveId)?.[1] || 0;
+                        if (share > 1e-6) nextDedicated.push([reserveId, share, reserveCount]);
+                    }
+                    dedicatedDelivery = nextDedicated;
+                    delivState = evalDeliveryState();
+                    delivStats = delivState.stats;
                 }
-                const dedicatedMap = new Map(dedicatedDelivery);
+                const dedicatedMap = new Map(dedicatedDelivery.map(([id, share, cnt]) => [id, dedicatedCopiesOf(share, cnt)]));
                 const finalDeliveryAssignments = measured.delivery.filter(([id]) => !dedicatedMap.has(id));
-                const dedicatedSlotsUsed = dedicatedDelivery.reduce((s, [, share]) => s + Math.max(1, Math.ceil(share - 1e-6)), 0);
+                const dedicatedSlotsUsed = [...dedicatedMap.values()].reduce((s, n) => s + n, 0);
                 const cropMembers = measured.context.members.map((m, i) => {
-                    const dedCnt = dedicatedMap.has(i) ? Math.max(1, Math.ceil(dedicatedMap.get(i) - 1e-6)) : 0;
+                    const dedCnt = dedicatedMap.get(i) || 0;
                     if (i < roster.length) return { ...m, count: Math.max(0, (roster[i].count || 0) - dedCnt), assumed: false };
                     return m;
                 });
@@ -3557,15 +3598,15 @@ function renderHomelandLayout(plan, keepLayout = false) {
                 const activeTotal = (plan.crop_peaks?.counts?.reduce((s, n) => s + n, 0) ?? 0) + dedicatedSlotsUsed;
                 plan.delivery_peaks = evaluateDeliveryPeaks({
                     layout, hauling: haulingWork, recipes: recipeIndex,
-                    dedicatedCouriers: Math.max(1, Math.round(delivStats.realDedicated)),
+                    dedicatedCouriers: Math.floor(delivStats.realDedicated + 0.15),
                     totalTeam: activeTotal, limit,
                 });
                 if (measured.context.members.length > members.length) {
                     for (let i = members.length; i < measured.context.members.length; i++) {
                         const extra = measured.context.members[i];
-                        const load = finalDeliveryAssignments.find(([id]) => id === i)?.[1] || 0;
+                        const load = measured.delivery.find(([id]) => id === i)?.[1] || 0;
                         if (load > 1e-6) {
-                            const cnt = Math.max(1, Math.ceil(load - 1e-6));
+                            const cnt = Math.max(1, dedicatedMap.get(i) || 0, extra.count || 0, Math.ceil(load - 1e-6));
                             plan.assumed_aniimo.push([i, 'Hauling', extra.abilities?.Hauling || 3, cnt, null]);
                         }
                     }
@@ -4832,7 +4873,7 @@ function measureRosterRoutes(layout,plan,previous,{skipPeaks=false}={}) {
         const activeTotal = plan.crop_peaks?.counts?.reduce((s, n) => s + n, 0) ?? 0;
         plan.delivery_peaks = evaluateDeliveryPeaks({
             layout, hauling: haulingWork, recipes: recipeIndex,
-            dedicatedCouriers: Math.max(1, Math.round(dedicatedCouriers)),
+            dedicatedCouriers: Math.floor(dedicatedCouriers + 0.15),
             totalTeam: activeTotal, limit,
         });
     }
@@ -5912,18 +5953,25 @@ function rosterCopyShifts(plan, members, assigned, walking) {
     for (const [member, share] of plan.job_switching || []) routes[member]?.push({
         spread: true, jobs: [[translate(TASK_SWITCHING), share]],
     });
-    const dedicated = new Map(plan.dedicated_delivery || []);
+    const dedicated = new Map((plan.dedicated_delivery || []).map(([m, share, count]) => [
+        m,
+        { hours: share, count: share > 1e-6 ? Math.max(1, count || 0, Math.ceil(share - 1e-6)) : 0 },
+    ]));
     return members.map((_, member) => {
         let shifts = scheduleRosterCopies(assigned[member], fixed[member], posts[member], routes[member]);
-        const hours = dedicated.get(member) || 0;
-        if (hours > 1e-6) shifts.push(...scheduleRosterCopies(Math.ceil(hours - 1e-6), [], [],
-            [{ jobs: [[translate('Hauling to Storage Units'), hours]] }]));
+        const ded = dedicated.get(member);
+        if (ded && ded.count > 0) {
+            const perCopy = ded.hours / ded.count;
+            for (let k = 0; k < ded.count; k++) {
+                shifts.push({ busy: perCopy, tasks: new Map([[deliveryLabel, perCopy]]) });
+            }
+        }
         if(plan.recipe_schedule){
             const profiles=scheduleProfiles(plan),labels=new Map(),totals=new Map();
             for(const [key,value] of profiles){const [facility,item]=key.split('|'),label=`${translate(facility)} (${prettyItem(item)})`;labels.set(label,value);labels.set(`${walkingLabel} → ${label}`,value);}
             labels.set(translate('Hauling to Storage Units'),plan.recipe_schedule.haulingProfiles?.[member]);
             for(const shift of shifts)for(const [label,busy] of shift.tasks)totals.set(label,(totals.get(label)||0)+busy);
-            shifts = splitPhaseTasks([...totals].map(([label,busy])=>({label,busy,crop:cropLabels.has(label),delivery:label===deliveryLabel,profile:labels.get(label),fixed:fixed[member].some(([name])=>name===label)})),plan.recipe_schedule.phases.map(p=>p.duration),assigned[member]);
+            shifts = splitPhaseTasks([...totals].map(([label,busy])=>({label,busy,crop:cropLabels.has(label),delivery:label===deliveryLabel,profile:labels.get(label),fixed:fixed[member].some(([name])=>name===label)})),plan.recipe_schedule.phases.map(p=>p.duration),assigned[member] + (ded?.count || 0));
         }
         return shifts.map(shift => ({ ...shift, allocations: [...shift.tasks].map(([label, busy]) =>
             ({ facility: facilityByTask.get(label), busy })) }));
@@ -5939,8 +5987,8 @@ function renderRosterSummary(plan) {
     for (const [member, share] of plan.job_switching || []) busy[member] += share;
     const have = roster.reduce((sum, a) => sum + a.count, 0);
     const dedicatedCounts = new Map();
-    for (const [member, share] of plan.dedicated_delivery || []) {
-        if (share > 1e-6) dedicatedCounts.set(member, (dedicatedCounts.get(member) || 0) + Math.max(1, Math.ceil(share - 1e-6)));
+    for (const [member, share, count] of plan.dedicated_delivery || []) {
+        if (share > 1e-6) dedicatedCounts.set(member, (dedicatedCounts.get(member) || 0) + Math.max(1, count || 0, Math.ceil(share - 1e-6)));
     }
     const regular = busy.map((load, member) => {
         const demand=Math.max(0,load,anchored[member],plan.crop_peaks?.counts?.[member]||0,
@@ -5950,9 +5998,9 @@ function renderRosterSummary(plan) {
         return Math.min(cap,Math.max(0,Math.ceil(demand-1e-6)));
     });
     const assigned = [...regular];
-    for (const [member, share] of plan.dedicated_delivery || []) {
+    for (const [member, share, count] of plan.dedicated_delivery || []) {
         busy[member] += share;
-        assigned[member] += Math.ceil(share - 1e-6);
+        if (share > 1e-6) assigned[member] += Math.max(1, count || 0, Math.ceil(share - 1e-6));
     }
     const workload = share => {
         const percent = share * 100;

@@ -75,20 +75,29 @@ export const isLegendaryEntry = entry => Boolean(
 );
 const rareRank = entry => isPrismanaEntry(entry) ? 2 : isLegendaryEntry(entry) ? 1 : 0;
 
+const HAULING_SIDE_RISK = Object.freeze({
+    Ice: 0, Light: 0, Lightning: 1,
+    Wind: 2, Fire: 2, Artisanship: 2, Perfumery: 2, Leisure: 2,
+    Dark: 3, Water: 3, Earth: 3, Grass: 3,
+});
+
 export function pickCatalogEntry(entries, ability, level, family = null) {
     let best = null, bestScore = null;
     for (const entry of entries) {
         if (family && entry.family !== family) continue;
         const lv = entry.abilities?.[ability] ?? 0;
         if (lv < level) continue;
+        const otherKeys = Object.keys(entry.abilities || {}).filter(k => k !== ability);
+        const haulingRisk = ability === 'Hauling'
+            ? otherKeys.reduce((max, k) => Math.max(max, HAULING_SIDE_RISK[k] ?? 2), 0)
+            : 0;
         const score = [
             rareRank(entry),
             lv - level,
-            Object.keys(entry.abilities || {}).length,
+            haulingRisk,
+            otherKeys.length,
         ];
-        if (!bestScore || score[0] < bestScore[0]
-            || (score[0] === bestScore[0] && (score[1] < bestScore[1]
-                || (score[1] === bestScore[1] && score[2] < bestScore[2])))) {
+        if (!bestScore || score.some((v, idx) => v !== bestScore[idx] && v < bestScore[idx] && score.slice(0, idx).every((p, j) => p === bestScore[j]))) {
             best = entry;
             bestScore = score;
         }

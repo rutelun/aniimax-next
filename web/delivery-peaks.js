@@ -4,7 +4,7 @@ import { bufferedBatches, facilityStockLimit } from './hauling.js';
 
 const EPS = 1e-8;
 export const DELIVERY_MAX_UTILIZATION = 0.65;
-export const DELIVERY_MAX_PEAK_SECONDS = 45;
+export const DELIVERY_MAX_PEAK_SECONDS = 38;
 export const DELIVERY_BUFFER_FRACTION = 0.5;
 
 // Exact Erlang-C delay probability P(wait > 0) for c parallel servers and offered load a = c * rho.
@@ -30,6 +30,14 @@ export function erlangC(c, a) {
 export function tightestOutputBuffer(layout, recipes = []) {
     const stores = layout?.storages || [];
     const recipeByName = new Map(recipes.map(r => [r.name, r]));
+    const cropPlotCounts = new Map();
+    for (const piece of layout?.pieces || []) {
+        for (const site of piece.members || []) {
+            if ((site.facility !== 'Farmland' && site.facility !== 'Woodland') || !(site.weight > EPS)) continue;
+            const key = `${site.facility}|${site.crop || site.jobs?.[0]?.item || ''}`;
+            cropPlotCounts.set(key, (cropPlotCounts.get(key) || 0) + 1);
+        }
+    }
     let minBufferSeconds = Infinity;
     let tightestFacility = null;
     let tripSum = 0;
@@ -45,7 +53,16 @@ export function tightestOutputBuffer(layout, recipes = []) {
                 ? site.batchWeight
                 : (site.jobs?.reduce((s, j) => s + Math.max(0, (j.rate || 0) * 3600), 0) || tripsPerHr);
             const tripsPerBatch = batchesPerHr > EPS ? tripsPerHr / batchesPerHr : 1;
-            const burstSize = tripsPerBatch > 1 + 1e-6 ? Math.ceil(tripsPerBatch - 1e-6) : 1;
+            let burstSize = tripsPerBatch > 1 + 1e-6 ? Math.ceil(tripsPerBatch - 1e-6) : 1;
+            if (site.facility === 'Farmland' || site.facility === 'Woodland') {
+                const key = `${site.facility}|${site.crop || site.jobs?.[0]?.item || ''}`;
+                const sameCropPlots = cropPlotCounts.get(key) || 1;
+                if (sameCropPlots > 1) {
+                    // Identical crop plots ripen and get harvested in correlated waves rather than
+                    // independent Poisson singletons, creating bursty pickup demand on couriers.
+                    burstSize = Math.max(burstSize, Math.min(8, Math.sqrt(sameCropPlots)));
+                }
+            }
             tripSum += tripsPerHr;
             batchWeighted += tripsPerHr * burstSize;
             if (stores.length) {
@@ -133,7 +150,7 @@ export function evaluateDeliveryPeaks({ layout, hauling, recipes = [], dedicated
         ? Math.min(DELIVERY_MAX_PEAK_SECONDS, minBufferSeconds * DELIVERY_BUFFER_FRACTION)
         : DELIVERY_MAX_PEAK_SECONDS;
     const meets = stats => stats.utilization <= DELIVERY_MAX_UTILIZATION + 1e-6 && stats.peakWait <= targetPeakSeconds + 1e-6;
-    const baseCouriers = Math.max(1, Math.round(dedicatedCouriers));
+    const baseCouriers = Math.max(0, Math.round(Number.isFinite(dedicatedCouriers) ? dedicatedCouriers : 1));
     const before = deliveryQueueStats({ haulingBusy, tripsPerSecond, couriers: baseCouriers, batchFactor, serviceCv2 });
     const maxExtra = Number.isFinite(limit) ? Math.max(0, Math.min(4, limit - totalTeam)) : 4;
     let recommended = baseCouriers;

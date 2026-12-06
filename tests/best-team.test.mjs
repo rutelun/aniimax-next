@@ -409,3 +409,12 @@ test('shiftImportantTraits skips slack Mine/Well and avoids opposing traits on a
     assert.deepEqual(traits[1], ['Playful'], 'bottlenecked Mine (98% load) needs Playful');
     assert.deepEqual(traits[2], ['Practical'], 'opposing Practical/Nimble picks only tighter bottleneck Chimney Kiln');
 });
+
+test('pickCatalogEntry prefers distraction-free secondary abilities for Hauling reserves', () => {
+    const haul3 = pickCatalogEntry(catalog.entries, 'Hauling', 3);
+    assert.ok(haul3);
+    assert.equal(haul3.abilities.Hauling, 3);
+    assert.equal(isPrismanaEntry(haul3), false);
+    assert.ok(!haul3.abilities.Earth && !haul3.abilities.Grass && !haul3.abilities.Water,
+        `expected clean non-crop courier, got ${haul3.id} (${JSON.stringify(haul3.abilities)})`);
+});

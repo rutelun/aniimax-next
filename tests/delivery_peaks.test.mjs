@@ -103,3 +103,37 @@ test('addDeliveryHelpers adds Delivery support and lowers grower hauling share w
     const totalHaul = team.shifts.reduce((s, sh) => s + (sh.tasks.get('Hauling to Storage Units') || 0), 0);
     assert.ok(Math.abs(totalHaul - 0.70) < 1e-6, `expected conserved hauling 0.70, got ${totalHaul}`);
 });
+
+test('evaluateDeliveryPeaks respects dedicatedCouriers=0 and correlated multi-plot crop waves', () => {
+    const pieces = [{
+        members: [
+            { facility: 'Woodworking Bench', crop: 'rough_lumber', x: 12, y: 10, w: 2, h: 2, stockLimit: 40, weight: 160, batchWeight: 160, jobs: [{ item: 'rough_lumber', rate: 160 / 3600 }] },
+            ...Array.from({ length: 36 }, (_, i) => ({
+                facility: 'Farmland', crop: 'quick_agave', x: (i % 6) * 2, y: Math.floor(i / 6) * 2, w: 2, h: 2, weight: 2, batchWeight: 2,
+            })),
+        ],
+    }];
+    const layout = { storages: [{ x: 10, y: 10, w: 2, h: 2 }], pieces };
+    const recipes = [{ name: 'rough_lumber', facility: 'Woodworking Bench', yieldAmount: 4 }];
+    const info = tightestOutputBuffer(layout, recipes);
+    assert.ok(info.batchFactor > 1.8, `expected multi-plot crop wave batchFactor > 1.8, got ${info.batchFactor}`);
+
+    // Zero dedicated couriers must report targetMet=false and climb directly to the required count (2).
+    const zero = evaluateDeliveryPeaks({
+        layout, hauling: { busy: 0.385, trips: 230 / 3600 }, recipes, dedicatedCouriers: 0, totalTeam: 25, limit: 46,
+    });
+    assert.equal(zero.baseCouriers, 0);
+    assert.equal(zero.targetMet, false);
+    assert.equal(zero.couriers, 2);
+    assert.equal(zero.additions, 2);
+    assert.equal(zero.recommendedTargetMet, true);
+
+    // One dedicated courier is still insufficient under the 36-plot wave at 38.5% load; 2 couriers pass.
+    const one = evaluateDeliveryPeaks({
+        layout, hauling: { busy: 0.385, trips: 230 / 3600 }, recipes, dedicatedCouriers: 1, totalTeam: 25, limit: 46,
+    });
+    assert.equal(one.targetMet, false);
+    assert.equal(one.additions, 1);
+    assert.equal(one.couriers, 2);
+    assert.equal(one.recommendedTargetMet, true);
+});
