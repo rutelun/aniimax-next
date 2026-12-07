@@ -5971,7 +5971,10 @@ dialog.backpack-modal::backdrop { background: rgba(0,0,0,0.6); }
 
 .ux-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; cursor: pointer; }
 .ux-switch-subrow { margin-top: 0.55rem; padding-top: 0.55rem; padding-left: 0.75rem; border-top: 1px dashed color-mix(in srgb, var(--border) 60%, transparent); }
-.ms-phase-switcher { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; padding: 0.2rem; margin-bottom: 0.55rem; border-radius: 10px; background: color-mix(in srgb, var(--surface-2, var(--bg-soft, #1a1f2e)) 85%, transparent); border: 1px solid var(--border); }
+.ms-phase-bar { margin-top: 0.55rem; display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; }
+.ms-phase-bar[hidden] { display: none; }
+.ms-phase-switcher { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; padding: 0.2rem; margin-bottom: 0; border-radius: 10px; background: color-mix(in srgb, var(--surface-2, var(--bg-soft, #1a1f2e)) 85%, transparent); border: 1px solid var(--border); }
+.ms-phase-sep { font-size: 0.72rem; font-weight: 600; color: var(--text-muted); padding: 0 0.25rem; white-space: nowrap; }
 .ms-phase-btn { border: 0; background: transparent; color: var(--text-muted); font-size: 0.78rem; font-weight: 600; padding: 0.3rem 0.65rem; border-radius: 7px; cursor: pointer; transition: background 0.15s ease, color 0.15s ease; }
 .ms-phase-btn:hover { color: var(--text); }
 .ms-phase-btn[aria-pressed="true"] { background: var(--accent, #5b8cff); color: #fff; }
@@ -6749,17 +6752,55 @@ dialog#climate-guide-dialog.settings-dialog {
     font-variant-numeric: tabular-nums;
 }
 
-/* Production flow map: purple carry-out & stock rows */
+/* Production flow map: purple carry-out, cyan stock-only & switch styling */
 .product-flow-node.flow-carry-out,
 .flow-sale-key.flow-carry-out::before {
     border: 1px solid color-mix(in srgb, #a855f7 65%, var(--border));
     background: color-mix(in srgb, #a855f7 16%, var(--surface));
+}
+.product-flow-node.flow-stock-only,
+.flow-sale-key.flow-stock-only::before {
+    border: 1px solid color-mix(in srgb, #38bdf8 65%, var(--border));
+    background: color-mix(in srgb, #38bdf8 13%, var(--surface));
+}
+.flow-produced-stock {
+    color: #38bdf8;
+}
+.flow-stock-badge {
+    padding: 0.1rem 0.42rem;
+    border-radius: 999px;
+    font-size: 0.68rem;
+    font-weight: 600;
+    color: #38bdf8;
+    background: color-mix(in srgb, #38bdf8 16%, transparent);
+    border: 1px solid color-mix(in srgb, #38bdf8 40%, var(--border));
+}
+.flow-switch-in .flow-switch-time {
+    color: #38bdf8;
 }
 .flow-carry-out-row strong {
     color: #a855f7;
 }
 .flow-stock-row strong {
     color: #38bdf8;
+}
+.flow-switch-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.14rem 0.5rem;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    background: var(--surface);
+    border: 1px solid color-mix(in srgb, var(--success) 45%, var(--border));
+    font-variant-numeric: tabular-nums;
+}
+.flow-switch-pill.is-in {
+    border-color: color-mix(in srgb, #38bdf8 45%, var(--border));
+}
+.flow-switch-pill-fac {
+    color: var(--text-muted);
+    font-weight: 600;
 }
 
 /* Compact What to do cards */

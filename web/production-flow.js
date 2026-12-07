@@ -66,6 +66,141 @@ export function upgradeHorizon(plan, context) {
     return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
 }
 
+// Compute inter-phase inventory carry-in and carry-out for a multi-phase stage so
+// Production flow shows what Phase 1 stockpiles for Phase 2 and what Phase 2 draws.
+export function computePhaseCarry(stage, phaseIdx, recipeTerms, { initialCarry = null, stageCarry = null, rewards = null } = {}) {
+    const phases = Array.isArray(stage?.phases) ? stage.phases : [];
+    const phaseCount = phases.length;
+    if (phaseCount < 2 || !recipeTerms) return null;
+    const idx = Math.min(phaseCount - 1, Math.max(0, phaseIdx || 0));
+    const pDays = Array.isArray(stage.phaseDays) && stage.phaseDays.length === phaseCount
+        ? stage.phaseDays.map(d => (Number.isFinite(d) && d > 0 ? d : 0))
+        : phases.map(() => (Number.isFinite(stage.days) && stage.days > 0 ? stage.days / phaseCount : 30 / phaseCount));
+    const stageCarryMap = new Map();
+    for (const [id, qty] of (stageCarry || stage.carry || [])) {
+        if (id && id !== 'coins' && qty >= 1) stageCarryMap.set(id, Math.round(qty));
+    }
+    const inv = new Map();
+    if (initialCarry instanceof Map) {
+        for (const [id, qty] of initialCarry) {
+            if (id && id !== 'coins' && qty >= 0.5) inv.set(id, qty);
+        }
+    }
+    const deficits = [];
+    const surpluses = [];
+    for (let p = 0; p < phaseCount; p++) {
+        const durSec = pDays[p] * 86400;
+        const { nodes } = productionFlow(phases[p] || {}, recipeTerms);
+        const def = new Map();
+        const sur = new Map();
+        for (const [id, n] of nodes) {
+            const rewardRate = (rewards?.[id] || 0) / 86400;
+            const consumed = [...n.consumers].reduce((sum, cid) => sum + (nodes.get(cid)?.inputs.get(id) || 0), n.sold);
+            const net = (n.made + rewardRate - consumed) * durSec;
+            if (net > 0.5) sur.set(id, net);
+            else if (net < -0.5) def.set(id, -net);
+        }
+        deficits.push(def);
+        surpluses.push(sur);
+    }
+    const startInv = [];
+    const drawByPhase = [];
+    const endInv = [];
+    for (let p = 0; p < phaseCount; p++) {
+        const start = new Map(inv);
+        const draw = new Map();
+        const allItems = new Set([...inv.keys(), ...surpluses[p].keys(), ...deficits[p].keys()]);
+        for (const id of allItems) {
+            const have = inv.get(id) || 0;
+            const need = deficits[p].get(id) || 0;
+            const add = surpluses[p].get(id) || 0;
+            const used = Math.min(have, need);
+            if (used >= 0.5) draw.set(id, used);
+            const next = have + add - used;
+            if (next >= 0.5) inv.set(id, next);
+            else inv.delete(id);
+        }
+        startInv.push(start);
+        drawByPhase.push(draw);
+        endInv.push(new Map(inv));
+    }
+    const carryIn = new Map();
+    for (const [id, qty] of startInv[idx]) {
+        if (qty < 0.5) continue;
+        if ((drawByPhase[idx].get(id) || 0) >= 0.5 || (idx === 0 && initialCarry?.has(id))) {
+            carryIn.set(id, Math.round(qty));
+        }
+    }
+    const carryOut = new Map();
+    if (idx < phaseCount - 1) {
+        for (const [id, qty] of endInv[idx]) {
+            if (qty < 0.5) continue;
+            let futureNeed = stageCarryMap.get(id) || 0;
+            for (let q = idx + 1; q < phaseCount; q++) futureNeed += deficits[q].get(id) || 0;
+            const carried = Math.min(qty, futureNeed);
+            if (carried >= 0.5) carryOut.set(id, Math.round(carried));
+        }
+    } else {
+        for (const [id, qty] of stageCarryMap) carryOut.set(id, qty);
+    }
+    let phaseStartDays = 0;
+    for (let k = 0; k < idx; k++) phaseStartDays += pDays[k];
+    const phaseEndDays = idx === phaseCount - 1 && Number.isFinite(stage.days) && stage.days > 0
+        ? stage.days
+        : phaseStartDays + pDays[idx];
+    return {
+        carryIn,
+        carryOut,
+        phaseIdx: idx,
+        phaseCount,
+        phaseStartDays,
+        phaseEndDays,
+        phaseDays: pDays[idx],
+        stageSeconds: pDays[idx] > 0 ? pDays[idx] * 86400 : null,
+        isPhase: true,
+        hasPrevPhase: idx > 0,
+        hasNextPhase: idx < phaseCount - 1,
+    };
+}
+
+// Select and tag switches relevant to the active phase of a multi-phase stage.
+export function phaseFlowSwitches(stageSwitches, phaseIdx = 0, phaseCount = 1, phaseStartHours = null, phaseEndHours = null) {
+    if (!Array.isArray(stageSwitches)) return [];
+    const list = stageSwitches.filter(sw => sw && (sw.fromItem || sw.toItem));
+    const toSec = sw => Number.isFinite(sw.afterMinutes)
+        ? sw.afterMinutes * 60
+        : (Number.isFinite(sw.afterHours) ? sw.afterHours * 3600 : 0);
+    const out = [];
+    for (const sw of list) {
+        const start = toSec(sw);
+        let direction = 'intra';
+        let transitionIndex = Number.isInteger(sw.phaseIndex) ? sw.phaseIndex : null;
+        if (phaseCount >= 2) {
+            if (transitionIndex == null) {
+                const hrs = start / 3600;
+                if (Number.isFinite(phaseEndHours) && Math.abs(hrs - phaseEndHours) < 0.25) transitionIndex = phaseIdx + 1;
+                else if (Number.isFinite(phaseStartHours) && phaseIdx > 0 && Math.abs(hrs - phaseStartHours) < 0.25) transitionIndex = phaseIdx;
+            }
+            if (transitionIndex != null) {
+                if (transitionIndex === phaseIdx + 1) direction = 'out';
+                else if (transitionIndex === phaseIdx) direction = 'in';
+                else continue;
+            }
+        }
+        out.push({
+            site: { facility: sw.facility, id: `${sw.facility}:${sw.buildingNum || sw.count || 1}` },
+            start,
+            from: sw.fromItem ? [sw.fromItem] : [],
+            to: sw.toItem ? [sw.toItem] : [],
+            count: sw.count || 1,
+            buildingNum: sw.buildingNum ?? null,
+            direction,
+            phaseIndex: transitionIndex,
+        });
+    }
+    return out;
+}
+
 // Give skipped columns a temporary waypoint so even distant customers influence
 // the resource order. Compare sweeps by crossings, then by vertical travel.
 function orderChain(group, upgradeItems) {
@@ -551,8 +686,9 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
         }
     });
     widthObserver.observe(content);
-    let period = 'day', horizon = null, flow = null, requirements = [];
+    let period = 'day', horizon = null, hasRvUpgrade = false, flow = null, requirements = [];
     let rewards = {}, stock = new Map(), carryIn = new Map(), carryOut = new Map(), stageSeconds = null, getBuildings, buildings;
+    let phaseMeta = null;
     let switchesByItem = new Map();
     function text(tag, value, className) {
         const element = document.createElement(tag);
@@ -560,16 +696,25 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
         element.textContent = value;
         return element;
     }
+    const fmtDaysNum = v => (Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1));
     function render() {
         observer.disconnect();
         content.replaceChildren();
         for (const button of buttons) {
-            button.disabled = button.dataset.flowPeriod === 'rv' && horizon === null;
+            if (button.dataset.flowPeriod === 'rv') {
+                button.disabled = horizon === null;
+                button.textContent = phaseMeta?.isPhase
+                    ? translate('Phase total')
+                    : (!hasRvUpgrade && horizon !== null ? translate('Stage total') : translate('Until RV upgrade'));
+            }
             button.setAttribute('aria-pressed', String(button.dataset.flowPeriod === period));
         }
-        note.textContent = !flow ? 'Recipe data unavailable.' : !flow.nodes.size ? 'No production in this plan.'
-            : horizon === null ? 'Average plan rates. No reachable RV upgrade in this plan.'
-            : 'Average plan rates.';
+        const phasePrefix = phaseMeta?.isPhase
+            ? `${translate('Phase {n}').replace('{n}', String(phaseMeta.phaseIdx + 1))} (${translate('Day {from}–{to}').replace('{from}', fmtDaysNum(phaseMeta.phaseStartDays)).replace('{to}', fmtDaysNum(phaseMeta.phaseEndDays))}) · `
+            : '';
+        note.textContent = !flow ? translate('Recipe data unavailable.') : !flow.nodes.size ? translate('No production in this plan.')
+            : horizon === null ? phasePrefix + translate('Average plan rates. No reachable RV upgrade in this plan.')
+            : phasePrefix + translate('Average plan rates.');
         if (!flow?.nodes.size) return;
         if (period === 'rv') note.append(' ', text('span', formatDuration(horizon)));
         const seconds = {hour:3600, day:86400, rv:horizon}[period];
@@ -630,24 +775,44 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
             if (workers.length > 3) badge.append(text('small', '+' + (workers.length - 3)));
             return badge;
         }
-        function formatSwitchElapsed(seconds) {
-            const secs = Math.max(0, Number(seconds) || 0);
+        function formatSwitchTime(secsRaw, direction) {
+            const secs = Math.max(0, Number(secsRaw) || 0);
+            let span;
+            let isExactDays = false;
+            let d = 0;
             if (secs >= 86400) {
                 const totalHours = Math.max(1, Math.round(secs / 3600));
-                const d = Math.floor(totalHours / 24);
+                d = Math.floor(totalHours / 24);
                 const h = totalHours % 24;
-                return h > 0 ? `+${d}d ${h}h` : `+${d}d`;
+                isExactDays = h === 0;
+                span = h > 0 ? `${d}d ${h}h` : `${d}d`;
+            } else {
+                span = elapsed(secs).replace(/^\+/, '');
             }
-            return elapsed(secs);
+            const dayText = isExactDays ? translate('Day {d}').replace('{d}', String(d)) : span;
+            if (direction === 'in') return dayText;
+            if (direction === 'out') return `→ ${dayText}`;
+            return `+${span}`;
         }
-        function switchRow({site, start, from, to, count = 1, buildingNum = null}) {
-            const row = text('div', '', 'flow-switch');
+        function switchRow({site, start, from, to, count = 1, buildingNum = null, direction = 'intra', phaseIndex = null}) {
+            const row = text('div', '', 'flow-switch' + (direction === 'in' ? ' flow-switch-in' : direction === 'out' ? ' flow-switch-out' : ''));
             const slotSuffix = count > 1
                 ? ` ×${count}`
                 : (buildingNum != null ? ` #${buildingNum}` : (site.id?.includes(':') ? ` #${site.id.split(':').at(-1)}` : ''));
             const name = site.facility ? translate(site.facility) + slotSuffix : site.id;
+            const fromTxt = from.length ? from.map(id => itemName(id)).join(', ') : translate('Idle');
+            const toTxt = to.length ? to.map(id => itemName(id)).join(', ') : translate('Idle');
+            const timeLabel = formatSwitchTime(start, direction);
+            const phaseNote = phaseIndex != null
+                ? ` (${translate('Phase {n}').replace('{n}', String(phaseIndex))} → ${translate('Phase {n}').replace('{n}', String(phaseIndex + 1))})`
+                : '';
+            const detailPrefix = direction === 'in'
+                ? translate('Switched at') + ' ' + timeLabel + phaseNote
+                : translate('Switch at') + ' ' + timeLabel.replace(/^→\s*/, '') + phaseNote;
             row.tabIndex = 0;
             row.dataset.tip = name;
+            row.dataset.tipDetail = `${detailPrefix}: ${fromTxt} → ${toTxt}`;
+            row.setAttribute('aria-label', `${name} · ${row.dataset.tipDetail}`);
             const recipes = text('span', '', 'flow-switch-recipes');
             function appendRecipes(items) {
                 if (!items.length) recipes.append(text('span', translate('Idle')));
@@ -658,37 +823,62 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
             appendRecipes(to);
             if (count > 1) recipes.append(text('small', `×${count}`, 'flow-switch-count'));
             else if (buildingNum != null) recipes.append(text('small', `#${buildingNum}`, 'flow-switch-count'));
-            row.append(recipes, text('strong', formatSwitchElapsed(start), 'flow-switch-time'));
+            row.append(recipes, text('strong', timeLabel, 'flow-switch-time'));
             return row;
         }
-        const saleLabels = new Map([['flow-sale-only', 'All output sold'], ['flow-sale-partial', 'Part of output sold'], ['flow-carry-out', 'Carried to next stage']]);
+        const carryLegendLabel = phaseMeta?.hasNextPhase
+            ? translate('Carried to Phase {n}').replace('{n}', String(phaseMeta.phaseIdx + 2))
+            : translate('Carried to next stage');
+        const saleLabels = new Map([
+            ['flow-sale-only', translate('All output sold')],
+            ['flow-sale-partial', translate('Part of output sold')],
+            ['flow-carry-out', carryLegendLabel],
+            ['flow-stock-only', translate('From stock')],
+        ]);
+        const stockLabel = phaseMeta?.hasPrevPhase
+            ? translate('From Phase {n}').replace('{n}', String(phaseMeta.phaseIdx))
+            : translate('Stock');
+        const carryOutLabel = phaseMeta?.hasNextPhase
+            ? translate('Carry to Phase {n}').replace('{n}', String(phaseMeta.phaseIdx + 2))
+            : translate('Carry next');
         function product(n, isFinished = false) {
             const el = text('article', '', 'product-flow-node');
             const req = requirements.find(r => r.name === n.item);
             el.dataset.output = n.item;
             el.dataset.depth = n.depth;
+            const rewardRate = (rewards[n.item] || 0) / 86400;
+            const consumed = [...n.consumers].reduce((sum, id) => sum + flow.nodes.get(id).inputs.get(n.item), n.sold);
+            const draw = Math.max(0, consumed - n.made - rewardRate);
+            const availStock = Math.max(stock.get(n.item) || 0, carryIn.get(n.item) || 0);
+            const stockOnly = !(n.made > 0) && draw > 1e-8 && availStock > 0;
             const head = text('div', '', 'flow-node-head');
             const baseResource = !n.inputs.size;
             const crew = text('div', '', 'flow-facilities');
             const heading = text('h4', '');
-            const produced = text('strong', amount(n.made), 'flow-produced');
-            produced.setAttribute('aria-label', translate('Produced') + ' ' + produced.textContent);
+            const produced = text('strong', stockOnly ? amount(draw) : amount(n.made), stockOnly ? 'flow-produced flow-produced-stock' : 'flow-produced');
+            produced.setAttribute('aria-label', (stockOnly ? stockLabel : translate('Produced')) + ' ' + produced.textContent);
             heading.append(icon(n.item, itemName(n.item)), produced);
             head.append(heading);
-            for (const group of buildings?.get(n.item)?.values() || []) crew.append(facilityBadge(group, baseResource));
+            if (stockOnly) {
+                el.classList.add('flow-stock-only');
+                const pill = text('span', stockLabel, 'flow-badge flow-stock-badge');
+                crew.append(pill);
+            } else {
+                for (const group of buildings?.get(n.item)?.values() || []) crew.append(facilityBadge(group, baseResource));
+            }
             if (crew.childElementCount) head.append(crew);
             el.append(head);
             if (n.sold > 0) {
                 const sale = text('span', '', 'flow-sale');
                 sale.tabIndex = 0;
                 sale.setAttribute('role', 'img');
-                let label = 'For sale';
+                let label = translate('For sale');
                 if (n.made > 0) {
                     const saleClass = allOutputSold(n, req) ? 'flow-sale-only' : 'flow-sale-partial';
                     el.classList.add(saleClass);
                     label = saleLabels.get(saleClass);
                 }
-                sale.dataset.tip = translate(label) + ' · ' + amount(n.sold);
+                sale.dataset.tip = label + ' · ' + amount(n.sold);
                 sale.dataset.tipDetail = translate('Sales revenue (coins)') + ' · ' + amount(n.grossSales);
                 sale.setAttribute('aria-label', sale.dataset.tip + '. ' + sale.dataset.tipDetail);
                 const coin = text('img', '', 'flow-coin');
@@ -699,26 +889,28 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
                 el.append(sale);
             }
             for (const change of switchesByItem.get(n.item) || []) el.append(switchRow(change));
-            const rewardRate = (rewards[n.item] || 0) / 86400;
-            if (rewardRate) el.append(field('Quest rewards', amount(rewardRate), 'flow-amount'));
-            const consumed = [...n.consumers].reduce((sum, id) => sum + flow.nodes.get(id).inputs.get(n.item), n.sold);
-            const draw = Math.max(0, consumed - n.made - rewardRate);
-            const availStock = Math.max(stock.get(n.item) || 0, carryIn.get(n.item) || 0);
+            if (rewardRate) el.append(field(translate('Quest rewards'), amount(rewardRate), 'flow-amount'));
             if (availStock > 0 && (n.made > 0 || draw > 1e-8 || carryIn.has(n.item))) {
                 const usedInPeriod = draw > 1e-8
                     ? Math.min(availStock, draw * seconds)
                     : (stageSeconds > 0 ? Math.min(availStock, availStock * (seconds / stageSeconds)) : 0);
-                const stockText = usedInPeriod > 1e-8
-                    ? `${formatAmount(availStock)} (−${formatAmount(usedInPeriod)})`
-                    : formatAmount(availStock);
-                el.append(field('Stock', stockText, 'flow-stock-row'));
+                const rowLabel = carryIn.has(n.item) ? stockLabel : translate('Stock');
+                const stockText = period === 'rv' || !(usedInPeriod > 1e-8)
+                    ? formatAmount(availStock)
+                    : `${formatAmount(availStock)} (−${formatAmount(usedInPeriod)})`;
+                el.append(field(rowLabel, stockText, 'flow-stock-row'));
             }
             if (carryOut.has(n.item)) {
                 el.classList.add('flow-carry-out');
-                el.append(field('Carry next', formatAmount(carryOut.get(n.item)), 'flow-carry-out-row'));
+                const totalCarry = carryOut.get(n.item);
+                const perPeriodCarry = period !== 'rv' && stageSeconds > 0 ? totalCarry * (seconds / stageSeconds) : 0;
+                const carryText = perPeriodCarry > 1e-8
+                    ? `${formatAmount(totalCarry)} (+${formatAmount(perPeriodCarry)})`
+                    : formatAmount(totalCarry);
+                el.append(field(carryOutLabel, carryText, 'flow-carry-out-row'));
             }
             const reserved = req && Math.min(Math.max(0, req.need-req.have), seconds * Math.max(0, req.per_second));
-            if (reserved > 0 && !isFinished) el.append(field('For RV upgrade', formatAmount(reserved), 'flow-reserve'));
+            if (reserved > 0 && !isFinished) el.append(field(translate('For RV upgrade'), formatAmount(reserved), 'flow-reserve'));
             if (n.inputs.size) {
                 const ribbon = text('div', '', 'flow-ingredients');
                 for (const [id, rate] of n.inputs) {
@@ -735,7 +927,7 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
         let lastCategory;
         for (const {upgrade, depth: lastDepth, standalone, chains} of bands) {
             if (lastCategory !== upgrade && bands[0].upgrade) {
-                content.append(text('h3', upgrade ? 'For RV upgrade' : 'Other production', 'flow-category'));
+                content.append(text('h3', translate(upgrade ? 'For RV upgrade' : 'Other production'), 'flow-category'));
             }
             lastCategory = upgrade;
             if (standalone) {
@@ -755,7 +947,7 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
             board.style.gridTemplateRows = `auto repeat(${chains.length}, auto)`;
             for (let depth = 0; depth <= lastDepth; depth++) {
                 const col = text('div', '', 'product-flow-column');
-                const label = !depth ? 'Resources' : depth === lastDepth ? 'Finished products' : 'Processing';
+                const label = !depth ? translate('Resources') : depth === lastDepth ? translate('Finished products') : translate('Processing');
                 col.append(text('h3', label));
                 // A chain keeps its row across all stages, even when it has fewer outputs than inputs.
                 chains.forEach((chain, index) => {
@@ -774,9 +966,9 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
             observer.observe(board);
         }
         for (const [saleClass, label] of saleLabels) {
-            if (content.querySelector('.' + saleClass)) note.append(' ', text('span', translate(label), 'flow-sale-key ' + saleClass));
+            if (content.querySelector('.' + saleClass)) note.append(' ', text('span', label, 'flow-sale-key ' + saleClass));
         }
-        content.append(field('Gross sales (Home Coins)', amount(flow.grossSales), 'product-flow-total'));
+        content.append(field(translate('Gross sales (Home Coins)'), amount(flow.grossSales), 'product-flow-total'));
     }
     document.addEventListener('aniimax-language-change', () => {
         if (flow) {
@@ -799,26 +991,29 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
         carryIn = carryInfo?.carryIn instanceof Map ? carryInfo.carryIn : new Map();
         carryOut = carryInfo?.carryOut instanceof Map ? carryInfo.carryOut : new Map();
         stageSeconds = carryInfo?.stageSeconds ?? null;
-        horizon = (Number.isFinite(stageSeconds) && stageSeconds > 0) ? stageSeconds : upgradeHorizon(plan, context);
+        const rvHorizon = upgradeHorizon(plan, context);
+        hasRvUpgrade = rvHorizon !== null;
+        horizon = (Number.isFinite(stageSeconds) && stageSeconds > 0) ? stageSeconds : rvHorizon;
+        phaseMeta = carryInfo?.isPhase ? {
+            isPhase: true,
+            phaseIdx: carryInfo.phaseIdx ?? 0,
+            phaseCount: carryInfo.phaseCount ?? 1,
+            phaseStartDays: carryInfo.phaseStartDays ?? 0,
+            phaseEndDays: carryInfo.phaseEndDays ?? 0,
+            hasPrevPhase: !!carryInfo.hasPrevPhase,
+            hasNextPhase: !!carryInfo.hasNextPhase,
+        } : null;
         if (period === 'rv' && horizon === null) period = 'day';
         requirements = (plan.level_up_preview ?? plan.level_up)?.requirements || [];
         switchesByItem = new Map();
         const transitions = Array.isArray(carryInfo?.stageSwitches)
-            ? carryInfo.stageSwitches
-                .filter(sw => sw?.fromItem || sw?.toItem)
-                .map(sw => {
-                    const startSec = Number.isFinite(sw.afterMinutes)
-                        ? sw.afterMinutes * 60
-                        : (Number.isFinite(sw.afterHours) ? sw.afterHours * 3600 : 0);
-                    return {
-                        site: { facility: sw.facility, id: `${sw.facility}:${sw.buildingNum || sw.count || 1}` },
-                        start: startSec,
-                        from: sw.fromItem ? [sw.fromItem] : [],
-                        to: sw.toItem ? [sw.toItem] : [],
-                        count: sw.count || 1,
-                        buildingNum: sw.buildingNum ?? null,
-                    };
-                })
+            ? phaseFlowSwitches(
+                carryInfo.stageSwitches,
+                phaseMeta?.phaseIdx ?? 0,
+                phaseMeta?.phaseCount ?? 1,
+                phaseMeta ? phaseMeta.phaseStartDays * 24 : null,
+                phaseMeta ? phaseMeta.phaseEndDays * 24 : null,
+            )
             : recipeTransitions(plan.recipe_schedule);
         for (const change of transitions) {
             const changed = [...change.from.filter(id => !change.to.includes(id)), ...change.to.filter(id => !change.from.includes(id))];

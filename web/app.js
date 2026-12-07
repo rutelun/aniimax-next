@@ -1,4 +1,4 @@
-import { attachProductionFlow, flowBuildings } from './production-flow.js?v=ux-refresh-9';
+import { attachProductionFlow, flowBuildings, computePhaseCarry, phaseFlowSwitches } from './production-flow.js?v=ux-refresh-9';
 import {siteSchedule,scheduledRate,scheduledRates} from './recipe-timeline.js';
 import {elapsed as scheduleTime, facilitySchedule, renderRecipeSchedule} from './recipe-schedule-view.js?v=ux-refresh-3';
 import {switchingWorkshops} from './material-flow-schedule.js';
@@ -4005,6 +4005,21 @@ function layoutWorkAtSites(plan, sites, layout) {
                 level: level ?? tpl.abilities?.[ability],
             };
         }
+        const assumedInfo = owned && id != null ? assumed.get(id) : null;
+        if (assumedInfo && ability && aniimoCatalog?.entries?.length) {
+            const entry = pickCatalogEntry(aniimoCatalog.entries, ability, level ?? assumedInfo.level, assumedInfo.family);
+            if (entry) {
+                const form = entry.id;
+                return {
+                    key: `member:${id}`,
+                    label: `${translate('Suggested Aniimo')} · ${rosterFormName(entry)}`,
+                    portrait: aniimoPortrait(form),
+                    prismana: form?.includes('prismana'),
+                    ability,
+                    level: level ?? entry.abilities?.[ability],
+                };
+            }
+        }
         return { key: label, label: id != null ? [translate('Assumed Aniimo'), label].filter(Boolean).join(' · ') : label, ability, level };
     };
     const matchingCropWorkers = (ability, level) => new Set((plan.crop_assignments || [])
@@ -7379,16 +7394,37 @@ function buildStageRecipeMeta(plan) {
 }
 
 function buildFlowCarryInfo(plan, stage = activeMultiStage, prevStage = activePrevStage) {
-    const carryIn = new Map();
+    const initialCarry = new Map();
     for (const r of (plan?.level_up?.requirements || [])) {
         if (r?.name && r.name !== 'coins' && (r.have || 0) >= 1) {
-            carryIn.set(r.name, Math.round(r.have));
+            initialCarry.set(r.name, Math.round(r.have));
         }
     }
     for (const [id, qty] of (prevStage?.carry || [])) {
-        if (id && id !== 'coins' && qty >= 1 && !carryIn.has(id)) {
-            carryIn.set(id, Math.round(qty));
+        if (id && id !== 'coins' && qty >= 1 && !initialCarry.has(id)) {
+            initialCarry.set(id, Math.round(qty));
         }
+    }
+    if (!prevStage) {
+        for (const [id, qty] of ((lastPlanInput?.level_up ?? lastPlanInput?.level_up_preview)?.stock || [])) {
+            if (id && id !== 'coins' && qty >= 1 && !initialCarry.has(id)) {
+                initialCarry.set(id, Math.round(qty));
+            }
+        }
+    }
+    const hasPhases = Array.isArray(stage?.phases) && stage.phases.length >= 2;
+    const phaseInfo = hasPhases && recipeIndex.length
+        ? computePhaseCarry(stage, activeMultiPhaseIdx, recipeTerms, {
+            initialCarry,
+            stageCarry: stage.carry,
+            rewards: lastPlanInput?.quest_income_per_day || null,
+        })
+        : null;
+    if (phaseInfo) {
+        return {
+            ...phaseInfo,
+            stageSwitches: Array.isArray(stage?.switches) ? stage.switches : null,
+        };
     }
     const carryOut = new Map();
     for (const [id, qty] of (stage?.carry || [])) {
@@ -7397,15 +7433,12 @@ function buildFlowCarryInfo(plan, stage = activeMultiStage, prevStage = activePr
         }
     }
     const planHorizon = currentUpgradeHorizonSec(plan);
-    const hasPhaseDays = Array.isArray(stage?.phaseDays) && stage.phaseDays.length >= 2;
-    const rawStageDays = hasPhaseDays ? stage.phaseDays[activeMultiPhaseIdx] : stage?.days;
+    const rawStageDays = stage?.days;
     const stageDaysSec = Number.isFinite(rawStageDays) && rawStageDays > 0 ? rawStageDays * 86400 : null;
     return {
-        carryIn,
+        carryIn: initialCarry,
         carryOut,
-        stageSeconds: hasPhaseDays
-            ? stageDaysSec
-            : ((stageDaysSec && (!planHorizon || stageDaysSec > planHorizon)) ? stageDaysSec : planHorizon),
+        stageSeconds: (stageDaysSec && (!planHorizon || stageDaysSec > planHorizon)) ? stageDaysSec : planHorizon,
         stageSwitches: Array.isArray(stage?.switches) ? stage.switches : null,
     };
 }
@@ -7413,31 +7446,66 @@ function buildFlowCarryInfo(plan, stage = activeMultiStage, prevStage = activePr
 function renderFlowCarryStrip(plan, stage = activeMultiStage, prevStage = activePrevStage) {
     const el = document.getElementById('flow-carry-strip');
     if (!el) return;
-    const carryInMap = new Map();
-    for (const r of (plan?.level_up?.requirements || [])) {
-        if (r?.name && r.name !== 'coins' && (r.have || 0) >= 1) {
-            carryInMap.set(r.name, Math.round(r.have));
-        }
-    }
-    for (const [id, qty] of (prevStage?.carry || [])) {
-        if (id && id !== 'coins' && qty >= 1 && !carryInMap.has(id)) {
-            carryInMap.set(id, Math.round(qty));
-        }
-    }
-    const carryOut = (stage?.carry || []).filter(([id, qty]) => id && id !== 'coins' && qty >= 1);
-    if (!carryInMap.size && !carryOut.length) {
+    const info = buildFlowCarryInfo(plan, stage, prevStage);
+    const carryInEntries = [...(info.carryIn?.entries() || [])].filter(([id, q]) => id && id !== 'coins' && q >= 1);
+    const carryOutEntries = [...(info.carryOut?.entries() || [])].filter(([id, q]) => id && id !== 'coins' && q >= 1);
+    const phaseSwitches = Array.isArray(info.stageSwitches)
+        ? phaseFlowSwitches(
+            info.stageSwitches,
+            info.phaseIdx ?? 0,
+            info.phaseCount ?? 1,
+            info.isPhase ? info.phaseStartDays * 24 : null,
+            info.isPhase ? info.phaseEndDays * 24 : null,
+        )
+        : [];
+    if (!carryInEntries.length && !carryOutEntries.length && !phaseSwitches.length) {
         el.hidden = true;
         el.innerHTML = '';
         return;
     }
     const pillHtml = (id, qty) =>
         `<span class="flow-carry-pill">${escapeText(prettyItem(id))} <strong>×${Number(Math.round(qty)).toLocaleString()}</strong></span>`;
+    const fmtD = v => (Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1));
+    const swPillHtml = sw => {
+        const fac = sw.site?.facility ? translate(sw.site.facility) : '';
+        const suffix = sw.count > 1 ? ` ×${sw.count}` : (sw.buildingNum != null ? ` #${sw.buildingNum}` : '');
+        const fromName = sw.from.length ? sw.from.map(prettyItem).join(', ') : translate('Idle');
+        const toName = sw.to.length ? sw.to.map(prettyItem).join(', ') : translate('Idle');
+        const cls = sw.direction === 'in' ? 'flow-switch-pill is-in' : 'flow-switch-pill';
+        return `<span class="${cls}"><span class="flow-switch-pill-fac">${escapeText(fac + suffix)}</span> ${escapeText(fromName)} → <strong>${escapeText(toName)}</strong></span>`;
+    };
     const parts = [];
-    if (carryInMap.size) {
-        parts.push(`<div class="flow-carry-group"><span class="flow-carry-label">${escapeText(translate('Used from stock'))}:</span>${[...carryInMap.entries()].map(([id, q]) => pillHtml(id, q)).join('')}</div>`);
+    if (carryInEntries.length) {
+        const inLabel = info.hasPrevPhase
+            ? translate('From Phase {n}').replace('{n}', String(info.phaseIdx))
+            : translate('Used from stock');
+        parts.push(`<div class="flow-carry-group"><span class="flow-carry-label">${escapeText(inLabel)}:</span>${carryInEntries.map(([id, q]) => pillHtml(id, q)).join('')}</div>`);
     }
-    if (carryOut.length) {
-        parts.push(`<div class="flow-carry-group"><span class="flow-carry-label">${escapeText(translate('Stockpiled for next stage'))}:</span>${carryOut.map(([id, q]) => pillHtml(id, q)).join('')}</div>`);
+    if (carryOutEntries.length) {
+        const outLabel = info.hasNextPhase
+            ? translate('Stockpiled for Phase {n}').replace('{n}', String(info.phaseIdx + 2))
+            : translate('Stockpiled for next stage');
+        parts.push(`<div class="flow-carry-group"><span class="flow-carry-label">${escapeText(outLabel)}:</span>${carryOutEntries.map(([id, q]) => pillHtml(id, q)).join('')}</div>`);
+    }
+    if (phaseSwitches.length) {
+        const inSw = phaseSwitches.filter(s => s.direction === 'in');
+        const outSw = phaseSwitches.filter(s => s.direction !== 'in');
+        if (inSw.length) {
+            const label = info.isPhase
+                ? translate('Switched at Day {d} (from Phase {n})')
+                    .replace('{d}', fmtD(info.phaseStartDays))
+                    .replace('{n}', String(info.phaseIdx))
+                : translate('Switches');
+            parts.push(`<div class="flow-carry-group"><span class="flow-carry-label">${escapeText(label)}:</span>${inSw.map(swPillHtml).join('')}</div>`);
+        }
+        if (outSw.length) {
+            const label = info.hasNextPhase
+                ? translate('Switch at Day {d} (→ Phase {n})')
+                    .replace('{d}', fmtD(info.phaseEndDays))
+                    .replace('{n}', String(info.phaseIdx + 2))
+                : translate('Switches');
+            parts.push(`<div class="flow-carry-group"><span class="flow-carry-label">${escapeText(label)}:</span>${outSw.map(swPillHtml).join('')}</div>`);
+        }
     }
     el.innerHTML = parts.join('');
     el.hidden = false;
@@ -7936,17 +8004,24 @@ function productionCrew(step, recipe, plan) {
         .filter(([ability, required, , share]) => share > 1e-9
             && recipe?.jobs.some(([, job, level]) => job === ability && level === required))
         .map(([ability, , id]) => [id, ability]))].sort(([a], [b]) => a - b);
-    const suggestedTemplates = plan.suggested_templates || {};
+    const suggestedTemplates = (plan.suggested_templates && Object.keys(plan.suggested_templates).length)
+        ? plan.suggested_templates
+        : ((plan.roster_workload?.length || 0) > roster.length && lastStage1Templates?.[roster.length] ? lastStage1Templates : {});
     return crew.map(([id, job]) => {
         const member = roster[id];
         const tpl = !member ? suggestedTemplates[id] : null;
         const assumed = (plan.assumed_aniimo || []).find(([index]) => index === id);
         const ability = assumed?.[1] ?? job ?? (member ? Object.keys(member.abilities)[0] : tpl ? Object.keys(tpl.abilities || {})[0] : '');
+        const resolvedEntry = (!member && !tpl && assumed && ability && aniimoCatalog?.entries?.length)
+            ? pickCatalogEntry(aniimoCatalog.entries, ability, assumed[2], assumed[4])
+            : null;
         const name = member ? rosterTileLabel(member, id)
             : tpl ? `${translate('Suggested Aniimo')} · ${rosterTileLabel(tpl, id)}`
+            : resolvedEntry ? `${translate('Suggested Aniimo')} · ${rosterFormName(resolvedEntry)}`
             : [translate('Assumed Aniimo'), ability && translate(ability)].filter(Boolean).join(' · ');
         const form = member ? rosterCatalogId(member.catalogId, member.name)
-            : tpl ? rosterCatalogId(tpl.catalogId, tpl.name) : null;
+            : tpl ? rosterCatalogId(tpl.catalogId, tpl.name)
+            : resolvedEntry ? resolvedEntry.id : null;
         return {id, ability, name, form};
     });
 }
@@ -9673,7 +9748,14 @@ async function runFindPlan() {
                     const phaseCount = Array.isArray(stage?.phases) && stage.phases.length >= 2 ? stage.phases.length : 0;
                     activeMultiPhaseIdx = phaseCount ? Math.min(phaseCount - 1, Math.max(0, phaseIdx)) : 0;
                     activePrevStage = idx > 0 ? (parsedMs.stages[idx - 1] || null) : null;
-                    plansBySetup[bestSetup] = (phaseCount ? stage.phases[activeMultiPhaseIdx] : stage.plan);
+                    const nextPlan = phaseCount ? stage.phases[activeMultiPhaseIdx] : stage.plan;
+                    if (selectedSetupTab() === 'custom') {
+                        reactiveDispatch = (nextPlan?.roster_dispatch && Object.keys(nextPlan.roster_dispatch).length)
+                            ? nextPlan.roster_dispatch
+                            : {};
+                    }
+                    plansBySetup[bestSetup] = nextPlan;
+                    plansBySetup[selectedAniimoSetup()] = nextPlan;
                     planContext.homeLevel = stage.fromRv ?? stage.rv ?? selectedHomeLevel();
                     showSelectedPlan(false, !planResultsDeferred);
                 });
@@ -10435,7 +10517,10 @@ function hideTip() {
 document.addEventListener('aniimax-language-change', hideTip);
 document.addEventListener('aniimax-language-change', rerenderRosterSwaps);
 document.addEventListener('aniimax-language-change', () => {
-    if (lastPlan?.success) updateRateUnitDisplays();
+    if (lastPlan?.success) {
+        updateRateUnitDisplays();
+        renderFlowCarryStrip(lastPlan, activeMultiStage, activePrevStage);
+    }
 });
 
 // Above the point, centered on it and kept on screen; below it where there's no room above.

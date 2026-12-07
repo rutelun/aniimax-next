@@ -1485,5 +1485,18 @@
   "Phase {n}": "Фаза {n}",
   "Day {from}–{to}": "День {from}–{to}",
   "Up to +{gap}% more possible": "Возможно ещё до +{gap}%",
-  "Approximate plan: up to {gap}% more profit may be possible (the solver stopped before proving the exact optimum).": "Приближённый расчёт: теоретически возможен ещё до +{gap}% профита (солвер остановился раньше полного доказательства оптимума)."
+  "Approximate plan: up to {gap}% more profit may be possible (the solver stopped before proving the exact optimum).": "Приближённый расчёт: теоретически возможен ещё до +{gap}% профита (солвер остановился раньше полного доказательства оптимума).",
+  "Stage phases": "Фазы этапа",
+  "Day": "День",
+  "Day {d}": "День {d}",
+  "Phase total": "За фазу",
+  "Stage total": "За этап",
+  "From Phase {n}": "Из фазы {n}",
+  "Carry to Phase {n}": "В фазу {n}",
+  "Carried to Phase {n}": "Копим в фазу {n}",
+  "Stockpiled for Phase {n}": "Копим для фазы {n}",
+  "Switch at": "Переключить в",
+  "Switched at": "Переключено в",
+  "Switch at Day {d} (→ Phase {n})": "Переключить в День {d} (→ Фаза {n})",
+  "Switched at Day {d} (from Phase {n})": "Переключено в День {d} (из Фазы {n})"
 }

@@ -1342,5 +1342,18 @@
   "Phase {n}": "階段 {n}",
   "Day {from}–{to}": "第 {from}–{to} 天",
   "Up to +{gap}% more possible": "最多還可多賺 +{gap}%",
-  "Approximate plan: up to {gap}% more profit may be possible (the solver stopped before proving the exact optimum).": "近似規劃：理論上最多還可多賺 {gap}%（求解器在證明最優解前已停止）。"
+  "Approximate plan: up to {gap}% more profit may be possible (the solver stopped before proving the exact optimum).": "近似規劃：理論上最多還可多賺 {gap}%（求解器在證明最優解前已停止）。",
+  "Stage phases": "階段分期",
+  "Day": "第",
+  "Day {d}": "第 {d} 天",
+  "Phase total": "本階段合計",
+  "Stage total": "全程合計",
+  "From Phase {n}": "來自階段 {n}",
+  "Carry to Phase {n}": "留待階段 {n}",
+  "Carried to Phase {n}": "留待階段 {n}",
+  "Stockpiled for Phase {n}": "為階段 {n} 備貨",
+  "Switch at": "切換於",
+  "Switched at": "已切換於",
+  "Switch at Day {d} (→ Phase {n})": "第 {d} 天切換（→ 階段 {n}）",
+  "Switched at Day {d} (from Phase {n})": "第 {d} 天已切換（自階段 {n}）"
 }

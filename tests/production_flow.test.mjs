@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { allOutputSold, productionFlow, upgradeHorizon, flowSections, flowBuildings, routeFlowEdges, gutterLanes, crowdedPassages } from '../web/production-flow.js';
+import { allOutputSold, productionFlow, upgradeHorizon, flowSections, flowBuildings, routeFlowEdges, gutterLanes, crowdedPassages, computePhaseCarry, phaseFlowSwitches } from '../web/production-flow.js';
 
 test('combines quick and normal output, retains real sales and routes byproducts to their consumers', () => {
     const row = (item_name, busy_units) => ({ item_name, busy_units, facility_count: 2, cycle_time: 10, status: 'producing' });
@@ -156,4 +156,66 @@ test('three bypasses share the nearest interior gap with clearance on both sides
     const routes = routeFlowEdges(edges, tracks, 270);
     const lanes = edges.map(e => routes.get(e)[1]).sort((a,b) => a-b);
     assert.deepEqual(lanes, [114, 122, 130]);
+});
+
+test('computePhaseCarry tracks stockpiles carried from Phase 1 into Phase 2 without false carry for unused items', () => {
+    const terms = {
+        coconut: { makes: 'coconut', yield: 1, takes: [] },
+        dried_flower: { makes: 'dried_flower', yield: 1, takes: [] },
+        drink: { makes: 'drink', yield: 1, takes: [['coconut', 2], ['dried_flower', 1]] },
+        lumber: { makes: 'lumber', yield: 1, takes: [] },
+    };
+    const row = (item_name, ratePerDay) => ({
+        item_name,
+        busy_units: ratePerDay / 86400,
+        facility_count: 1,
+        cycle_time: 1,
+        status: 'producing',
+    });
+    const stage = {
+        days: 30,
+        phaseDays: [20, 10],
+        phases: [
+            // Phase 1 (20d): makes 100/d coconut (stockpiled), 50/d dried_flower (stockpiled), 200/d lumber (never drawn in Phase 2)
+            { coin_items: [row('coconut', 100), row('dried_flower', 50), row('lumber', 200)], income_streams: [] },
+            // Phase 2 (10d): makes 100/d drink (needs 200/d coconut, 100/d dried_flower) while making 0 coconut and 0 dried_flower
+            { coin_items: [row('drink', 100)], income_streams: [{ item_name: 'drink', units_per_second: 100 / 86400, sell_value: 10 }] },
+        ],
+    };
+    const p1 = computePhaseCarry(stage, 0, name => terms[name]);
+    assert.equal(p1.carryIn.size, 0);
+    assert.equal(p1.carryOut.get('coconut'), 2000);
+    assert.equal(p1.carryOut.get('dried_flower'), 1000);
+    assert.equal(p1.carryOut.has('lumber'), false);
+    assert.equal(p1.hasNextPhase, true);
+    assert.equal(p1.hasPrevPhase, false);
+
+    const p2 = computePhaseCarry(stage, 1, name => terms[name]);
+    assert.equal(p2.carryIn.get('coconut'), 2000);
+    assert.equal(p2.carryIn.get('dried_flower'), 1000);
+    assert.equal(p2.carryIn.has('lumber'), false);
+    assert.equal(p2.carryOut.size, 0);
+    assert.equal(p2.hasPrevPhase, true);
+    assert.equal(p2.hasNextPhase, false);
+});
+
+test('phaseFlowSwitches filters transitions to the active phase and tags incoming vs outgoing direction', () => {
+    const switches = [
+        { facility: 'Jukebox Dryer', buildingNum: 2, fromItem: 'dried_orange_flower', toItem: 'agave_fiber', afterHours: 24 * 24, phaseIndex: 1 },
+        { facility: 'Carousel Mill', buildingNum: 1, fromItem: 'coconut_oil', toItem: 'pearl_powder', afterHours: 28 * 24, phaseIndex: 2 },
+    ];
+    const p1 = phaseFlowSwitches(switches, 0, 3, 0, 24 * 24);
+    assert.equal(p1.length, 1);
+    assert.equal(p1[0].direction, 'out');
+    assert.deepEqual(p1[0].from, ['dried_orange_flower']);
+
+    const p2 = phaseFlowSwitches(switches, 1, 3, 24 * 24, 28 * 24);
+    assert.equal(p2.length, 2);
+    assert.equal(p2[0].direction, 'in');
+    assert.equal(p2[1].direction, 'out');
+
+    const p3 = phaseFlowSwitches(switches, 2, 3, 28 * 24, 30 * 24);
+    assert.equal(p3.length, 1);
+    assert.equal(p3[0].direction, 'in');
+    assert.deepEqual(p3[0].to, ['pearl_powder']);
 });

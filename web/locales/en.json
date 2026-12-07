@@ -1485,5 +1485,18 @@
   "Phase {n}",
   "Day {from}–{to}",
   "Up to +{gap}% more possible",
-  "Approximate plan: up to {gap}% more profit may be possible (the solver stopped before proving the exact optimum)."
+  "Approximate plan: up to {gap}% more profit may be possible (the solver stopped before proving the exact optimum).",
+  "Stage phases",
+  "Day",
+  "Day {d}",
+  "Phase total",
+  "Stage total",
+  "From Phase {n}",
+  "Carry to Phase {n}",
+  "Carried to Phase {n}",
+  "Stockpiled for Phase {n}",
+  "Switch at",
+  "Switched at",
+  "Switch at Day {d} (→ Phase {n})",
+  "Switched at Day {d} (from Phase {n})"
 ]

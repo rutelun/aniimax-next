@@ -2335,28 +2335,49 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 }
             }
 
-            const prodEl = document.getElementById('ms-stage-prod');
-            if (prodEl) {
-                const hasPhases = Array.isArray(st.phases) && st.phases.length >= 2;
-                const phaseIdx = hasPhases ? Math.min(st.phases.length - 1, Math.max(0, activePhaseIdx)) : 0;
-                const activePlan = hasPhases ? st.phases[phaseIdx] : st.plan;
-                const [, sub] = stageLabel(st, activeStageIdx);
-                prodEl.innerHTML = `<p class="m3-title">${esc(translate('Stage production'))} · ${esc(sub)}</p>`;
+            const hasPhases = Array.isArray(st.phases) && st.phases.length >= 2;
+            const phaseIdx = hasPhases ? Math.min(st.phases.length - 1, Math.max(0, activePhaseIdx)) : 0;
+            const phaseCount = hasPhases ? st.phases.length : 0;
+            const pDaysList = hasPhases
+                ? (Array.isArray(st.phaseDays) && st.phaseDays.length === phaseCount
+                    ? st.phaseDays
+                    : st.phases.map(() => (Number.isFinite(st.days) ? st.days / phaseCount : 30 / phaseCount)))
+                : [];
+            const fmtD = (v) => (Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1));
+            const phaseRanges = [];
+            if (hasPhases) {
+                let cumD = 0;
+                pDaysList.forEach((durD, pIdx) => {
+                    const startD = cumD;
+                    cumD += durD || 0;
+                    const endD = pIdx === phaseCount - 1 && Number.isFinite(st.days) ? st.days : cumD;
+                    phaseRanges.push({ startD, endD, durD: durD || 0 });
+                });
+            }
 
+            const phaseBarEl = document.getElementById('ms-phase-tabs');
+            if (phaseBarEl) {
+                phaseBarEl.innerHTML = '';
                 if (hasPhases) {
-                    const phaseCount = st.phases.length;
-                    const pDaysList = Array.isArray(st.phaseDays) && st.phaseDays.length === phaseCount
-                        ? st.phaseDays
-                        : st.phases.map(() => (Number.isFinite(st.days) ? st.days / phaseCount : 30 / phaseCount));
-                    const fmtD = (v) => (Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1));
                     const switcher = document.createElement('div');
                     switcher.className = 'ms-phase-switcher';
                     switcher.setAttribute('role', 'group');
-                    let cumD = 0;
-                    pDaysList.forEach((durD, pIdx) => {
-                        const startD = cumD;
-                        cumD += durD || 0;
-                        const endD = pIdx === phaseCount - 1 && Number.isFinite(st.days) ? st.days : cumD;
+                    switcher.setAttribute('aria-label', translate('Stage phases'));
+                    phaseRanges.forEach(({ startD, endD }, pIdx) => {
+                        if (pIdx > 0) {
+                            const boundarySwCount = (st.switches || []).filter(sw => {
+                                if (Number.isInteger(sw.phaseIndex)) return sw.phaseIndex === pIdx;
+                                const hrs = Number.isFinite(sw.afterMinutes) ? sw.afterMinutes / 60 : sw.afterHours;
+                                return Number.isFinite(hrs) && Math.abs(hrs - startD * 24) < 0.25;
+                            }).length;
+                            const arrow = document.createElement('span');
+                            arrow.className = 'ms-phase-sep';
+                            arrow.setAttribute('aria-hidden', 'true');
+                            arrow.textContent = boundarySwCount
+                                ? `→ ${translate('Day {d}').replace('{d}', fmtD(startD))} (${boundarySwCount}) →`
+                                : '→';
+                            switcher.appendChild(arrow);
+                        }
                         const title = translate('Phase {n}').replace('{n}', String(pIdx + 1));
                         const range = translate('Day {from}–{to}')
                             .replace('{from}', fmtD(startD))
@@ -2374,8 +2395,21 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                         };
                         switcher.appendChild(btn);
                     });
-                    prodEl.appendChild(switcher);
+                    phaseBarEl.appendChild(switcher);
+                    phaseBarEl.hidden = false;
+                } else {
+                    phaseBarEl.hidden = true;
                 }
+            }
+
+            const prodEl = document.getElementById('ms-stage-prod');
+            if (prodEl) {
+                const activePlan = hasPhases ? st.phases[phaseIdx] : st.plan;
+                const [, sub] = stageLabel(st, activeStageIdx);
+                const activeRange = hasPhases && phaseRanges[phaseIdx]
+                    ? ` · ${translate('Phase {n}').replace('{n}', String(phaseIdx + 1))} (${translate('Day {from}–{to}').replace('{from}', fmtD(phaseRanges[phaseIdx].startD)).replace('{to}', fmtD(phaseRanges[phaseIdx].endD))})`
+                    : '';
+                prodEl.innerHTML = `<p class="m3-title">${esc(translate('Stage production'))} · ${esc(sub)}${esc(activeRange)}</p>`;
 
                 // Per-stage income strip (Home Coins + total + active priority rates)
                 const incRow = document.createElement('div');
@@ -2466,6 +2500,8 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         isMultiStageVisible = false;
         const card = document.getElementById('multi-stage-card');
         if (card) card.hidden = true;
+        const phaseBarEl = document.getElementById('ms-phase-tabs');
+        if (phaseBarEl) { phaseBarEl.hidden = true; phaseBarEl.innerHTML = ''; }
         document.getElementById('wtd5-popover')?._closePop?.();
         renderActionsCard();
     };
