@@ -2355,50 +2355,40 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 });
             }
 
-            const phaseBarEl = document.getElementById('ms-phase-tabs');
-            if (phaseBarEl) {
-                phaseBarEl.innerHTML = '';
+            const buildPhaseSwitcher = () => {
+                const switcher = document.createElement('div');
+                switcher.className = 'ms-phase-switcher';
+                switcher.setAttribute('role', 'group');
+                switcher.setAttribute('aria-label', translate('Stage phases'));
+                phaseRanges.forEach(({ startD, endD }, pIdx) => {
+                    const title = translate('Phase {n}').replace('{n}', String(pIdx + 1));
+                    const range = translate('Day {from}–{to}')
+                        .replace('{from}', fmtD(startD))
+                        .replace('{to}', fmtD(endD));
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'ms-phase-btn';
+                    btn.setAttribute('aria-pressed', String(phaseIdx === pIdx));
+                    btn.innerHTML = `${esc(title)}<small>${esc(range)}</small>`;
+                    btn.onclick = () => {
+                        if (activePhaseIdx === pIdx) return;
+                        activePhaseIdx = pIdx;
+                        renderStageBody();
+                        onSelectStage?.(st, activeStageIdx, pIdx);
+                    };
+                    switcher.appendChild(btn);
+                });
+                return switcher;
+            };
+
+            const flowPhaseBarEl = document.getElementById('flow-phase-tabs');
+            if (flowPhaseBarEl) {
+                flowPhaseBarEl.innerHTML = '';
                 if (hasPhases) {
-                    const switcher = document.createElement('div');
-                    switcher.className = 'ms-phase-switcher';
-                    switcher.setAttribute('role', 'group');
-                    switcher.setAttribute('aria-label', translate('Stage phases'));
-                    phaseRanges.forEach(({ startD, endD }, pIdx) => {
-                        if (pIdx > 0) {
-                            const boundarySwCount = (st.switches || []).filter(sw => {
-                                if (Number.isInteger(sw.phaseIndex)) return sw.phaseIndex === pIdx;
-                                const hrs = Number.isFinite(sw.afterMinutes) ? sw.afterMinutes / 60 : sw.afterHours;
-                                return Number.isFinite(hrs) && Math.abs(hrs - startD * 24) < 0.25;
-                            }).length;
-                            const arrow = document.createElement('span');
-                            arrow.className = 'ms-phase-sep';
-                            arrow.setAttribute('aria-hidden', 'true');
-                            arrow.textContent = boundarySwCount
-                                ? `→ ${translate('Day {d}').replace('{d}', fmtD(startD))} (${boundarySwCount}) →`
-                                : '→';
-                            switcher.appendChild(arrow);
-                        }
-                        const title = translate('Phase {n}').replace('{n}', String(pIdx + 1));
-                        const range = translate('Day {from}–{to}')
-                            .replace('{from}', fmtD(startD))
-                            .replace('{to}', fmtD(endD));
-                        const btn = document.createElement('button');
-                        btn.type = 'button';
-                        btn.className = 'ms-phase-btn';
-                        btn.setAttribute('aria-pressed', String(phaseIdx === pIdx));
-                        btn.innerHTML = `${esc(title)}<small>${esc(range)}</small>`;
-                        btn.onclick = () => {
-                            if (activePhaseIdx === pIdx) return;
-                            activePhaseIdx = pIdx;
-                            renderStageBody();
-                            onSelectStage?.(st, activeStageIdx, pIdx);
-                        };
-                        switcher.appendChild(btn);
-                    });
-                    phaseBarEl.appendChild(switcher);
-                    phaseBarEl.hidden = false;
+                    flowPhaseBarEl.appendChild(buildPhaseSwitcher());
+                    flowPhaseBarEl.hidden = false;
                 } else {
-                    phaseBarEl.hidden = true;
+                    flowPhaseBarEl.hidden = true;
                 }
             }
 
@@ -2406,10 +2396,8 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             if (prodEl) {
                 const activePlan = hasPhases ? st.phases[phaseIdx] : st.plan;
                 const [, sub] = stageLabel(st, activeStageIdx);
-                const activeRange = hasPhases && phaseRanges[phaseIdx]
-                    ? ` · ${translate('Phase {n}').replace('{n}', String(phaseIdx + 1))} (${translate('Day {from}–{to}').replace('{from}', fmtD(phaseRanges[phaseIdx].startD)).replace('{to}', fmtD(phaseRanges[phaseIdx].endD))})`
-                    : '';
-                prodEl.innerHTML = `<p class="m3-title">${esc(translate('Stage production'))} · ${esc(sub)}${esc(activeRange)}</p>`;
+                prodEl.innerHTML = `<p class="m3-title">${esc(translate('Stage production'))} · ${esc(sub)}</p>`;
+                if (hasPhases) prodEl.appendChild(buildPhaseSwitcher());
 
                 // Per-stage income strip (Home Coins + total + active priority rates)
                 const incRow = document.createElement('div');
@@ -2500,8 +2488,8 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         isMultiStageVisible = false;
         const card = document.getElementById('multi-stage-card');
         if (card) card.hidden = true;
-        const phaseBarEl = document.getElementById('ms-phase-tabs');
-        if (phaseBarEl) { phaseBarEl.hidden = true; phaseBarEl.innerHTML = ''; }
+        const flowPhaseBarEl = document.getElementById('flow-phase-tabs');
+        if (flowPhaseBarEl) { flowPhaseBarEl.hidden = true; flowPhaseBarEl.innerHTML = ''; }
         document.getElementById('wtd5-popover')?._closePop?.();
         renderActionsCard();
     };

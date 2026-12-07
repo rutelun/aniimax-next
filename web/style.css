@@ -5971,10 +5971,10 @@ dialog.backpack-modal::backdrop { background: rgba(0,0,0,0.6); }
 
 .ux-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; cursor: pointer; }
 .ux-switch-subrow { margin-top: 0.55rem; padding-top: 0.55rem; padding-left: 0.75rem; border-top: 1px dashed color-mix(in srgb, var(--border) 60%, transparent); }
-.ms-phase-bar { margin-top: 0.55rem; display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; }
+.ms-phase-bar { margin: 0 0 0.55rem; display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; }
 .ms-phase-bar[hidden] { display: none; }
-.ms-phase-switcher { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; padding: 0.2rem; margin-bottom: 0; border-radius: 10px; background: color-mix(in srgb, var(--surface-2, var(--bg-soft, #1a1f2e)) 85%, transparent); border: 1px solid var(--border); }
-.ms-phase-sep { font-size: 0.72rem; font-weight: 600; color: var(--text-muted); padding: 0 0.25rem; white-space: nowrap; }
+.ms-phase-switcher { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; padding: 0.2rem; margin-bottom: 0.55rem; border-radius: 10px; background: color-mix(in srgb, var(--surface-2, var(--bg-soft, #1a1f2e)) 85%, transparent); border: 1px solid var(--border); }
+.ms-phase-bar .ms-phase-switcher { margin-bottom: 0; }
 .ms-phase-btn { border: 0; background: transparent; color: var(--text-muted); font-size: 0.78rem; font-weight: 600; padding: 0.3rem 0.65rem; border-radius: 7px; cursor: pointer; transition: background 0.15s ease, color 0.15s ease; }
 .ms-phase-btn:hover { color: var(--text); }
 .ms-phase-btn[aria-pressed="true"] { background: var(--accent, #5b8cff); color: #fff; }
