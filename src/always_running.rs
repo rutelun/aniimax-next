@@ -31,23 +31,44 @@ fn capacity_product(model: &mut Model, bits: &[(usize, f64)], factor: usize) -> 
 
 // A rate/allocation can never exceed its physical building's natural rate.
 // Prove abundant worker pools cannot saturate, before creating depletion binaries.
-fn workload_upper(model: &Model, terms: &[(usize,f64)], counts: &FacilityCounts) -> f64 {
+fn workload_upper<'a>(model: &Model<'a>, terms: &[(usize,f64)], counts: &FacilityCounts) -> f64 {
     let mut recipes=HashMap::<&str,(&str,&str,f64,u32)>::new();
     let mut independent=0.0;
+    let mut add_recipe = |r: &'a ProductionItem, load: f64| {
+        let base = crate::models::base_item_name(&r.name);
+        let limit = counts.recipe_site_limit(r);
+        let entry = recipes.entry(&r.name).or_insert((&r.facility, base, 0.0, limit));
+        entry.2 += load;
+        entry.3 = entry.3.max(limit);
+    };
     for &(v,c) in terms {
         if model.bounds[v].1 <= 0.0 { continue; }
-        let recipe=match &model.kinds[v] {
-            VarKind::Rate(r)|VarKind::WorkRoute{recipe:r,..}|VarKind::HaulingStaff{recipe:r,..}=>Some((*r,c/r.production_time)),
-            VarKind::Units(r)=>Some((*r,c)),
-            _=>None,
-        };
-        if let Some((r,load))=recipe {
-            let base = crate::models::base_item_name(&r.name);
-            let limit = counts.recipe_site_limit(r);
-            let entry = recipes.entry(&r.name).or_insert((&r.facility, base, 0.0, limit));
-            entry.2 += load;
-            entry.3 = entry.3.max(limit);
-        } else { independent+=c*model.bounds[v].1; }
+        match &model.kinds[v] {
+            VarKind::Rate(r)|VarKind::WorkRoute{recipe:r,..}|VarKind::HaulingStaff{recipe:r,..} =>
+                add_recipe(r, c / r.production_time),
+            VarKind::Units(r) => add_recipe(r, c),
+            VarKind::HaulingPoolMember { level, .. } => {
+                for (kv, kind) in model.kinds.iter().enumerate() {
+                    if model.bounds[kv].1 <= 0.0 { continue; }
+                    if let VarKind::HaulingLevel { recipe, level: l, seconds } = kind {
+                        if l == level && *seconds > 0.0 {
+                            add_recipe(recipe, (c * *seconds) / recipe.production_time);
+                        }
+                    }
+                }
+                for &(recipe, rate_var, seconds) in &model.pooled_hauling_common {
+                    if model.bounds[rate_var].1 > 0.0 && seconds > 0.0 {
+                        add_recipe(recipe, (c * seconds) / recipe.production_time);
+                    }
+                }
+                for &(recipe, rate_var, l, seconds) in &model.pooled_hauling_direct {
+                    if l == *level && model.bounds[rate_var].1 > 0.0 && seconds > 0.0 {
+                        add_recipe(recipe, (c * seconds) / recipe.production_time);
+                    }
+                }
+            }
+            _ => independent += c * model.bounds[v].1,
+        }
     }
     let mut by_facility=HashMap::<&str,HashMap<&str,(f64,u32)>>::new();
     for (_, (facility,base,load,limit)) in recipes {
@@ -104,7 +125,7 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
         model.integer[*units] && model.bounds[*units].1 > 0.0 && counts.checks_continuous_recipe(&recipe.name)
     ).collect();
     let switching = counts.recipe_switching_relaxation();
-    if switching && checked_sites.is_empty() { return; }
+    if checked_sites.is_empty() { return; }
     let recipes: HashMap<usize, &ProductionItem> = rates.iter().map(|(r,v)|(*v,*r)).collect();
     let resource_sites = if switching { checked_sites.as_slice() } else { rates };
     let ingredients: std::collections::BTreeSet<&str> = resource_sites.iter()
@@ -171,7 +192,26 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
     // Index them once instead of scanning a growing model for every variant.
     let mut support_by_recipe = HashMap::<&str,Vec<(String,usize)>>::new();
     let mut crop_workers = BTreeMap::<(String,u32),Vec<usize>>::new();
+    let mut pool_hauler_factors = BTreeMap::<u32, Vec<usize>>::new();
     for kind in &model.kinds {
+        if let VarKind::HaulingPoolMember { level, member } = kind {
+            if let Some(&factor) = workers.get(member) {
+                pool_hauler_factors.entry(*level).or_default().push(factor);
+            }
+        }
+    }
+    for kind in &model.kinds {
+        if let VarKind::HaulingLevel { recipe, level, seconds } = kind {
+            if *seconds > 0.0 {
+                if let Some(factors) = pool_hauler_factors.get(level) {
+                    let entry = support_by_recipe.entry(&recipe.name).or_default();
+                    for &factor in factors {
+                        entry.push(("Hauling".to_owned(), factor));
+                    }
+                }
+            }
+            continue;
+        }
         let task = match kind {
             VarKind::HaulingStaff {recipe,member,seconds} if *seconds > 0.0 =>
                 Some((*recipe, "Hauling", member)),
@@ -188,6 +228,27 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
         if let Some((recipe,ability,member)) = task {
             if let Some(&factor) = workers.get(member) {
                 support_by_recipe.entry(&recipe.name).or_default().push((ability.to_owned(),factor));
+            }
+        }
+    }
+    if !pool_hauler_factors.is_empty() {
+        let all_pool_factors: Vec<usize> = pool_hauler_factors.values().flatten().copied().collect();
+        for &(recipe, _, seconds) in &model.pooled_hauling_common {
+            if seconds > 0.0 {
+                let entry = support_by_recipe.entry(&recipe.name).or_default();
+                for &factor in &all_pool_factors {
+                    entry.push(("Hauling".to_owned(), factor));
+                }
+            }
+        }
+        for &(recipe, _, level, seconds) in &model.pooled_hauling_direct {
+            if seconds > 0.0 {
+                if let Some(factors) = pool_hauler_factors.get(&level) {
+                    let entry = support_by_recipe.entry(&recipe.name).or_default();
+                    for &factor in factors {
+                        entry.push(("Hauling".to_owned(), factor));
+                    }
+                }
             }
         }
     }

@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import highsModule from '../web/vendor/highs/highs.mjs';
-import {excludesIncomeFloor,tightenIntegerBounds} from '../web/bound-tightening.js';
+import {excludesIncomeFloor,tightenIntegerBounds,tightenReducedCostUnits} from '../web/bound-tightening.js';
 import {withProductionBounds} from '../web/priority-search.js';
 
 const highs=await highsModule({wasmBinary:await readFile(new URL('../web/vendor/highs/highs.wasm',import.meta.url)),print(){},printErr(){}});
@@ -47,6 +47,18 @@ test('no bound is fabricated without a usable incumbent, metadata, or probing bu
     assert.deepEqual(tightenIntegerBounds(highs,problem,{values:[2,0],objective:10},{maxProbes:0}),[]);
 });
 
+test('tightenReducedCostUnits fixes provably suboptimal units: without cutting optimal integer plans',()=>{
+    const p={variables:2,variable_keys:['units:good','units:bad'],production_only:true,primary_objective:[[0,10],[1,1]],
+        lp:'Maximize\n obj: 10 x0 + 1 x1\nSubject To\n cap: x0 + x1 <= 2\nBounds\n 0 <= x0 <= 3\n 0 <= x1 <= 2\nGeneral\n x0\n x1\nEnd'};
+    const res=tightenReducedCostUnits(highs,p,19);
+    assert.equal(res.infeasible,false);
+    assert.equal(res.fixed,1);
+    const sol=highs.solve(res.problem.lp);
+    assert.equal(sol.Status,'Optimal');
+    assert.equal(sol.ObjectiveValue,20);
+    assert.equal(sol.Columns.x1.Primal,0);
+});
+
 test('a feasible zero/capacity witness skips only probes that cannot tighten a bound',()=>{
     let runs=0;
     const measured={constants:highs.constants,createModel:source=>{
@@ -80,4 +92,15 @@ test('a fractional staffing choice cannot earn income unavailable at either whol
     // Ignores auxiliary extra# binaries and honors maxProbes.
     assert.equal(excludesIncomeFloor(highs,{...model,variable_keys:['extra#0','sold']},1.25),false);
     assert.equal(excludesIncomeFloor(highs,model,1.25,{maxProbes:0}),false);
+});
+
+test('tightenReducedCostUnits adds explicit upper bound when variable had implicit >= 0 bound',()=>{
+    const model={variables:2,variable_keys:['units:good#0','units:bad#0'],production_only:true,lp:[
+        'Maximize',' obj: + 10 x0 + 1 x1','Subject To',' cap: + 1 x0 + 1 x1 <= 2',
+        'Bounds',' 0 <= x0 <= 3','General',' x0',' x1','End',
+    ].join('\n')};
+    const res=tightenReducedCostUnits(highs,model,19);
+    assert.equal(res.infeasible,false);
+    assert.equal(res.fixed,1);
+    assert.match(res.problem.lp,/\n 0 <= x1 <= 0\b/);
 });

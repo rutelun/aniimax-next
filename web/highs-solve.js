@@ -11,13 +11,14 @@ export function planSearchOptions({time_limit: effort = FULL_PLAN_EFFORT, ...opt
     // A single root node can spend hundreds of thousands of LP iterations on
     // cuts or restarts. Use the planner’s work scale once a feasible shift exists.
     const incumbentIterations = options.mipIterations == null ? 4000 * Math.max(1, effort) : undefined;
-    return {mip_max_nodes: nodes, incumbentIterations, ...options};
+    const mipIterations = options.mipIterations ?? (incumbentIterations != null ? Math.max(40000, incumbentIterations * 4) : undefined);
+    return {mip_max_nodes: nodes, incumbentIterations, mipIterations, ...options};
 }
 
 // A single MIP node may itself solve many LPs. Count their iterations as well
 // as nodes so two equally large trees cannot differ arbitrarily in cost.
 export function runPlanModel(model, highs, mipIterations, reachesCeiling, incumbentIterations, minDual) {
-    if (!mipIterations && !reachesCeiling && !incumbentIterations && minDual == null) return model.run();
+    if (!highs?.constants?.callbackType || (!mipIterations && !reachesCeiling && !incumbentIterations && minDual == null)) return model.run();
     let attained=false;
     const callback=highs.constants.callbackType;
     const events={[callback.mipInterrupt]:event=>{

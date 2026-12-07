@@ -23,7 +23,7 @@ function page() {
     const run = code => runInNewContext(code,context);
     run(`let movementDistances={},movementDefaultDistance=20,travelRefinements=0;
         let haulingDefaultSeconds=0,haulingRefinements=0,haulingSeconds={};
-        const haulingBaseByPlan=new WeakMap(); const lastPlanInput={};
+        const haulingBaseByPlan=new WeakMap(); const lastPlanInput={}; let activeMultiStage=null;
         ${movementCode} ${haulingCode}`);
     return {context,run,updates:()=>updates};
 }

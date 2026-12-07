@@ -225,9 +225,13 @@ impl PolishOrigins {
     }
 
     fn reset(&mut self, land: &Land, poses: &[Pose], moving: usize, w: f64, h: f64) {
+        self.reset_excluding(land, poses, &[moving], w, h);
+    }
+
+    fn reset_excluding(&mut self, land: &Land, poses: &[Pose], excluded: &[usize], w: f64, h: f64) {
         self.rows.fill(0);
         for (i, p) in poses.iter().enumerate() {
-            if i == moving {
+            if excluded.contains(&i) {
                 continue;
             }
             // Strict overlap excludes edge contact, which is a legal placement.
@@ -443,6 +447,7 @@ struct Search {
     electric: Vec<usize>,
     radius: Vec<f64>,
     weights: Vec<f64>,
+    weighted_producers: Vec<usize>,
     has_shares: Vec<bool>,
     flat_shares: Vec<f64>,
     store_cx: Vec<f64>,
@@ -516,7 +521,10 @@ impl Search {
             if squared < nearest {
                 nearest = squared;
             }
-            arrival += self.flat_shares[base + s] * squared.sqrt();
+            let sh = self.flat_shares[base + s];
+            if sh > 0.0 {
+                arrival += sh * squared.sqrt();
+            }
         }
         weight * (nearest.sqrt() + arrival) * 0.5
     }
@@ -524,11 +532,11 @@ impl Search {
         if self.input.store_count == 0 {
             return 0.0;
         }
-        (0..self.input.producer_count).map(|i| self.cost(i)).sum()
+        self.weighted_producers.iter().map(|&i| self.cost(i)).sum()
     }
     fn total_cost_into(&self, out: &mut [f64]) -> f64 {
         let mut sum = 0.0;
-        for i in 0..self.input.producer_count {
+        for &i in &self.weighted_producers {
             let c = self.cost(i);
             out[i] = c;
             sum += c;
@@ -790,7 +798,6 @@ impl Search {
                 } else {
                     cost_cache[i] + j.map_or(0.0, |k| cost_cache[k])
                 };
-                let new_overlap = grid.changed_area(&self.poses, i, j);
                 let mut next_i = 0.0;
                 let mut next_j = 0.0;
                 let next_cost = if store_move {
@@ -801,22 +808,50 @@ impl Search {
                     next_i + next_j
                 };
                 let dc = next_cost - old_cost;
-                let da = new_overlap - old_overlap;
-                let delta = dc + self.input.penalty * da;
-                let accept = if delta <= 0.0 {
-                    true
-                } else {
+                let mut new_overlap = 0.0;
+                let mut da = 0.0;
+                let accept = if old_overlap == 0.0 && dc > 0.0 {
+                    // With zero prior overlap, new_overlap >= 0 implies delta >= dc > 0.
+                    // Consume the same RNG draw first; if even dc alone fails acceptance,
+                    // skip the spatial-hash overlap query completely.
                     let roll = self.random();
                     let phase = step as f64 * inv_iters;
                     let one_minus = 1.0 - phase;
                     let temp = (self.input.temperature * one_minus * one_minus * one_minus).max(0.005);
-                    let scaled = delta / temp;
-                    // RNG has 32 bits: probabilities below 2^-32 cannot beat
-                    // a positive draw. Preserve the zero draw and RNG stream.
-                    if scaled > 22.18070977791825 && roll > 0.0 {
+                    let dc_scaled = dc / temp;
+                    if (dc_scaled > 22.18070977791825 && roll > 0.0) || roll >= (-dc_scaled).exp() {
                         false
                     } else {
-                        roll < (-scaled).exp()
+                        new_overlap = grid.changed_area(&self.poses, i, j);
+                        da = new_overlap;
+                        let delta = dc + self.input.penalty * da;
+                        let scaled = delta / temp;
+                        if scaled > 22.18070977791825 && roll > 0.0 {
+                            false
+                        } else {
+                            roll < (-scaled).exp()
+                        }
+                    }
+                } else {
+                    new_overlap = grid.changed_area(&self.poses, i, j);
+                    da = new_overlap - old_overlap;
+                    let delta = dc + self.input.penalty * da;
+                    if delta <= 0.0 {
+                        true
+                    } else {
+                        let roll = self.random();
+                        let phase = step as f64 * inv_iters;
+                        let one_minus = 1.0 - phase;
+                        let temp =
+                            (self.input.temperature * one_minus * one_minus * one_minus).max(0.005);
+                        let scaled = delta / temp;
+                        // RNG has 32 bits: probabilities below 2^-32 cannot beat
+                        // a positive draw. Preserve the zero draw and RNG stream.
+                        if scaled > 22.18070977791825 && roll > 0.0 {
+                            false
+                        } else {
+                            roll < (-scaled).exp()
+                        }
                     }
                 };
                 if accept {
@@ -893,10 +928,6 @@ impl Search {
         if budget == 0 {
             return;
         }
-        let mut grid = Occupancy::new(&self.input.cells, self.poses.len());
-        for (i, &r) in self.poses.iter().enumerate() {
-            grid.index(i, r, true);
-        }
         let mut order: Vec<_> = self
             .movable
             .iter()
@@ -917,6 +948,7 @@ impl Search {
                     && self.radius[i] == 0.0
             })
             .collect();
+        let mut origins = PolishOrigins::new(&self.land);
         for i in order {
             if budget == 0 {
                 break;
@@ -994,47 +1026,98 @@ impl Search {
                         .total_cmp(&self.input.rectangles[a].weight)
                 });
                 let saved: Vec<_> = blockers.iter().map(|&k| self.poses[k]).collect();
-                grid.index(i, old, false);
-                for (&k, &p) in blockers.iter().zip(&saved) {
-                    grid.index(k, p, false);
-                }
                 self.poses[i] = r;
-                grid.index(i, r, true);
                 let mut spent = 0.0;
                 let mut placed = 0;
                 for (&j, &shape) in blockers.iter().zip(&saved) {
                     let mut best_cost = allowance - spent;
+                    if best_cost <= 1e-8 {
+                        break;
+                    }
                     let mut best = None;
-                    for y in self.land.top
-                        ..=self.land.top + self.land.height as i32 - (shape.h * 4.0) as i32
-                    {
-                        for x in self.land.left
-                            ..=self.land.left + self.land.width as i32 - (shape.w * 4.0) as i32
+                    origins.reset_excluding(
+                        &self.land,
+                        &self.poses,
+                        &blockers[placed..],
+                        shape.w,
+                        shape.h,
+                    );
+                    let w = self.weights[j];
+                    if w > 0.0 && best_cost.is_finite() {
+                        let scale = if self.has_shares[j] {
+                            let sc = self.input.store_count;
+                            let sum_s: f64 = self.flat_shares[j * sc..(j + 1) * sc].iter().sum();
+                            0.5 * (1.0 + sum_s)
+                        } else {
+                            1.0
+                        };
+                        let max_x = (self.land.left + self.land.width as i32) as f64 - shape.w * 4.0;
+                        let max_y = (self.land.top + self.land.height as i32) as f64 - shape.h * 4.0;
+                        for s in self.input.producer_count
+                            ..self.input.producer_count + self.input.store_count
                         {
-                            self.poses[j] = Pose {
-                                x: x as f64 / 4.0,
-                                y: y as f64 / 4.0,
-                                ..shape
-                            };
-                            let cost = self.cost(j);
-                            if cost < best_cost - 1e-8
-                                && self.valid_position(j)
-                                && grid.nearby_area(&self.poses, j, usize::MAX) < 1e-8
-                            {
-                                best_cost = cost;
-                                best = Some(self.poses[j]);
-                                if cost == 0.0 {
-                                    break;
+                            let store = self.poses[s];
+                            let radius = best_cost / (w * scale);
+                            let left = ((store.cx() - radius - shape.w / 2.0) * 4.0)
+                                .ceil()
+                                .max(self.land.left as f64) as i32;
+                            let right = ((store.cx() + radius - shape.w / 2.0) * 4.0)
+                                .floor()
+                                .min(max_x) as i32;
+                            let top = ((store.cy() - radius - shape.h / 2.0) * 4.0)
+                                .ceil()
+                                .max(self.land.top as f64) as i32;
+                            let bottom = ((store.cy() + radius - shape.h / 2.0) * 4.0)
+                                .floor()
+                                .min(max_y) as i32;
+                            if left > right || top > bottom {
+                                continue;
+                            }
+                            let first = (left - self.land.left) as usize;
+                            let last = (right - self.land.left) as usize;
+                            for y in top..=bottom {
+                                for col in
+                                    origins.unvisited((y - self.land.top) as usize, first, last)
+                                {
+                                    let x = self.land.left + col as i32;
+                                    self.poses[j] = Pose {
+                                        x: x as f64 / 4.0,
+                                        y: y as f64 / 4.0,
+                                        ..shape
+                                    };
+                                    let cost = self.cost(j);
+                                    if cost < best_cost - 1e-8 && self.valid_position(j) {
+                                        best_cost = cost;
+                                        best = Some(self.poses[j]);
+                                    }
                                 }
                             }
                         }
-                        if best_cost == 0.0 {
-                            break;
+                    } else {
+                        let max_col = self.land.width.saturating_sub((shape.w * 4.0) as usize);
+                        let max_row = self.land.height.saturating_sub((shape.h * 4.0) as usize);
+                        'scan: for row in 0..=max_row {
+                            let y = self.land.top + row as i32;
+                            for col in origins.unvisited(row, 0, max_col) {
+                                let x = self.land.left + col as i32;
+                                self.poses[j] = Pose {
+                                    x: x as f64 / 4.0,
+                                    y: y as f64 / 4.0,
+                                    ..shape
+                                };
+                                let cost = self.cost(j);
+                                if cost < best_cost - 1e-8 && self.valid_position(j) {
+                                    best_cost = cost;
+                                    best = Some(self.poses[j]);
+                                    if cost == 0.0 {
+                                        break 'scan;
+                                    }
+                                }
+                            }
                         }
                     }
                     if let Some(p) = best {
                         self.poses[j] = p;
-                        grid.index(j, p, true);
                         spent += best_cost;
                         placed += 1;
                     } else {
@@ -1044,15 +1127,9 @@ impl Search {
                 if placed == blockers.len() {
                     break;
                 }
-                grid.index(i, r, false);
                 self.poses[i] = old;
-                grid.index(i, old, true);
-                for (n, (&k, &p)) in blockers.iter().zip(&saved).enumerate() {
-                    if n < placed {
-                        grid.index(k, self.poses[k], false);
-                    }
+                for (&k, &p) in blockers.iter().zip(&saved) {
                     self.poses[k] = p;
-                    grid.index(k, p, true);
                 }
             }
         }
@@ -1395,6 +1472,7 @@ pub fn refine_json(json: &str) -> Result<String, String> {
     let store_cx: Vec<f64> = (pc..pc + sc).map(|s| poses[s].cx()).collect();
     let store_cy: Vec<f64> = (pc..pc + sc).map(|s| poses[s].cy()).collect();
     let weights: Vec<f64> = input.rectangles.iter().map(|r| r.weight).collect();
+    let weighted_producers: Vec<usize> = (0..pc).filter(|&i| weights[i] > 0.0).collect();
     let has_shares: Vec<bool> = input
         .rectangles
         .iter()
@@ -1444,6 +1522,7 @@ pub fn refine_json(json: &str) -> Result<String, String> {
         electric,
         radius,
         weights,
+        weighted_producers,
         has_shares,
         flat_shares,
         store_cx,

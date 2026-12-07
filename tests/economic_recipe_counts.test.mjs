@@ -123,3 +123,13 @@ test('a provisional fit can drop both jobs in one workshop while retaining the f
     assert.equal(counts.get('syrup'),1);
     assert.equal(priceIdleWorkshop(highs,p,new Map([['fruit',3]]),14.9),null);
 });
+
+test('upperOnly falls back to <= when exact site counts are infeasible',()=>{
+    const p=sample();
+    p.lp=p.lp.replace('Bounds',' cap: x1 + x3 <= 1\nBounds');
+    const counts=new Map([['fruit',2]]);
+    assert.equal(economicCountNeighborhood(highs,p,counts),null);
+    const local=economicCountNeighborhood(highs,p,counts,0,{upperOnly:true});
+    assert.equal(local?.continuousRestricted,true);
+    assert.equal(highs.solve(local.lp).ObjectiveValue,5);
+});

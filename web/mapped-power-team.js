@@ -32,7 +32,7 @@ export function addDeliveryHelpers(team, plan, layout, hauling, recipes, limit, 
         const otherBusy = Math.max(0, (s.busy || 0) - haulBusy);
         return sum + Math.max(0, 1 - otherBusy);
     }, 0);
-    const dedicatedCouriers = Math.max(1, Math.round(effectiveCouriers));
+    const dedicatedCouriers = Math.max(0, Math.floor(effectiveCouriers + 0.15));
     const peak = evaluateDeliveryPeaks({
         layout, hauling, recipes, dedicatedCouriers, totalTeam: team.shifts.length, limit,
     });

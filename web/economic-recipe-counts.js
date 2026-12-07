@@ -28,16 +28,19 @@ function dispatchShares(parsed,recipes,original,mapped) {
 // The best LP value for each proposed worker pool is an upper bound on its
 // use even when routes, measured dispatch or crop jobs change. Reuse one
 // simplex basis while pricing all pools. A timeout simply drops that row.
-function pricePoolsOnLp(highs, lp, pools) {
-    if (!pools.length) return;
+export function pricePoolsOnLp(highs, lp, pools) {
+    if (!pools.length) return [];
     const model = highs.createModel({format:'lp',data:lp});
+    const uppers = new Array(pools.length).fill(undefined);
     try {
         const count = model.getDimensions().numCols;
         const native = new Map(Array.from({length:count},(_,i)=>[Number(model.getColName(i).slice(1)),i]));
         model.changeColsCost({kind:'range',from:0,to:count-1},Array(count).fill(0));
         let previous = [];
-        for (const pool of pools) {
-            const terms = pool.terms.map(([v,c])=>[native.get(v),c]).sort(([a],[b])=>a-b);
+        for (let pi = 0; pi < pools.length; pi++) {
+            const pool = pools[pi];
+            const termsList = pool.terms ?? pool;
+            const terms = termsList.map(([v,c])=>[native.get(v),c]).sort(([a],[b])=>a-b);
             if (terms.some(([v])=>v==null)) continue;
             if (previous.length) model.changeColsCost({kind:'set',indices:previous},previous.map(()=>0));
             previous = terms.map(([v])=>v);
@@ -45,65 +48,114 @@ function pricePoolsOnLp(highs, lp, pools) {
             model.zeroAllClocks();
             model.run();
             if (model.getModelStatus()===highs.constants.modelStatus.optimal) {
-                pool.upper = model.getObjectiveValue()+1e-9;
+                const u = model.getObjectiveValue()+1e-9;
+                uppers[pi] = u;
+                if (pool && typeof pool === 'object' && !Array.isArray(pool)) pool.upper = u;
             }
         }
     } finally {
         model.dispose();
     }
+    return uppers;
+}
+
+function buildStagePoolEntries(problem, pools, parsed) {
+    const ranges = problem.stage_var_ranges;
+    if (!(ranges?.length > 1) || !parsed) return null;
+    const byStage = new Map();
+    const globalPools = [];
+    for (const pool of pools) {
+        const k = pool.stageIdx ?? -1;
+        if (k >= 0 && k < ranges.length) {
+            if (!byStage.has(k)) byStage.set(k, []);
+            byStage.get(k).push(pool);
+        } else {
+            globalPools.push(pool);
+        }
+    }
+    const stages = [];
+    for (const [k, sPools] of byStage) {
+        const [lo, hi] = ranges[k];
+        const rLines = [];
+        for (let r = 0; r < parsed.rows.length; r++) {
+            const {coefficients, lo: rLo, hi: rHi} = parsed.rows[r];
+            if (!coefficients.length || !coefficients.every(([v]) => v >= lo && v < hi)) continue;
+            const lhs = coefficients.map(([v, c]) => `${c < 0 ? '-' : '+'} ${Math.abs(c)} x${v}`).join(' ');
+            if (rLo === rHi && Number.isFinite(rLo)) rLines.push(` c${rLines.length}: ${lhs} = ${rLo}`);
+            else {
+                if (Number.isFinite(rLo)) rLines.push(` c${rLines.length}: ${lhs} >= ${rLo}`);
+                if (Number.isFinite(rHi)) rLines.push(` c${rLines.length}: ${lhs} <= ${rHi}`);
+            }
+        }
+        const bLines = [];
+        for (let v = lo; v < hi; v++) {
+            const [vLo, vHi] = parsed.bounds[v];
+            bLines.push(Number.isFinite(vHi) ? ` ${vLo} <= x${v} <= ${vHi}` : ` x${v} >= ${vLo}`);
+        }
+        const sLp = `Maximize\n obj: 0 x${lo}\nSubject To\n${rLines.join('\n')}\nBounds\n${bLines.join('\n')}\nEnd\n`;
+        stages.push({ k, sLp, sPools });
+    }
+    return { stages, globalPools };
 }
 
 function workerPoolBounds(highs, problem, pools, parsed = null) {
     if (!pools.length) return;
-    const ranges = problem.stage_var_ranges;
-    if (ranges?.length > 1 && parsed) {
-        const byStage = new Map();
-        const globalPools = [];
-        for (const pool of pools) {
-            const k = pool.stageIdx ?? -1;
-            if (k >= 0 && k < ranges.length) {
-                if (!byStage.has(k)) byStage.set(k, []);
-                byStage.get(k).push(pool);
-            } else {
-                globalPools.push(pool);
-            }
-        }
-        for (const [k, sPools] of byStage) {
-            const [lo, hi] = ranges[k];
-            const rLines = [];
-            for (let r = 0; r < parsed.rows.length; r++) {
-                const {coefficients, lo: rLo, hi: rHi} = parsed.rows[r];
-                if (!coefficients.length || !coefficients.every(([v]) => v >= lo && v < hi)) continue;
-                const lhs = coefficients.map(([v, c]) => `${c < 0 ? '-' : '+'} ${Math.abs(c)} x${v}`).join(' ');
-                if (rLo === rHi && Number.isFinite(rLo)) rLines.push(` c${rLines.length}: ${lhs} = ${rLo}`);
-                else {
-                    if (Number.isFinite(rLo)) rLines.push(` c${rLines.length}: ${lhs} >= ${rLo}`);
-                    if (Number.isFinite(rHi)) rLines.push(` c${rLines.length}: ${lhs} <= ${rHi}`);
-                }
-            }
-            const bLines = [];
-            for (let v = lo; v < hi; v++) {
-                const [vLo, vHi] = parsed.bounds[v];
-                bLines.push(Number.isFinite(vHi) ? ` ${vLo} <= x${v} <= ${vHi}` : ` x${v} >= ${vLo}`);
-            }
-            const sLp = `Maximize\n obj: 0 x${lo}\nSubject To\n${rLines.join('\n')}\nBounds\n${bLines.join('\n')}\nEnd\n`;
-            pricePoolsOnLp(highs, sLp, sPools);
-        }
-        if (globalPools.length) {
-            pricePoolsOnLp(highs, problem.lp.replace(/\nGeneral\n[\s\S]*?\nEnd/,'\nEnd'), globalPools);
+    const split = buildStagePoolEntries(problem, pools, parsed);
+    if (split) {
+        for (const { sLp, sPools } of split.stages) pricePoolsOnLp(highs, sLp, sPools);
+        if (split.globalPools.length) {
+            pricePoolsOnLp(highs, problem.lp.replace(/\nGeneral\n[\s\S]*?\nEnd/,'\nEnd'), split.globalPools);
         }
         return;
     }
     pricePoolsOnLp(highs, problem.lp.replace(/\nGeneral\n[\s\S]*?\nEnd/,'\nEnd'), pools);
 }
 
+async function workerPoolBoundsAsync(highs, problem, pools, parsed, evalPoolBounds) {
+    if (!pools.length) return;
+    const split = evalPoolBounds ? buildStagePoolEntries(problem, pools, parsed) : null;
+    if (!split) {
+        workerPoolBounds(highs, problem, pools, parsed);
+        return;
+    }
+    const jobs = [];
+    let firstLocal = true;
+    for (const { sLp, sPools } of split.stages) {
+        if (firstLocal) {
+            firstLocal = false;
+            jobs.push({ local: true, sLp, sPools });
+        } else {
+            jobs.push({
+                local: false,
+                sPools,
+                promise: evalPoolBounds(sLp, sPools.map(p => p.terms)).then(uppers => {
+                    if (Array.isArray(uppers)) {
+                        for (let i = 0; i < sPools.length; i++) {
+                            if (Number.isFinite(uppers[i])) sPools[i].upper = uppers[i];
+                        }
+                    } else {
+                        pricePoolsOnLp(highs, sLp, sPools);
+                    }
+                }),
+            });
+        }
+    }
+    for (const job of jobs) {
+        if (job.local) pricePoolsOnLp(highs, job.sLp, job.sPools);
+    }
+    if (split.globalPools.length) {
+        pricePoolsOnLp(highs, problem.lp.replace(/\nGeneral\n[\s\S]*?\nEnd/,'\nEnd'), split.globalPools);
+    }
+    await Promise.all(jobs.filter(j => !j.local).map(j => j.promise));
+}
+
 // Solve the smaller material-balance and physical-capacity problem before
 // choosing the individual workers. A pattern is only a proposal for the full
 // planner, which still chooses staffing, routes and ingredient availability.
-export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5,maxNodes=256,multiStageTight=false,lastStageOnly=false,lastStagesCount=null,allowContinuousWorkshops=false,mipHeuristicEffort=null,mipRelGap=0.0001,incomeTarget=null}={}) {
+function prepareEconomicRecipeCounts(highs, problem, {input,timeLimit=1.5,multiStageTight=false,allowContinuousWorkshops=false}={}) {
     if (!(timeLimit>0) || !problem.production_only || !problem.recipe_options?.length ||
         !Array.isArray(problem.integer_groups) || problem.variables!==problem.variable_keys?.length) return null;
-    const parsed = parseLinearLp(problem.lp,problem.variables);
+    const parsed = parseLinearLp(problem.lp,problem.variables,false,false);
     if (!parsed || parsed.bounds.some(([lo])=>lo<0)) return null;
     const mapped = new Map(), original = new Map(), bounds = new Map();
     const groups = new Map(), index = new Map(problem.variable_keys.map((key,i)=>[key,i]));
@@ -170,7 +222,27 @@ export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5,maxNod
     // original LP. Negative terms can be omitted for an upper bound.
     const residual = parsed.costs.flatMap((c,v)=>c>0 && !mapped.has(v)?[[v,c]]:[]);
     const scale = residual.reduce((largest,[,c])=>Math.max(largest,c),0);
-    const excess = scale ? {terms:residual.map(([v,c])=>[v,c/scale])} : null;
+    const excessPools = [];
+    if (scale) {
+        const ranges = problem.stage_var_ranges;
+        if (ranges?.length > 1) {
+            const byStage = new Map();
+            const globalTerms = [];
+            for (const [v, c] of residual) {
+                const k = ranges.findIndex(([lo, hi]) => v >= lo && v < hi);
+                if (k >= 0) {
+                    if (!byStage.has(k)) byStage.set(k, []);
+                    byStage.get(k).push([v, c / scale]);
+                } else {
+                    globalTerms.push([v, c / scale]);
+                }
+            }
+            for (const [stageIdx, terms] of byStage) excessPools.push({ stageIdx, terms });
+            if (globalTerms.length) excessPools.push({ terms: globalTerms });
+        } else {
+            excessPools.push({ terms: residual.map(([v, c]) => [v, c / scale]) });
+        }
+    }
     for (const [column,variables] of original) {
         const cost = Math.max(...variables.map(v=>parsed.costs[v]));
         if (cost) objective.set(column,cost);
@@ -243,8 +315,13 @@ export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5,maxNod
         const stageIdx = g.stage ? Number(g.stage.slice(1, -1)) : -1;
         pools.push({stageIdx,columns:[[g.rate,g.seconds]],terms:original.get(g.rate).map(v=>[v,g.seconds])});
     }
-    workerPoolBounds(highs,problem,excess ? [...pools,excess] : pools,parsed);
-    if (excess && !Number.isFinite(excess.upper)) return null;
+    const allPools = [...pools, ...excessPools];
+    return { parsed, addRow, objective, rows, bounds, recipes, pools, pooledSites, activeCols, scale, excessPools, allPools };
+}
+
+function finishEconomicRecipeCounts(highs, prep, {maxNodes=256,lastStageOnly=false,lastStagesCount=null,mipHeuristicEffort=null,mipRelGap=0.0001,mipHeuristicRunRens=null,mipHeuristicRunRins=null,mipHeuristicRunFeasibilityJump=null,mipAllowCutSeparationAtNodes=null,mipPscostMinReliable=null,mipDetectSymmetry=null,randomSeed=null,mipMaxStartNodes=null,relaxedTolerance=false}={}) {
+    const { addRow, objective, rows, bounds, recipes, pools, pooledSites, activeCols, scale, excessPools } = prep;
+    if (excessPools.some(ep => !Number.isFinite(ep.upper))) return null;
     for (const pool of pools) if (Number.isFinite(pool.upper)) addRow(pool.columns,'<=',pool.upper);
     for (const g of recipes) addRow([[g.rate,g.seconds],[g.site,-1]],'<=',0);
     // Dispatched worker shares are fractional. The separate native reservation
@@ -298,7 +375,7 @@ export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5,maxNod
     try {
         // The compact model can cheaply compare hundreds of building-count patterns.
         const effort = mipHeuristicEffort != null ? mipHeuristicEffort : (lastStageOnly ? 0 : null);
-        model.options.set({mip_max_nodes:maxNodes,mip_rel_gap:mipRelGap,...(effort != null ? {mip_heuristic_effort:effort} : {})});
+        model.options.set({mip_max_nodes:maxNodes,mip_rel_gap:mipRelGap,...(effort != null ? {mip_heuristic_effort:effort} : {}),...(mipHeuristicRunRens != null ? {mip_heuristic_run_rens:mipHeuristicRunRens} : {}),...(mipHeuristicRunRins != null ? {mip_heuristic_run_rins:mipHeuristicRunRins} : {}),...(mipHeuristicRunFeasibilityJump != null ? {mip_heuristic_run_feasibility_jump:mipHeuristicRunFeasibilityJump} : {}),...(mipAllowCutSeparationAtNodes != null ? {mip_allow_cut_separation_at_nodes:mipAllowCutSeparationAtNodes} : {}),...(mipPscostMinReliable != null ? {mip_pscost_minreliable:mipPscostMinReliable} : {}),...(mipDetectSymmetry != null ? {mip_detect_symmetry:mipDetectSymmetry} : {}),...(randomSeed != null ? {random_seed:randomSeed} : {}),...(mipMaxStartNodes != null ? {mip_max_start_nodes:mipMaxStartNodes} : {}),...(relaxedTolerance ? {primal_feasibility_tolerance:1e-7,dual_feasibility_tolerance:1e-7} : {})});
         model.run();
         if (model.getModelStatus()===highs.constants.modelStatus.infeasible) {
             return Object.assign(new Map(),{infeasible:true});
@@ -328,15 +405,30 @@ export function economicRecipeCounts(highs, problem, {input,timeLimit=1.5,maxNod
         // can certify income. Its primal solution supplies site hints.
         const dual = model.info.get('mip_dual_bound');
         const objVal = model.getObjectiveValue();
+        const excessUpper = excessPools.reduce((sum, ep) => sum + (ep.upper || 0), 0);
         if (Number.isFinite(objVal))
-            selected.objective = objVal + (excess?.upper || 0) * scale;
+            selected.objective = objVal + excessUpper * scale;
         if (Number.isFinite(dual) && dual<1e25)
-            selected.upper = Math.max(dual,objVal)+(excess?.upper || 0)*scale+1e-7;
+            selected.upper = Math.max(dual,objVal)+excessUpper*scale+1e-7;
         selected.proven = model.getModelStatus() === highs.constants.modelStatus.optimal;
         return (selected.size || Number.isFinite(selected.upper)) ? selected : null;
     } finally {
         model.dispose();
     }
+}
+
+export function economicRecipeCounts(highs, problem, opts = {}) {
+    const prep = prepareEconomicRecipeCounts(highs, problem, opts);
+    if (!prep) return null;
+    workerPoolBounds(highs, problem, prep.allPools, prep.parsed);
+    return finishEconomicRecipeCounts(highs, prep, opts);
+}
+
+export async function economicRecipeCountsAsync(highs, problem, opts = {}) {
+    const prep = prepareEconomicRecipeCounts(highs, problem, opts);
+    if (!prep) return null;
+    await workerPoolBoundsAsync(highs, problem, prep.allPools, prep.parsed, opts.evalPoolBounds);
+    return finishEconomicRecipeCounts(highs, prep, opts);
 }
 
 function fixedRecipeSites(problem) {
@@ -354,13 +446,14 @@ function fixedRecipeSites(problem) {
 // Condition the executable model on the proposed site counts, then select
 // worker alternatives using its continuous relaxation. These additional rows
 // make a local search. They supply no global income bound.
-export function economicCountNeighborhood(highs,problem,counts,minimumIncome=0) {
+export function economicCountNeighborhood(highs,problem,counts,minimumIncome=0,{upperOnly=false}={}) {
     if (!counts?.size || !Number.isFinite(minimumIncome) || minimumIncome<0 || !problem.production_only ||
         !Array.isArray(problem.integer_groups) || !problem.recipe_options?.length) return null;
     const {sites,shared}=fixedRecipeSites(problem);
     if ([...counts].some(([name,n])=>!sites.has(name)||!Number.isSafeInteger(n)||n<0)) return null;
+    const op = upperOnly ? '<=' : '=';
     const rows = [...sites].map(([name,columns],i)=>
-        ` local_sites_${i}: ${columns.map(v=>'x'+v).join(' + ')} = ${counts.get(name) || 0}`);
+        ` local_sites_${i}: ${columns.map(v=>'x'+v).join(' + ')} ${op} ${counts.get(name) || 0}`);
     const earnings = expression(problem.primary_objective.map(([v,c])=>['x'+v,c]));
     if(minimumIncome>0)rows.push(` local_income: ${earnings} >= ${minimumIncome}`);
     const restrict = () => problem.lp.replace('\nBounds\n','\n'+rows.join('\n')+'\nBounds\n');
@@ -370,7 +463,7 @@ export function economicCountNeighborhood(highs,problem,counts,minimumIncome=0) 
     for (const [rate,name,,source,electric] of problem.recipe_options) {
         const key = problem.variable_keys[rate];
         if (source || electric || shared.has(name) || !key.includes('__byowned:') || relaxation.Columns['x'+rate]?.Primal>1e-10) continue;
-        const site = index.get('units:'+key.slice(5));
+        const site = index.get(key.replace(/^((?:s\d+:)?)(?:rate:)/, '$1units:'));
         if (site!=null) rows.push(` local_worker_${site}: x${site} = 0`);
     }
     // The relaxation also bounds the subsequently restricted worker choices.

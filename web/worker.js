@@ -16,7 +16,8 @@ import {searchRecipeSwitches,validateWorkshopCapacity} from './recipe-switch-sea
 import {refineStaffing, refineClimate} from './staffing-search.js';
 import {economicWorkers} from './economic-parallel.js';
 import {comparePlans} from './opportunity-comparison.js';
-import {planMultiStage, defaultSolveSingleStage, applyFutureRvProcessing} from './multi-stage-plan.js?v=multi-stage-136';
+import {planMultiStage, defaultSolveSingleStage, applyFutureRvProcessing, finalizeSteadyStatePlan, evalLevelUpLpDays, evalSwProbLp, evalMultiStageLpProbe, solveJointMipCandidate} from './multi-stage-plan.js?v=multi-stage-160';
+import {economicRecipeCounts, pricePoolsOnLp} from './economic-recipe-counts.js';
 
 const plannerWorkerUrl = import.meta.url;
 const load = new URL(plannerWorkerUrl).search;
@@ -49,7 +50,7 @@ let highsCompiled = null;
 let highsRuntime = null;
 function loadHighsBytes() {
     if (!highsBytes) {
-        highsBytes = fetch(new URL('./vendor/highs/highs.wasm', import.meta.url)).then(r => {
+        highsBytes = fetch(new URL('./vendor/highs/highs.wasm' + load, import.meta.url)).then(r => {
             if (!r.ok) throw new Error(`Could not load HiGHS (${r.status})`);
             return r.arrayBuffer();
         });
@@ -64,11 +65,23 @@ function loadHighsModule() {
     }
     return highsCompiled ?? Promise.resolve(null);
 }
-async function newHighs() {
-    loadHighsBytes();
+async function newHighs(wasmMod = null) {
+    if (!wasmMod) loadHighsBytes();
     if (!highsRuntime) {
         highsRuntime = (async () => {
             const { default: highsModule } = await import(new URL('./vendor/highs/highs.mjs' + load, import.meta.url).href);
+            if (wasmMod) {
+                return highsModule({
+                    instantiateWasm(imports, callback) {
+                        WebAssembly.instantiate(wasmMod, imports)
+                            .then(instance => callback(instance, wasmMod))
+                            .catch(() => {});
+                        return {};
+                    },
+                    print: () => {},
+                    printErr: line => console.warn(line),
+                });
+            }
             return highsModule({ wasmBinary: await highsBytes, print: () => {}, printErr: line => console.warn(line) });
         })().catch(error => { highsRuntime = null; throw error; });
     }
@@ -205,7 +218,7 @@ async function exactPlanJson(pkg, payload, step = () => {}, first = () => {}, co
     // A measured shift that passed the full audit is a starting solution for
     // the wider search. Its open proof gap is not a reason to discard it.
     const searchInput=checkedShift
-        ? {...input,compact_dispatch:true,always_running_recipes:checkedShift.active_continuous_recipes}
+        ? {...input,compact_dispatch:true,always_running_recipes:checkedShift.continuous_checked_recipes?.length ? checkedShift.continuous_checked_recipes : checkedShift.active_continuous_recipes}
         : {...input,compact_dispatch:true};
     if(checkedShift)seed={...checkedShift.comparison_seed,goals:checkedShift.comparison_goals,
         currencyTarget:checkedShift.rate_per_second,upperBounds:checkedShift.continuous_upper_bounds};
@@ -244,6 +257,13 @@ async function exactPlanJson(pkg, payload, step = () => {}, first = () => {}, co
             top=null;
         }
         const plan=await solveTrial(trial);
+        if (checkedShift?.success && plan?.success && !plan.proven_optimal
+            && comparePlans(checkedShift, plan, input, input, 1e-8).direction <= 0) {
+            const tightUpper = Math.min(checkedShift.upper_bound ?? Infinity, plan.upper_bound ?? Infinity);
+            return Number.isFinite(tightUpper)
+                ? { ...checkedShift, upper_bound: Math.max(checkedShift.rate_per_second, tightUpper) }
+                : checkedShift;
+        }
         seed = plan.comparison_seed ? {...plan.comparison_seed, upperBounds:plan.continuous_upper_bounds,
             currencyTarget:plan.comparison_goals?.currency_value, goals:plan.comparison_goals} : null;
         return plan;
@@ -254,8 +274,14 @@ async function exactPlanJson(pkg, payload, step = () => {}, first = () => {}, co
         return checkedShift;
     });
     if(checkedShift && (!plan.success || comparePlans(checkedShift,plan,input,input,1e-8).direction<0)){
-        plan=checkedShift;
+        const tightUpper = Math.min(checkedShift.upper_bound ?? Infinity, plan?.upper_bound ?? Infinity);
+        plan = Number.isFinite(tightUpper)
+            ? { ...checkedShift, upper_bound: Math.max(checkedShift.rate_per_second, tightUpper) }
+            : checkedShift;
         top=null;
+    } else if (checkedShift?.success && plan?.success && Number.isFinite(checkedShift.upper_bound)) {
+        const tightUpper = Math.min(checkedShift.upper_bound, plan.upper_bound ?? Infinity);
+        plan = { ...plan, upper_bound: Math.max(plan.rate_per_second, tightUpper) };
     }
     if (plan.success && top) first(top);
     step('continuous_production', plan.success ? 'done' : 'fail');
@@ -1029,12 +1055,13 @@ function usesWorkshopCapacitySearch(input) {
     return !input.level_up && !input.level_up_strategy && !input.prioritize_byproducts;
 }
 
-async function withRecipeSwitches(pkg,input,baseline,progress=()=>{},timed=false,workshopProof) {
+async function withRecipeSwitches(pkg,input,baseline,progress=()=>{},timed=false,workshopProof,allowPool=true) {
     if(!timed && baseline.success && usesWorkshopCapacitySearch(input)){
-        const wasmModule=await loadHighsModule();
-        const workers=economicWorkers(load,{wasmModule});
+        if(!input.level_up_preview?.cost?.length || !baseline.comparison_seed || !baseline.comparison_goals)return baseline;
+        const wasmModule=allowPool ? await loadHighsModule() : null;
+        const workers=allowPool ? economicWorkers(load,{wasmModule}) : { callbacks: {}, close() {} };
         try{
-            const {searchWorkshopCapacity}=await import('./workshop-capacity.js');
+            const {searchWorkshopCapacity}=await import('./workshop-capacity.js?v=fast-3');
             const highs=await newHighs();
             const validate=(trial,plan,previous)=>validateWorkshopCapacity(trial,plan,previous,model=>highs.solve(model.lp,{mip_rel_gap:0}));
             const selected=await searchWorkshopCapacity(pkg,highs,input,baseline,{validate,progress,...workers.callbacks});
@@ -1214,61 +1241,242 @@ self.onmessage = async (event) => {
             self.postMessage({ id, ok: true, result: null });
             return;
         }
-        const solveStageWithSwitches = async (p, h, stageInput, opts) => {
+        const solveStageWithSwitches = async (p, h, stageInput, opts, allowPool = true) => {
             let plan = await defaultSolveSingleStage(p, h, stageInput, opts);
-            if (plan?.success && !opts?.skipStaffingRefine && stageInput.always_running && switchingWorkshops(stageInput).length > 0) {
-                plan = await withRecipeSwitches(p, stageInput, plan);
+            if (plan?.success && !opts?.skipRecipeSwitches && stageInput.always_running && switchingWorkshops(stageInput).length > 0) {
+                plan = await withRecipeSwitches(p, stageInput, plan, undefined, false, undefined, allowPool);
+                if (plan?.success) plan = { ...plan, _switchesApplied: true };
             }
             return plan;
         };
+        if (type === 'eval_lp_days') {
+            const highs = await newHighs(event.data.wasmModule || null);
+            const days = evalLevelUpLpDays(pkg, highs, JSON.parse(payload));
+            self.postMessage({ id, ok: true, result: JSON.stringify(days) });
+            return;
+        }
+        if (type === 'eval_counts') {
+            const highs = await newHighs(event.data.wasmModule || null);
+            const { problem, options } = JSON.parse(payload);
+            const res = economicRecipeCounts(highs, problem, options);
+            self.postMessage({
+                id,
+                ok: true,
+                result: JSON.stringify(res ? {
+                    entries: [...res],
+                    upper: res.upper,
+                    objective: res.objective,
+                    proven: res.proven,
+                    infeasible: Boolean(res.infeasible),
+                } : null),
+            });
+            return;
+        }
+        if (type === 'eval_sw_lp') {
+            const highs = await newHighs(event.data.wasmModule || null);
+            const { swInpJson, floorsJson, isRosterPlan } = JSON.parse(payload);
+            const res = evalSwProbLp(pkg, highs, swInpJson, floorsJson, isRosterPlan);
+            self.postMessage({ id, ok: true, result: JSON.stringify(res) });
+            return;
+        }
+        if (type === 'eval_pool_bounds') {
+            const highs = await newHighs(event.data.wasmModule || null);
+            const { lp, pools } = typeof payload === 'string' ? JSON.parse(payload) : payload;
+            const res = pricePoolsOnLp(highs, lp, pools);
+            self.postMessage({ id, ok: true, rawResult: res });
+            return;
+        }
+        if (type === 'eval_lp_probe') {
+            const highs = await newHighs(event.data.wasmModule || null);
+            const inp = typeof payload === 'string' ? JSON.parse(payload) : payload;
+            const res = evalMultiStageLpProbe(pkg, highs, inp);
+            self.postMessage({ id, ok: true, rawResult: res });
+            return;
+        }
+        if (type === 'solve_joint_mip') {
+            const highs = await newHighs(event.data.wasmModule || null);
+            const { problem, options, incumbent } = typeof payload === 'string' ? JSON.parse(payload) : payload;
+            const res = solveJointMipCandidate(highs, problem, options, incumbent);
+            self.postMessage({ id, ok: true, rawResult: res });
+            return;
+        }
         if (type === 'solve_single_stage') {
             const parsed = JSON.parse(payload);
             const stageInput = parsed?.input ?? parsed;
             const opts = parsed?.input ? parsed.opts : undefined;
-            const highs = await newHighs();
-            const plan = await solveStageWithSwitches(pkg, highs, stageInput, opts);
+            const highs = await newHighs(event.data.wasmModule || null);
+            const childMaxEcon = opts?.maxEconWorkers ?? 0;
+            const childEcon = childMaxEcon > 0
+                ? economicWorkers(load, { wasmModule: event.data.wasmModule || await loadHighsModule(), maxWorkers: childMaxEcon })
+                : { callbacks: {}, close() {} };
+            let plan;
+            try {
+                plan = await solveStageWithSwitches(pkg, highs, stageInput, { ...childEcon.callbacks, ...opts }, false);
+                if (plan?.success && opts?.finalizeSteadyState) {
+                    plan = finalizeSteadyStatePlan(pkg, highs, stageInput, plan, opts.finalizeSteadyState);
+                }
+            } finally {
+                childEcon.close();
+            }
             self.postMessage({ id, ok: true, result: JSON.stringify(plan) });
             return;
         }
         if (type === 'multi_stage_plan') {
             const input = JSON.parse(payload);
             const highs = await newHighs();
-            const solveParallel = (typeof Worker === 'function' && (globalThis.navigator?.hardwareConcurrency ?? 1) >= 4)
-                ? (stageInput, opts) => new Promise((resolve) => {
-                    let subWorker = null;
-                    try {
-                        subWorker = new Worker(plannerWorkerUrl, { type: 'module' });
-                    } catch (_) {
-                        resolve(null);
-                        return;
+            const hc = globalThis.navigator?.hardwareConcurrency ?? 1;
+            const stagePoolMax = (typeof Worker === 'function' && hc >= 4)
+                ? Math.min(4, Math.max(1, Math.floor((hc - 1) / 2)))
+                : 0;
+            const sharedWasm = stagePoolMax > 0 ? await loadHighsModule() : null;
+            const stageSlots = [];
+            const stageQueue = [];
+            const stagePending = new Map();
+            let stageNextId = 1, stagePoolClosed = false;
+            const spawnStageSlot = () => {
+                let w;
+                try {
+                    w = new Worker(plannerWorkerUrl, { type: 'module' });
+                } catch (_) {
+                    return null;
+                }
+                const slot = { worker: w, initialized: false, busyId: null };
+                stageSlots.push(slot);
+                w.onmessage = (ev) => {
+                    const msg = ev.data;
+                    if (msg?.type === 'ready' || msg?.type === 'progress') return;
+                    const req = stagePending.get(msg?.id);
+                    if (!req) return;
+                    stagePending.delete(msg.id);
+                    slot.busyId = null;
+                    let out = null;
+                    if (msg?.ok) {
+                        if (msg.rawResult !== undefined) out = msg.rawResult;
+                        else if (msg.result) { try { out = JSON.parse(msg.result); } catch (_) {} }
                     }
-                    let settled = false;
-                    const finish = (val) => {
-                        if (settled) return;
-                        settled = true;
-                        try { subWorker.terminate(); } catch (_) {}
-                        resolve(val);
-                    };
-                    subWorker.onmessage = (ev) => {
-                        const msg = ev.data;
-                        if (msg?.type === 'progress' || msg?.type === 'ready') return;
-                        if (msg?.ok && msg.result) {
-                            try { finish(JSON.parse(msg.result)); return; } catch (_) {}
+                    req.resolve(out);
+                    drainStageQueue();
+                };
+                w.onerror = w.onmessageerror = () => {
+                    const curId = slot.busyId;
+                    slot.busyId = null;
+                    const idx = stageSlots.indexOf(slot);
+                    if (idx >= 0) stageSlots.splice(idx, 1);
+                    try { w.terminate(); } catch (_) {}
+                    if (curId != null) {
+                        const req = stagePending.get(curId);
+                        if (req) {
+                            stagePending.delete(curId);
+                            req.resolve(null);
                         }
-                        finish(null);
-                    };
-                    subWorker.onerror = subWorker.onmessageerror = () => finish(null);
-                    subWorker.postMessage({ id: 1, type: 'solve_single_stage', payload: JSON.stringify({ input: stageInput, opts }) });
-                })
+                    }
+                    drainStageQueue();
+                };
+                return slot;
+            };
+            const dispatchStageSlot = (slot, entry) => {
+                slot.busyId = entry.id;
+                const msg = { id: entry.id, type: entry.msgType || 'solve_single_stage', payload: entry.payload };
+                if (sharedWasm && !slot.initialized) {
+                    msg.wasmModule = sharedWasm;
+                    slot.initialized = true;
+                }
+                try {
+                    slot.worker.postMessage(msg);
+                } catch (_) {
+                    slot.busyId = null;
+                    stagePending.delete(entry.id);
+                    entry.resolve(null);
+                }
+            };
+            const drainStageQueue = () => {
+                if (stagePoolClosed) return;
+                while (stageQueue.length) {
+                    let idle = stageSlots.find(s => s.busyId == null);
+                    if (!idle && stageSlots.length < stagePoolMax) idle = spawnStageSlot();
+                    if (!idle) break;
+                    const entry = stageQueue.shift();
+                    if (!stagePending.has(entry.id)) continue;
+                    dispatchStageSlot(idle, entry);
+                }
+            };
+            const closeStagePool = () => {
+                stagePoolClosed = true;
+                stageQueue.length = 0;
+                for (const slot of stageSlots) {
+                    slot.busyId = null;
+                    try { slot.worker.terminate(); } catch (_) {}
+                }
+                stageSlots.length = 0;
+                for (const req of stagePending.values()) req.resolve(null);
+                stagePending.clear();
+            };
+            const enqueueStage = (msgType, reqPayload) => {
+                if (stagePoolClosed) return Promise.resolve(null);
+                const reqId = stageNextId++;
+                return new Promise((resolve) => {
+                    stagePending.set(reqId, { resolve });
+                    const entry = { id: reqId, msgType, payload: reqPayload, resolve };
+                    let idle = stageSlots.find(s => s.busyId == null);
+                    if (!idle && stageSlots.length < stagePoolMax) idle = spawnStageSlot();
+                    if (idle) dispatchStageSlot(idle, entry);
+                    else if (stageSlots.length > 0) stageQueue.push(entry);
+                    else { stagePending.delete(reqId); resolve(null); }
+                });
+            };
+            const childMaxEcon = hc >= 8 ? 2 : (hc >= 4 ? 1 : 0);
+            const solveParallel = stagePoolMax > 0
+                ? (stageInput, opts) => enqueueStage('solve_single_stage', JSON.stringify({ input: stageInput, opts: { ...opts, maxEconWorkers: childMaxEcon } }))
                 : null;
-            const result = await planMultiStage({
-                pkg,
-                highs,
-                ...input,
-                solveSingleStage: (stageInput, opts) => solveStageWithSwitches(pkg, highs, stageInput, opts),
-                solveParallel,
-                onProgress: (info) => self.postMessage({ id, type: 'progress', count: { multiStage: info } }),
-            });
+            const evalLpDays = stagePoolMax > 0
+                ? (lpInp) => enqueueStage('eval_lp_days', JSON.stringify(lpInp))
+                : null;
+            const evaluateCounts = stagePoolMax > 0
+                ? (problem, options) => enqueueStage('eval_counts', JSON.stringify({ problem, options })).then(r => (
+                    r ? Object.assign(new Map(r.entries), {
+                        upper: r.upper,
+                        objective: r.objective,
+                        proven: r.proven,
+                        infeasible: Boolean(r.infeasible),
+                    }) : null
+                ))
+                : null;
+            const evalSwProbLpFn = stagePoolMax > 0
+                ? (swInpJson, floorsJson, isRosterPlan) => enqueueStage('eval_sw_lp', JSON.stringify({ swInpJson, floorsJson, isRosterPlan }))
+                : null;
+            const evalPoolBoundsFn = stagePoolMax > 0
+                ? (lp, pools) => enqueueStage('eval_pool_bounds', { lp, pools })
+                : null;
+            const evalLpProbeFn = stagePoolMax > 0
+                ? (lpProbeInput) => enqueueStage('eval_lp_probe', lpProbeInput)
+                : null;
+            const solveJointMipFn = stagePoolMax > 0
+                ? (problem, options, incumbent) => enqueueStage('solve_joint_mip', { problem, options, incumbent })
+                : null;
+            const mainEconPool = stagePoolMax > 0
+                ? economicWorkers(load, { wasmModule: sharedWasm, maxWorkers: hc >= 8 ? 3 : 2 })
+                : { callbacks: {}, close() {} };
+            let result;
+            try {
+                result = await planMultiStage({
+                    pkg,
+                    highs,
+                    ...input,
+                    solveSingleStage: (stageInput, opts) => solveStageWithSwitches(pkg, highs, stageInput, { ...mainEconPool.callbacks, ...opts }),
+                    solveParallel,
+                    evalLpDays,
+                    evaluateCounts,
+                    evalSwProbLp: evalSwProbLpFn,
+                    evalPoolBounds: evalPoolBoundsFn,
+                    evalLpProbe: evalLpProbeFn,
+                    solveJointMip: solveJointMipFn,
+                    applyFinalSwitches: (stageInput, plan) => withRecipeSwitches(pkg, stageInput, plan),
+                    onProgress: (info) => self.postMessage({ id, type: 'progress', count: { multiStage: info } }),
+                });
+            } finally {
+                mainEconPool.close();
+                closeStagePool();
+            }
             self.postMessage({ id, ok: true, result: JSON.stringify(result) });
             return;
         }

@@ -186,16 +186,22 @@ export function workerUsage(plan, input) {
     for (const [member, share] of plan.delivery_assignments || plan.hauling_staffing || []) add(member, share);
     const heads = (member, load) => Math.min(input.roster.members[member]?.count ?? Infinity,
         Math.max(anchored.get(member) ?? 0, Math.ceil(load - 1e-6)));
-    const dedicated = new Map(plan.dedicated_delivery || []);
+    const dedicated = new Map((plan.dedicated_delivery || []).map(([m, share, count]) => [
+        m,
+        { share, count: share > 1e-6 ? Math.max(1, count || 0, Math.ceil(share - 1e-6)) : 0 },
+    ]));
     const assignments = new Map([...new Set([...busy.keys(), ...dedicated.keys()])].map(member => {
-        const regular = heads(member, busy.get(member) || 0), delivery = Math.ceil((dedicated.get(member) || 0) - 1e-6);
+        const regular = heads(member, busy.get(member) || 0), delivery = dedicated.get(member)?.count || 0;
         return [member, regular + delivery];
     }));
-    const peakOf = ([member, load]) => Math.max(load / Math.max(1, heads(member, load)),
-        (dedicated.get(member) || 0) / Math.max(1, Math.ceil(dedicated.get(member) || 0)));
+    const peakOf = ([member, load]) => {
+        const ded = dedicated.get(member);
+        return Math.max(load / Math.max(1, heads(member, load)),
+            ded ? ded.share / Math.max(1, ded.count) : 0);
+    };
     const loads = plan.comparison_workloads?.flat().filter(Number.isFinite);
     const peak = loads ? Math.max(0, ...loads) : Math.max(0, ...[...busy].map(peakOf), ...[...dedicated].map(([member]) => peakOf([member, 0])));
-    for (const [member, load] of dedicated) add(member, load);
+    for (const [member, { share }] of dedicated) add(member, share);
     return { busy, assignments, loads: plan.comparison_workloads, peak, working: [...assignments.values()].reduce((n, count) => n + count, 0),
         additional: [...assignments].filter(([i]) => i >= input.roster.members.length).reduce((n, [, count]) => n + count, 0),
         hours: [...busy.values()].reduce((n, b) => n + b * 24, 0) };

@@ -146,7 +146,7 @@ pub fn add_electric_variants(
             continue;
         }
         let levels: std::collections::BTreeSet<_> = counts.tiers(&item.facility).into_iter()
-            .filter(|&(count, level)| count > 0 && level >= item.facility_level && watts as f64 * level as f64 * speed <= grid.watts as f64)
+            .filter(|&(count, level)| count > 0 && level >= item.facility_level && watts as f64 * level as f64 * speed <= grid.watts as f64 + 1e-6)
             .map(|(_, level)| level).collect();
         for level in levels {
             variants.push(ProductionItem {

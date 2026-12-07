@@ -2,7 +2,7 @@ import {parseLinearLp} from './highs-reuse.js';
 import {obbtSiteLimits, solveEconomicBound, suggestEconomicScope} from './economic-bound.js';
 
 export function recipesWithoutInputs(problem) {
-    const rows = parseLinearLp(problem.lp, problem.variables)?.rows;
+    const rows = parseLinearLp(problem.lp, problem.variables, false, false)?.rows;
     if (!rows) return null;
     const recipes = new Map(problem.recipe_options.map(([column, name]) => [column, name]));
     const sources = new Set(recipes.values());
@@ -67,6 +67,7 @@ export async function searchProductionSites(highs, raw, full, scopedModel, solve
     let best;
     let relaxReasons = Boolean(highs?.createModel);
     const bestFloor = () => Math.max(best?.objective ?? 0, initialFloor > 0 ? initialFloor : 0);
+    let prevFloor = bestFloor();
     if (bestFloor() > 0 && Number.isFinite(upper) && upper >= bestFloor() - 1e-7 && closed(upper, bestFloor())) {
         return {best:null, upper:Math.max(bestFloor(), upper)};
     }
@@ -120,8 +121,11 @@ export async function searchProductionSites(highs, raw, full, scopedModel, solve
             if (checked?.objective > (best?.objective ?? 0)) best = checked;
         }
         if (bestFloor() > 0 && Number.isFinite(upper) && upper >= bestFloor() - 1e-7 && closed(upper, bestFloor())) break;
+        const upperImproved = !Number.isFinite(prevUpper) || (Number.isFinite(upper) && (prevUpper - upper) / Math.max(1, prevUpper) >= 1e-4);
+        const floorImproved = bestFloor() > prevFloor + 1e-7 * Math.max(1, prevFloor);
         if (stopOnDualStall && round >= 1 && best && Number.isFinite(prevUpper) && Number.isFinite(upper) && (prevUpper - upper) / Math.max(1, prevUpper) < 0.002) break;
         prevUpper = upper;
+        prevFloor = bestFloor();
         if (round === 0 && proposal.objective > 0 && Math.abs(upper - proposal.objective) <= 1e-8 * Math.max(1, upper)) {
             const fixedRates = fixRecipeRates(full, proposal);
             const fitted = fixedRates && await solve(fixedRates, {timeLimit:1});
@@ -132,8 +136,13 @@ export async function searchProductionSites(highs, raw, full, scopedModel, solve
         if (next.length === scope.length) {
             next = [...new Set([...scope, ...proposal.occupiedRecipes, ...proposal.activeRecipes])];
         }
-        if (relaxReasons && round >= 1 && proposal.objective > bestFloor() + 1e-8 && (!checked || checked.objective < proposal.objective - 1e-6)) {
+        const wasRelaxed = relaxReasons;
+        if (relaxReasons && proposal.objective > bestFloor() + 1e-8 && (!checked || checked.objective < proposal.objective - 1e-6)) {
             relaxReasons = false;
+        }
+        const justTightenedReasons = wasRelaxed && !relaxReasons;
+        if (round >= 1 && !proposal.proven && !upperImproved && !floorImproved && !justTightenedReasons) {
+            break;
         }
         if (next.length === scope.length) {
             if (relaxReasons) {

@@ -651,7 +651,7 @@ async function refineShift(problem, incumbent, solve, context) {
             }
             if (fixed.has(v) || (original[v] ?? 0) > 1e-12) continue;
             if (!key.startsWith('route:') && !key.startsWith('post:') && !key.startsWith('haul:')) continue;
-            const m = /^(?:route|post|haul):(.+?):(?:owned|reserve):/.exec(key);
+            const m = /^(?:route|post|haul):(.+?):(?:owned|reserve|lv):/.exec(key);
             if (!m) continue;
             const rateVar = byKey.get(`rate:${m[1]}#0`);
             if (rateVar !== undefined && fixed.get(rateVar) === 0) fixed.set(v, 0);

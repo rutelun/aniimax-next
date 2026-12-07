@@ -324,10 +324,11 @@ function findWorkshopSourcePace(pkg,highs,input,base,catalog){
     return null;
 }
 
-export function optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound=true,paceState=null}={}){
+export function optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound=true,paceState=null,initialWitness=null}={}){
     paceState ??= findWorkshopSourcePace(pkg,highs,input,base,catalog);
     if(!paceState)return null;
     let {sourceInput,priorities,rv,currency,floorSlack,stage,objective,problem,values,payload,scope,relaxPairs}=paceState;
+    let savedSeedWitness=null;
     {
         // Optimize every priority that follows level_up in lexicographic order
         // (including implicit currency when not listed), instead of returning an
@@ -627,7 +628,12 @@ export function optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound
                             restrictedCache.set(cacheKey,res);
                             return res;
                         };
-                        let witness=solveRestricted(seedRecipes,currentKeys,currentValues);
+                        let witness=(pairPass===0 && initialWitness && initialWitness.relaxPairs===postRelaxPairs)
+                            ? initialWitness.witness
+                            : solveRestricted(seedRecipes,currentKeys,currentValues);
+                        if(pairPass===0 && witness && !savedSeedWitness){
+                            savedSeedWitness={relaxPairs:postRelaxPairs,witness};
+                        }
                         let earned=witness ? witness.obj : -Infinity;
                         // Defer the multi-round dual-bound proof when proveBound=false
                         // (used by searchWorkshopCapacity before fitCapacity verifies whether
@@ -829,7 +835,7 @@ export function optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound
         }
         verified.comparison_seed={keys:problem.variable_keys,values};
         verified.active_continuous_recipes=[...new Set((problem.recipe_variables??problem.recipe_options).filter(([v])=>values[v]>1e-9).map(([,name])=>name))];
-        return {plan:verified,problem,payload:finalPayload,stage:finalStage,relaxPairs:finalRelaxPairs,proveSourceBound};
+        return {plan:verified,problem,payload:finalPayload,stage:finalStage,relaxPairs:finalRelaxPairs,proveSourceBound,paceState,initialWitness:savedSeedWitness};
     }
 }
 
@@ -840,27 +846,28 @@ export function optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound
 // 2. Overlaps Round 0 discovery solveEconomicBound on Worker 2 with
 //    solveRestricted on Main worker (cuts rv21-best-mwn by ~0.4s).
 export async function optimizeWorkshopSourcesAsync(pkg,highs,input,base,catalog,
-    {proveBound=true,evaluateSolve}={}) {
-    if(!evaluateSolve)return optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound});
+    {proveBound=true,evaluateSolve,paceState=null,initialWitness=null}={}) {
+    if(!evaluateSolve)return optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound,paceState,initialWitness});
     const priorities=input.priorities??[],rv=priorities.indexOf('level_up');
     const currency=base.currency??input.currency??'coins';
     const postPriorities=rv>=0 ? [...priorities.slice(rv+1)] : [];
     if(rv>=0 && !priorities.includes(currency))postPriorities.push(currency);
     if(!postPriorities.length || !highs?.createModel || !input.always_running
         || !input.roster || postPriorities.length!==1 || postPriorities[0]!==currency){
-        return optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound});
+        return optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound,paceState,initialWitness});
     }
-    const paceState=findWorkshopSourcePace(pkg,highs,input,base,catalog);
+    paceState ??= findWorkshopSourcePace(pkg,highs,input,base,catalog);
     if(!paceState)return null;
     let {sourceInput,floorSlack,stage,objective,problem,values,payload,scope,relaxPairs}=paceState;
     if(!relaxPairs){
-        return optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound,paceState});
+        return optimizeWorkshopSources(pkg,highs,input,base,catalog,{proveBound,paceState,initialWitness});
     }
     const target=currency;
     const postStage={...stage,floors:[...stage.floors],pace:objective*(1-1e-6)/(1-1e-4)};
     const workshopRecipes=new Set(Object.values(materialChains).flat());
     const baseRecipes=(base.active_continuous_recipes??[]).filter(name=>!workshopRecipes.has(name));
     let postRelaxPairs=relaxPairs;
+    let savedSeedWitness=null;
     let currencyUpper=Infinity;
     let proveSourceBound=null;
     const buildWarm=(p,prevKeys,prevValues)=>{
@@ -1153,8 +1160,10 @@ export async function optimizeWorkshopSourcesAsync(pkg,highs,input,base,catalog,
                 restrictedCache.set(cacheKey,res);
                 return res;
             };
-            let witness=null;
-            if(pairPass===1 && !postRelaxPairs && exactSeedJob){
+            let witness=(pairPass===0 && initialWitness && initialWitness.relaxPairs===postRelaxPairs)
+                ? initialWitness.witness
+                : null;
+            if(!witness && pairPass===1 && !postRelaxPairs && exactSeedJob){
                 const job=exactSeedJob;
                 exactSeedJob=null;
                 const solvedExact=await job.promise;
@@ -1170,6 +1179,9 @@ export async function optimizeWorkshopSourcesAsync(pkg,highs,input,base,catalog,
             }
             if(!witness){
                 witness=solveRestricted(seedRecipes,currentKeys,currentValues);
+            }
+            if(pairPass===0 && witness && !savedSeedWitness){
+                savedSeedWitness={relaxPairs:postRelaxPairs,witness};
             }
             let earned=witness ? witness.obj : -Infinity;
             const eagerRounds=proveBound ? (pairPass===0 ? 3 : 2) : (!witness || !sourceInput.roster ? 1 : 0);
@@ -1242,5 +1254,5 @@ export async function optimizeWorkshopSourcesAsync(pkg,highs,input,base,catalog,
     }
     verified.comparison_seed={keys:problem.variable_keys,values};
     verified.active_continuous_recipes=[...new Set((problem.recipe_variables??problem.recipe_options).filter(([v])=>values[v]>1e-9).map(([,name])=>name))];
-    return {plan:verified,problem,payload:finalPayload,stage:finalStage,relaxPairs:finalRelaxPairs,proveSourceBound};
+    return {plan:verified,problem,payload:finalPayload,stage:finalStage,relaxPairs:finalRelaxPairs,proveSourceBound,paceState,initialWitness:savedSeedWitness};
 }

@@ -19,7 +19,7 @@ async function getHighs(wasmModule) {
                 print(){}, printErr(){},
             });
         }
-        const wasmBinary = await fetch(new URL('./vendor/highs/highs.wasm', import.meta.url)).then(response => {
+        const wasmBinary = await fetch(new URL('./vendor/highs/highs.wasm' + version, import.meta.url)).then(response => {
             if (!response.ok) throw new Error('Could not load the economic solver');
             return response.arrayBuffer();
         });

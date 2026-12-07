@@ -562,7 +562,7 @@ test('scanSwaps rejects consolidation proposals that degrade crop regrowth peaks
     const { buildReactiveDispatch, measuredDispatchWork } = await import('../web/reactive-dispatch.js');
     const { cropPeakInput, selectCropPeakTeam } = await import('../web/crop-peaks.js');
     const recipes = JSON.parse(pkg.get_all_items()).map(r => ({ ...r, ingredients: r.raw_materials }));
-    const crop = 'ginseng', facility = 'Farmland';
+    const crop = 'premium_wheat', facility = 'Farmland';
     const members = [
         { count: 1, abilities: { Grass: 2, Earth: 3, Water: 2, Dark: 3, Hauling: 3 }, personalities: [], family: null },
         { count: 1, abilities: { Earth: 3, Hauling: 3 }, personalities: [], family: null },

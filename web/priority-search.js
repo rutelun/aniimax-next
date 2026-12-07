@@ -7,15 +7,33 @@ export const CURRENCY_GAP_FACTOR = 1 + CURRENCY_RELATIVE_GAP;
 // distinctions repeatedly, and can even trade a little of an earlier production priority away.
 export function productionObjective(problem,{prune=false}={}) {
     if (!problem.primary_objective?.length) return problem;
-    const objective = problem.primary_objective.map(([v,c])=>`${c<0?'-':'+'} ${Math.abs(c)} x${v}`).join(' ');
-    let lp = problem.lp.replace(/Maximize\n[\s\S]*?\nSubject To\n/,
-        `Maximize\n obj: ${objective}\nSubject To\n`);
-    if (prune && problem.production_zero?.length) {
-        const zero = new Set(problem.production_zero);
-        lp = lp.replace(/^ (?:0 <= x(\d+) <= [^\n]+|x(\d+) >= 0)$/gm,
-            (line,a,b)=>zero.has(Number(a??b)) ? ` 0 <= x${a??b} <= 0` : line);
+    let lp = problem.lp;
+    if (lp) {
+        const objective = problem.primary_objective.map(([v,c])=>`${c<0?'-':'+'} ${Math.abs(c)} x${v}`).join(' ');
+        lp = lp.replace(/Maximize\n[\s\S]*?\nSubject To\n/,
+            `Maximize\n obj: ${objective}\nSubject To\n`);
+        if (prune && problem.production_zero?.length) {
+            const zero = new Set(problem.production_zero);
+            lp = lp.replace(/^ (?:0 <= x(\d+) <= [^\n]+|x(\d+) >= 0)$/gm,
+                (line,a,b)=>zero.has(Number(a??b)) ? ` 0 <= x${a??b} <= 0` : line);
+        }
     }
-    return {...problem,production_only:true,tiebreak:[],lp};
+    let csrLp = problem.csrLp;
+    let csr = problem.csr;
+    if (csrLp) {
+        const colCost = new Float64Array(csrLp.numCols);
+        for (const [v, c] of problem.primary_objective) colCost[v] = (colCost[v] || 0) + c;
+        let colUpper = csrLp.colUpper;
+        if (prune && problem.production_zero?.length) {
+            colUpper = new Float64Array(colUpper);
+            for (const v of problem.production_zero) {
+                if (csrLp.colLower[v] === 0) colUpper[v] = 0;
+            }
+        }
+        csrLp = { ...csrLp, colCost, colUpper };
+        if (csr) csr = { ...csr, colCost, colUpper };
+    }
+    return {...problem,production_only:true,tiebreak:[],lp,...(csrLp ? {csrLp, csr} : {})};
 }
 
 export function productionCertificate(problem,result) {

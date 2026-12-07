@@ -1,4 +1,4 @@
-import { attachProductionFlow, flowBuildings } from './production-flow.js?v=ux-refresh-7';
+import { attachProductionFlow, flowBuildings } from './production-flow.js?v=ux-refresh-8';
 import {siteSchedule,scheduledRate,scheduledRates} from './recipe-timeline.js';
 import {elapsed as scheduleTime, facilitySchedule, renderRecipeSchedule} from './recipe-schedule-view.js?v=ux-refresh-3';
 import {switchingWorkshops} from './material-flow-schedule.js';
@@ -6,7 +6,7 @@ import {scheduleProfiles} from './recipe-schedule-plan.js';
 import {splitPhaseTasks} from './phase-work.js';
 // Aniimax Web Application
 
-import { currentLocale, sourceAttribute, translate } from './i18n.js?v=ux-refresh-4';
+import { currentLocale, sourceAttribute, translate } from './i18n.js?v=ux-refresh-6';
 import './math-translation.js?v=ux-refresh-3';
 import { autoMaximizeSeasonPoints } from './season-planning.js?v=optional-season-points';
 import { normalizeMapStyle } from './map-style.js?v=production-groups';
@@ -17,9 +17,9 @@ import {productionTeamJobs} from './production-team-jobs.js';
 import { analyzePowerNetworks, powerJobDetails } from './power-islands.js?v=independent-grids';
 import { questIncome } from './quest-income.js';
 import { splitProductionSites } from './physical-production.js';
-import { cropPeakInput, selectCropPeakTeam, criticalCropJob } from './crop-peaks.js?v=team-support';
+import { cropPeakInput, selectCropPeakTeam, criticalCropJob } from './crop-peaks.js?v=team-support-3';
 import { withCropSupport } from './crop-support.js?v=team-support';
-import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-59';
+import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-61';
 
 const multiStageUi = initMultiStageUi({
     getHomeLevel: () => selectedHomeLevel(),
@@ -40,7 +40,7 @@ import { assignFacilityStock, bufferedBatches, haulingLevelFor, haulingWorkload,
 import { personalityInput, replacementCandidates, compareRecommendations, usefulUpgrade, keepBetterComparison, workerUsage } from './opportunity-comparison.js?v=logic-audit';
 import { comparisonConcurrency, startComparisonQueue } from './comparison-queue.js?v=parallel-comparisons';
 import { renderRosterSwaps, renderRosterSwapDialog, applyRosterSwapToList } from './roster-swap-cards.js?v=catalog-swaps-apply';
-import { buildPrismanaSearchRoster } from './prismana-roster.js';
+import { buildPrismanaSearchRoster, substituteOwnedInPlan, bestPersonalitiesForCard } from './prismana-roster.js?v=multi-stage-team-8';
 import { isPrismanaEntry, isRareEntry } from './roster-swaps.js';
 import { prepareOpportunities } from './opportunity-effects.js?v=auto-e-mode';
 import aniimoCatalog from './aniimo-catalog.json' with { type: 'json' };
@@ -49,7 +49,7 @@ import { placeRosterCopy, ROSTER_ROW_SIZE, rosterSlotsFor, swapRosterSlots } fro
 import { scheduleRosterCopies } from './roster-work.js?v=measured-walking';
 import { buildDispatch, rosterJobSwitching, TASK_SWITCHING } from './task-switching.js?v=base-travel';
 import { measureRosterDispatch, buildReactiveDispatch, permanentWorkers, measuredDispatchWork, routeDispatchKey, attachDeliveryFlows } from './reactive-dispatch.js';
-import { recommendBestTeam, cropWorkshopItems, pickCatalogEntry, shiftImportantTraits } from './best-team.js?v=team-support';
+import { recommendBestTeam, cropWorkshopItems, pickCatalogEntry, shiftImportantTraits } from './best-team.js?v=team-support-2';
 import { groupAniimoAssignments, groupRosterAssignments } from './aniimo-assignment-groups.js?v=roster-assignments';
 import facilityIcons from './facility-icons.json' with { type: 'json' };
 import { abilityGlyph, gameAbilityIcon } from './ability-icons.js?v=game-heads';
@@ -188,12 +188,29 @@ let lastPlan = null;
 let plansBySetup = {};
 let planRunId = 0;
 
+let rosterBestPersonalities = true;
+
+function useRosterBestPersonalities() {
+    const el = document.getElementById('roster-best-personalities');
+    return el ? el.checked : rosterBestPersonalities;
+}
+
+function effectiveRosterPersonalities(card, planInput = lastPlanInput, forceBest = useRosterBestPersonalities()) {
+    if (!forceBest) return (card?.personalities || []).filter(Boolean);
+    return bestPersonalitiesForCard(card, {
+        facilities: planInput?.facilities ?? null,
+        recipes: recipeIndex,
+        exclude: planInput?.exclude ?? [],
+        season: planInput?.season ?? null,
+    });
+}
+
 // A name for the setup on screen, spelling out what was said so each distinct one is worked out
 // and kept apart; the levels themselves travel in `aniimo_levels`, the roster in `roster`.
 function selectedAniimoSetup() {
     const tab = selectedSetupTab();
     if (tab === 'minimum') return 'minimum';
-    if (tab === 'custom') return `roster:${JSON.stringify({ members: roster.map(({ count, abilities, personalities, family }) => ({ count, abilities, personalities, family })), movementDistance: movementDefaultDistance, movementDistances, haulingSeconds, haulingDefaultSeconds, dispatch: reactiveDispatch })}`;
+    if (tab === 'custom') return `roster:${JSON.stringify({ members: roster.map(({ count, abilities, personalities, family }) => ({ count, abilities, personalities, family })), bestPersonalities: useRosterBestPersonalities(), movementDistance: movementDefaultDistance, movementDistances, haulingSeconds, haulingDefaultSeconds, dispatch: reactiveDispatch })}`;
     return bestAniimoSetup();
 }
 
@@ -579,7 +596,7 @@ function getPersistedFieldIds() {
         'resource-detector-level', 'crafting-module-level',
         'rate-unit', 'season-on', 'season-event', 'layout-sim-on', 'layout-recipes', 'layout-workers', 'layout-storage-count',
         'layout-style', 'layout-icons',
-        'aniimo-best', 'aniimo-custom', 'aniimo-best-personalities'
+        'aniimo-best', 'aniimo-custom', 'aniimo-best-personalities', 'roster-best-personalities'
     ];
 }
 
@@ -627,6 +644,9 @@ function migrateSavedConfig(data) {
     if (data['aniimo-best-personalities'] === undefined) {
         data['aniimo-best-personalities'] = true;
     }
+    if (data['roster-best-personalities'] === undefined) {
+        data['roster-best-personalities'] = true;
+    }
     delete data['aniimo-minimum'];
     delete data['material-work-on'];
     delete data.materialWorkFor;
@@ -659,6 +679,9 @@ function currentConfig() {
         if (!el) return;
         data[id] = (el.type === 'checkbox' || el.type === 'radio') ? el.checked : el.value;
     });
+    if (data['roster-best-personalities'] === undefined) {
+        data['roster-best-personalities'] = useRosterBestPersonalities();
+    }
     if (!storageCountCustom) data['layout-storage-count'] = '';
     if (!customBuildings && !String(data['home-level'] ?? '').trim()) {
         data['home-level'] = String(selectedHomeLevel());
@@ -775,6 +798,9 @@ function loadInputsFromStorage(data) {
                 }),
             }));
     }
+    rosterBestPersonalities = data['roster-best-personalities'] !== false;
+    const rosterBestEl = document.getElementById('roster-best-personalities');
+    if (rosterBestEl) rosterBestEl.checked = rosterBestPersonalities;
     rosterSlots = rosterSlotsFor(roster, Array.isArray(data.rosterSlots) ? data.rosterSlots : []);
     getPersistedFieldIds().forEach(id => {
         if (!(id in data)) return;
@@ -1638,8 +1664,11 @@ function opportunityIndividualLoads(plan, input) {
     for (const [index, ability, level, count, family] of plan.assumed_aniimo || []) {
         members[index] = { count, abilities: { [ability]: level }, family };
     }
-    const dedicated = new Map(plan.dedicated_delivery || []);
-    const regular = members.map((_, index) => (assignments.get(index) || 0) - Math.ceil((dedicated.get(index) || 0) - 1e-6));
+    const dedicated = new Map((plan.dedicated_delivery || []).map(([m, share, count]) => [
+        m,
+        share > 1e-6 ? Math.max(1, count || 0, Math.ceil(share - 1e-6)) : 0,
+    ]));
+    const regular = members.map((_, index) => (assignments.get(index) || 0) - (dedicated.get(index) || 0));
     const walking = members.map(() => 0);
     for (const [member, share] of [...(plan.movement_staffing || []), ...(plan.layout_walking || [])]) {
         if (members[member]) walking[member] += share;
@@ -2711,7 +2740,7 @@ function prepareOrdinaryRoute(planJson, setup, runId, layoutOnly = false) {
                         const userRosterPayload = roster.map(a => ({
                             count: a.count,
                             abilities: a.abilities,
-                            personalities: a.personalities.filter(Boolean),
+                            personalities: effectiveRosterPersonalities(a, input),
                             family: a.family,
                             catalogId: rosterCatalogId(a.catalogId, a.name),
                             name: a.name,
@@ -3196,7 +3225,432 @@ function renderHomelandLayout(plan, keepLayout = false) {
                 return;
             }
             if (layoutStep === 'refine' && !alreadyCompacted) setStep('refine', 'done');
-            if (plan.continuous_production_checked && plan.comparison_seed && !plan.recipe_schedule
+            if (activeMultiStage && plan._msMeasuredLayout !== layout) {
+                plan._msMeasuredLayout = layout;
+                plan.layout_walking = [];
+                if (!haulingBaseByPlan.has(plan)) haulingBaseByPlan.set(plan, [...(plan.assumed_aniimo || [])]);
+                plan.assumed_aniimo = [...haulingBaseByPlan.get(plan)];
+                const { busy } = rosterWorkload(plan);
+                const rawMembers = dispatchMembersFor(plan);
+                const permanent = permanentWorkers(plan, rawMembers, RESIDENT_FACILITIES);
+                // Cap catalog templates to their deployed count so reactive dispatch routes
+                // deliveries through owned haulers first (spawning reserves only on overflow).
+                const hasMobileTask = new Set();
+                for (const s of plan.coin_items || []) {
+                    if (s.status === 'producing' && s.crew != null && !RESIDENT_FACILITIES.has(s.facility) && (s.busy_units ?? s.facility_count) > 1e-6) {
+                        hasMobileTask.add(s.crew);
+                    }
+                }
+                for (const r of plan.roster_routes || []) {
+                    if (!RESIDENT_FACILITIES.has(r.facility) && r.job_rate > 1e-6) hasMobileTask.add(r.member);
+                }
+                for (const [, , mId, share] of plan.crop_assignments || []) {
+                    if (share > 1e-6) hasMobileTask.add(mId);
+                }
+                const members = rawMembers.map((m, i) => {
+                    if (i >= roster.length && m?.catalogTemplate) {
+                        const used = hasMobileTask.has(i)
+                            ? Math.max(permanent[i] || 0, Math.ceil((busy[i] || 0) - 1e-6))
+                            : (permanent[i] || 0);
+                        return { ...m, count: used };
+                    }
+                    return m;
+                });
+                const context = { layout, recipes: recipeIndex, members, busy, permanent, routes: plan.roster_routes || [] };
+                const limit = ANIIMO_MAX[homeLevel - 1];
+                // Measure initial reactive dispatch without auto-hijacking catalog templates as haulers;
+                // we promote idle owned Hauling >= 3 copies first and spawn clean reserves only if needed.
+                let measured = measureRosterDispatch(context, plan, null, 0);
+                let policy = measured.policy;
+                const haulingWork = haulingWorkload(layout, plan.coin_items || [], haulingRouteBound(true), recipeIndex, lastPlanInput?.facilities, true, 3);
+                const activeOpenProcs = [];
+                for (const step of plan.coin_items || []) {
+                    if (step.status !== 'producing' || step.electric_level != null || !((step.busy_units ?? step.facility_count) > 0)) continue;
+                    const rec = recipeIndex.find(x => x.facility === step.facility && x.name === step.item_name);
+                    if (!rec?.ingredients?.length || !rec.aniimo) continue;
+                    const ab = rec.aniimo[0];
+                    const key = `${step.facility}|${step.item_name}|Production`;
+                    let maxLv = 0;
+                    for (const e of policy[key] || []) if (e.share > 1e-8) maxLv = Math.max(maxLv, members[e.member]?.abilities?.[ab] || 0);
+                    if (!maxLv) {
+                        for (const r of plan.roster_routes || []) {
+                            if (r.facility === step.facility && r.item === step.item_name && r.job_rate > 1e-8) {
+                                maxLv = Math.max(maxLv, members[r.member]?.abilities?.[ab] || 0);
+                            }
+                        }
+                    }
+                    activeOpenProcs.push({ ability: ab, level: rec.aniimo[1] || 1, family: rec.family ?? null, maxLv });
+                }
+                const slowsActiveOpenProc = (m) => activeOpenProcs.some(p => {
+                    const lv = m?.abilities?.[p.ability] || 0;
+                    return lv >= p.level && (!p.family || m.family === p.family) && p.maxLv > lv;
+                });
+                const CROP_ABILITY_BY_JOB = {
+                    Reclaiming: 'Earth', Sowing: 'Grass', Watering: 'Water',
+                    Collecting: 'Grass', Reaping: 'Grass', Logging: 'Grass',
+                };
+                const activeCropAbilities = new Set();
+                for (const [ab, , , share] of plan.crop_assignments || []) {
+                    if (share > 1e-9 && ab) activeCropAbilities.add(ab);
+                }
+                for (const r of plan.roster_routes || []) {
+                    if (r.facility !== 'Farmland' && r.facility !== 'Woodland') continue;
+                    for (const [jName, w] of r.jobs || []) {
+                        if (w > 1e-9 && CROP_ABILITY_BY_JOB[jName]) activeCropAbilities.add(CROP_ABILITY_BY_JOB[jName]);
+                    }
+                }
+                const activeMobileAbilities = new Set(activeCropAbilities);
+                for (const p of activeOpenProcs) activeMobileAbilities.add(p.ability);
+                for (const step of plan.coin_items || []) {
+                    if (step.status !== 'producing' || step.electric_level != null || RESIDENT_FACILITIES.has(step.facility)) continue;
+                    if (!((step.busy_units ?? step.facility_count) > 1e-6)) continue;
+                    const rec = recipeIndex.find(x => x.facility === step.facility && x.name === step.item_name);
+                    if (rec?.aniimo?.[0]) activeMobileAbilities.add(rec.aniimo[0]);
+                }
+                const dedicatedCopiesOf = (share, count = 0) => (
+                    share > 1e-6 ? Math.max(1, count || 0, Math.ceil(share - 1e-6)) : 0
+                );
+                const computeDeliveryStats = (mRes, dedicatedList = []) => {
+                    const gSet = new Set((plan.roster_routes || []).filter(r => r.facility === 'Farmland' || r.facility === 'Woodland').map(r => r.member));
+                    const wMap = new Map(mRes.walking || []);
+                    const dedSet = new Set(dedicatedList.map(([id]) => id));
+                    let realDedicated = dedicatedList.reduce((s, [, share, cnt]) => s + dedicatedCopiesOf(share, cnt), 0);
+                    let pureDedicated = realDedicated;
+                    let totalHaul = dedicatedList.reduce((s, [, share]) => s + share, 0);
+                    let excess = 0;
+                    let saturatedHybrid = false;
+                    for (const [id, load] of mRes.delivery) {
+                        if (!(load > 1e-6) || dedSet.has(id)) continue;
+                        totalHaul += load;
+                        const b = busy[id] || 0;
+                        const w = wMap.get(id) || 0;
+                        const assignedCnt = Math.max(permanent[id] || 0, Math.ceil(b + w + load - 1e-6));
+                        const cap = mRes.context.members[id]?.assumed
+                            ? Math.max(permanent[id] || 0, Math.ceil(b + w - 1e-6))
+                            : (mRes.context.members[id]?.count ?? 0);
+                        const spare = Math.max(0, cap - b - w);
+                        excess += Math.max(0, load - spare);
+                        if (b + w <= 0.15) {
+                            pureDedicated += Math.max(load, assignedCnt);
+                        } else if (load > 0.05 && (b + w + load) > assignedCnt - 0.15) {
+                            saturatedHybrid = true;
+                        }
+                        if (!gSet.has(id)) {
+                            const mobileFree = Math.max(0, assignedCnt - b - w);
+                            realDedicated += Math.min(mobileFree, Math.max(load, assignedCnt - Math.ceil(b + w - 1e-6)));
+                        }
+                    }
+                    return { realDedicated, pureDedicated, totalHaul, excess, saturatedHybrid };
+                };
+                const countCurrentTeam = (mRes, dedicatedList = []) => {
+                    const wMap = new Map(mRes.walking || []);
+                    const dMap = new Map(mRes.delivery || []);
+                    const dedMap = new Map(dedicatedList.map(([id, share, cnt]) => [id, dedicatedCopiesOf(share, cnt)]));
+                    return mRes.context.members.reduce((sum, m, i) => {
+                        const extraDeliv = dedMap.has(i) ? 0 : (dMap.get(i) || 0);
+                        const load = (busy[i] || 0) + (wMap.get(i) || 0) + extraDeliv;
+                        const baseCnt = Math.min(m?.count ?? 0, Math.max(permanent[i] || 0, Math.ceil(load - 1e-6)));
+                        const dedCnt = dedMap.get(i) || 0;
+                        return sum + Math.min(m?.count ?? (baseCnt + dedCnt), baseCnt + dedCnt);
+                    }, 0);
+                };
+                const hasUnassignedHaul = (pol) => (plan.coin_items || []).some(step => step.status === 'producing' && step.cycle_time > 0
+                    && (step.busy_units ?? step.facility_count) > 0
+                    && !pol[`${step.facility}|${step.item_name}|Hauling`]?.length);
+                let dedicatedDelivery = [];
+                const promotedOwned = new Map();
+                const promotedBase = new Map();
+                let reserveId = null;
+                let reserveCount = 0;
+                const evalDeliveryState = () => {
+                    const stats = computeDeliveryStats(measured, dedicatedDelivery);
+                    const peaks = evaluateDeliveryPeaks({
+                        layout, hauling: haulingWork, recipes: recipeIndex,
+                        dedicatedCouriers: Math.floor(stats.realDedicated + 0.15),
+                        totalTeam: countCurrentTeam(measured, dedicatedDelivery), limit,
+                    });
+                    const unassigned = hasUnassignedHaul(policy);
+                    const needMore = Boolean(
+                        stats.excess > 1e-6
+                        || unassigned
+                        || (peaks && !peaks.targetMet && peaks.additions > 0)
+                        || stats.saturatedHybrid
+                        || (stats.pureDedicated < 0.85 && stats.totalHaul >= 0.20),
+                    );
+                    return { stats, peaks, unassigned, needMore };
+                };
+                let delivState = evalDeliveryState();
+                let delivStats = delivState.stats;
+                // Iteratively promote clean idle owned Hauling >= 3 copies (avoiding crop-overlapping
+                // workers so they stay available for crop bursts) or spawn clean Hauling:3 reserves
+                // until overflow, saturation, and delivery peak waits are met within the RV limit.
+                for (let iter = 0; iter < 6 && delivState.needMore && !lastPlanInput?.fixed_homeland && countCurrentTeam(measured, dedicatedDelivery) < limit; iter++) {
+                    const wMap = new Map(measured.walking || []);
+                    const courierCands = [];
+                    for (let u = 0; u < roster.length; u++) {
+                        const m = members[u];
+                        const hLv = m?.abilities?.Hauling || 0;
+                        if (!m || hLv < 3) continue;
+                        if (slowsActiveOpenProc(m)) continue;
+                        const ownedCount = roster[u]?.count || 0;
+                        const baseLoad = (busy[u] || 0) + (wMap.get(u) || 0);
+                        const baseAssigned = promotedBase.has(u)
+                            ? promotedBase.get(u)
+                            : Math.max(permanent[u] || 0, Math.ceil(baseLoad - 1e-6));
+                        const alreadyPromoted = promotedOwned.get(u) || 0;
+                        if (baseAssigned + alreadyPromoted >= ownedCount) continue;
+                        const abs = Object.keys(m.abilities || {}).filter(ab => ab !== 'Hauling' && (m.abilities[ab] || 0) > 0);
+                        if (abs.some(ab => activeCropAbilities.has(ab))) continue;
+                        const distractions = abs.filter(ab => activeMobileAbilities.has(ab)).length;
+                        courierCands.push({ u, hLv, baseAssigned, alreadyPromoted, ownedCount, distractions });
+                    }
+                    courierCands.sort((a, b) => a.distractions - b.distractions || b.hLv - a.hLv || a.baseAssigned - b.baseAssigned || a.u - b.u);
+                    if (courierCands.length) {
+                        const chosen = courierCands[0];
+                        if (!promotedBase.has(chosen.u)) promotedBase.set(chosen.u, chosen.baseAssigned);
+                        promotedOwned.set(chosen.u, chosen.alreadyPromoted + 1);
+                    } else {
+                        if (reserveId == null) reserveId = members.length;
+                        reserveCount++;
+                    }
+                    const nextMembers = members.map((m, i) => {
+                        if (!promotedOwned.has(i)) return m;
+                        const cap = Math.min(roster[i]?.count || 0, (promotedBase.get(i) || 0) + promotedOwned.get(i));
+                        return { ...m, count: cap, assumed: false };
+                    });
+                    const nextBusy = [...busy];
+                    const nextPerm = [...permanent];
+                    const deliveryCopies = [];
+                    for (const [u, added] of promotedOwned) {
+                        deliveryCopies[u] = (promotedBase.get(u) || 0) + added;
+                    }
+                    if (reserveId != null && reserveCount > 0) {
+                        nextMembers.push({ count: reserveCount, abilities: { Hauling: 3 }, personalities: [], assumed: true });
+                        nextBusy.push(0);
+                        nextPerm.push(0);
+                        deliveryCopies[reserveId] = reserveCount;
+                    }
+                    const nextContext = { ...context, members: nextMembers, busy: nextBusy, permanent: nextPerm };
+                    const rePolicy = buildReactiveDispatch({ ...nextContext, previous: null, deliveryCopies });
+                    const reWork = measuredDispatchWork(plan, rePolicy, recipeIndex);
+                    measured = { context: nextContext, policy: rePolicy, ...reWork };
+                    policy = rePolicy;
+                    const nextDedicated = [];
+                    for (const [u, added] of promotedOwned) {
+                        const share = measured.delivery.find(([id]) => id === u)?.[1] || 0;
+                        if (share > 1e-6) nextDedicated.push([u, share, added]);
+                    }
+                    if (reserveId != null && reserveCount > 0) {
+                        const share = measured.delivery.find(([id]) => id === reserveId)?.[1] || 0;
+                        if (share > 1e-6) nextDedicated.push([reserveId, share, reserveCount]);
+                    }
+                    dedicatedDelivery = nextDedicated;
+                    delivState = evalDeliveryState();
+                    delivStats = delivState.stats;
+                }
+                const dedicatedMap = new Map(dedicatedDelivery.map(([id, share, cnt]) => [id, dedicatedCopiesOf(share, cnt)]));
+                const finalDeliveryAssignments = measured.delivery.filter(([id]) => !dedicatedMap.has(id));
+                const dedicatedSlotsUsed = [...dedicatedMap.values()].reduce((s, n) => s + n, 0);
+                const cropMembers = measured.context.members.map((m, i) => {
+                    const dedCnt = dedicatedMap.get(i) || 0;
+                    if (i < roster.length) return { ...m, count: Math.max(0, (roster[i].count || 0) - dedCnt), assumed: false };
+                    return m;
+                });
+                const cropInput = cropPeakInput({
+                    ...measured.context,
+                    members: cropMembers,
+                    delivery: finalDeliveryAssignments,
+                    limit: Math.max(0, limit - dedicatedSlotsUsed),
+                });
+                // Let idle owned Aniimo cover crop peaks before recommending extra Suggested copies
+                // (skipping any idle worker that would slow down an active open processor).
+                const idleOwnedCropHelpers = [];
+                for (let u = 0; u < roster.length; u++) {
+                    const ownedAvail = cropMembers[u]?.count || 0;
+                    if (ownedAvail <= (cropInput.counts[u] || 0)) continue;
+                    const m = cropMembers[u];
+                    if (!slowsActiveOpenProc(m)) idleOwnedCropHelpers.push(u);
+                }
+                if (idleOwnedCropHelpers.length) {
+                    const jobMinLv = cropInput.jobs.map(j => {
+                        let bestLv = 0;
+                        for (const id of j.eligibleMembers || []) {
+                            if ((cropInput.counts[id] || 0) > (permanent[id] || 0)) {
+                                bestLv = Math.max(bestLv, cropMembers[id]?.abilities?.[j.ability] || 0);
+                            }
+                        }
+                        return bestLv >= 3 ? 3 : Math.max(j.level || 1, bestLv);
+                    });
+                    for (const u of idleOwnedCropHelpers) {
+                        const ab = cropMembers[u]?.abilities || {};
+                        const matchedJobs = [];
+                        for (let ji = 0; ji < cropInput.jobs.length; ji++) {
+                            const j = cropInput.jobs[ji];
+                            if (Number.isFinite(j.seconds[u]) && (ab[j.ability] || 0) >= jobMinLv[ji]) {
+                                matchedJobs.push(j);
+                            }
+                        }
+                        if (matchedJobs.length) {
+                            cropInput.members[u] = { ...cropInput.members[u], count: cropMembers[u].count || 0 };
+                            for (const j of matchedJobs) {
+                                if (Array.isArray(j.eligibleMembers) && !j.eligibleMembers.includes(u)) {
+                                    j.eligibleMembers.push(u);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Keep non-rare catalog crop specialists eligible for recommendation (Phase 2 only,
+                // capped at their current active count so Phase 1 still prefers owned idle Aniimo).
+                // This avoids suggesting multiple copies of a weaker owned card (e.g. Earth 2 Gracewing)
+                // when a single Earth 3 Shrubclaw/Bailite covers the crop peak.
+                for (let u = roster.length; u < cropMembers.length; u++) {
+                    const m = cropMembers[u];
+                    if (!m?.catalogTemplate || slowsActiveOpenProc(m)) continue;
+                    if (!cropInput.jobs.some(j => Number.isFinite(j.seconds[u]))) continue;
+                    cropInput.members[u] = { ...cropInput.members[u], count: cropInput.counts[u] || 0 };
+                    for (const j of cropInput.jobs) {
+                        if (Number.isFinite(j.seconds[u]) && Array.isArray(j.eligibleMembers) && !j.eligibleMembers.includes(u)) {
+                            j.eligibleMembers.push(u);
+                        }
+                    }
+                }
+                plan.crop_peaks = selectCropPeakTeam(cropInput);
+                // Ensure burst Watering on large homelands (>= 8 crop plots) is not left to a single
+                // Watering worker when an idle owned non-conflicting Water >= 2 helper is available.
+                const plotCount = layout.pieces.reduce((sum, piece) => sum + piece.members.filter(s => (s.facility === 'Farmland' || s.facility === 'Woodland') && s.crop).length, 0);
+                if (plotCount >= 8 && plan.crop_peaks?.counts) {
+                    const waterGrowers = new Set();
+                    let waterBusy = 0;
+                    const CROP_JOB_ABILITY = {
+                        Reclaiming: 'Earth',
+                        Sowing: 'Grass',
+                        Watering: 'Water',
+                        Collecting: 'Grass',
+                        Reaping: 'Grass',
+                        Logging: 'Grass',
+                    };
+                    const homelandCropMinLv = new Map();
+                    for (const [ab, reqLv, , busy] of plan.crop_assignments || []) {
+                        if (!(busy > 1e-9)) continue;
+                        const lv = reqLv || 1;
+                        homelandCropMinLv.set(ab, Math.min(homelandCropMinLv.get(ab) ?? lv, lv));
+                    }
+                    for (const r of plan.roster_routes || []) {
+                        if (r.facility !== 'Farmland' && r.facility !== 'Woodland') continue;
+                        if ((r.jobs || []).some(([name]) => name === 'Watering')) {
+                            waterGrowers.add(r.member);
+                            waterBusy += (r.jobs || []).reduce((s, [, w]) => s + (w || 0), 0) + (r.walking || 0);
+                        }
+                        for (const [name, w] of r.jobs || []) {
+                            if (!(w > 1e-9)) continue;
+                            const ab = CROP_JOB_ABILITY[name];
+                            if (ab && !homelandCropMinLv.has(ab)) homelandCropMinLv.set(ab, 1);
+                        }
+                    }
+                    const cropUtilityOf = (abilities) => {
+                        let breadth = 0;
+                        let lvSum = 0;
+                        for (const [ab, reqLv] of homelandCropMinLv) {
+                            const lv = abilities?.[ab] || 0;
+                            if (lv >= reqLv) {
+                                breadth++;
+                                lvSum += lv;
+                            }
+                        }
+                        return { breadth, lvSum };
+                    };
+                    const waterCapable = new Set(waterGrowers);
+                    for (let mId = 0; mId < plan.crop_peaks.counts.length; mId++) {
+                        if ((plan.crop_peaks.counts[mId] || 0) > (permanent[mId] || 0)
+                            && (cropMembers[mId]?.abilities?.Water || 0) >= 2) {
+                            waterCapable.add(mId);
+                        }
+                    }
+                    const waterCopies = [...waterCapable].reduce((s, mId) => s + Math.max(0, (plan.crop_peaks.counts[mId] || 0) - (permanent[mId] || 0)), 0);
+                    const curTeamTotal = plan.crop_peaks.counts.reduce((s, n) => s + n, 0)
+                        + dedicatedSlotsUsed
+                        + (plan.crop_peaks.additions || []).reduce((s, a) => s + a.count, 0);
+                    const walkById = new Map(measured.walking || []);
+                    for (const mId of waterGrowers) waterBusy += walkById.get(mId) || 0;
+                    if (waterCopies === 1 && waterBusy >= 0.20 && curTeamTotal < limit) {
+                        const waterHelper = idleOwnedCropHelpers
+                            .filter(u => (plan.crop_peaks.counts[u] || 0) < (cropMembers[u]?.count || 0) && (cropMembers[u]?.abilities?.Water || 0) >= 2)
+                            .sort((a, b) => {
+                                const ma = cropMembers[a]?.abilities || {};
+                                const mb = cropMembers[b]?.abilities || {};
+                                const haulA = (ma.Hauling || 0) > 0 ? 1 : 0;
+                                const haulB = (mb.Hauling || 0) > 0 ? 1 : 0;
+                                if (haulA !== haulB) return haulA - haulB;
+                                const utilA = cropUtilityOf(ma);
+                                const utilB = cropUtilityOf(mb);
+                                if (utilA.breadth !== utilB.breadth) return utilB.breadth - utilA.breadth;
+                                return (mb.Water || 0) - (ma.Water || 0)
+                                    || utilB.lvSum - utilA.lvSum
+                                    || a - b;
+                            })[0];
+                        if (waterHelper != null) {
+                            plan.crop_peaks.counts[waterHelper] = (plan.crop_peaks.counts[waterHelper] || 0) + 1;
+                        }
+                    }
+                }
+                delivStats = computeDeliveryStats(measured, dedicatedDelivery);
+                const activeTotal = (plan.crop_peaks?.counts?.reduce((s, n) => s + n, 0) ?? 0) + dedicatedSlotsUsed;
+                plan.delivery_peaks = evaluateDeliveryPeaks({
+                    layout, hauling: haulingWork, recipes: recipeIndex,
+                    dedicatedCouriers: Math.floor(delivStats.realDedicated + 0.15),
+                    totalTeam: activeTotal, limit,
+                });
+                if (measured.context.members.length > members.length) {
+                    for (let i = members.length; i < measured.context.members.length; i++) {
+                        const extra = measured.context.members[i];
+                        const load = measured.delivery.find(([id]) => id === i)?.[1] || 0;
+                        if (load > 1e-6) {
+                            const cnt = Math.max(1, dedicatedMap.get(i) || 0, extra.count || 0, Math.ceil(load - 1e-6));
+                            plan.assumed_aniimo.push([i, 'Hauling', extra.abilities?.Hauling || 3, cnt, null]);
+                        }
+                    }
+                }
+                plan.reactive_dispatch = policy;
+                plan.roster_dispatch = policy;
+                plan.layout_walking = measured.walking;
+                const prevHaulMap = new Map(plan.delivery_assignments ?? plan.hauling_staffing ?? []);
+                const newHaulMap = new Map(measured.delivery || []);
+                if (plan.recipe_schedule?.workerProfiles) {
+                    const wp = plan.recipe_schedule.workerProfiles;
+                    const hp = plan.recipe_schedule.haulingProfiles || {};
+                    const walkMap = new Map(measured.walking || []);
+                    for (const [idStr, prof] of Object.entries(wp)) {
+                        if (!Array.isArray(prof)) continue;
+                        const id = Number(idStr);
+                        const newH = newHaulMap.get(id) || 0;
+                        if (id >= roster.length && rawMembers[id]?.catalogTemplate && !hasMobileTask.has(id) && !(permanent[id] > 0) && newH <= 1e-6) {
+                            wp[idStr] = prof.map(() => 0);
+                            delete hp[idStr];
+                            continue;
+                        }
+                        const prevH = prevHaulMap.get(id) || 0;
+                        if (Math.abs(prevH - newH) > 1e-6 || (walkMap.get(id) || 0) > 1e-6) {
+                            const mult = hp[idStr];
+                            const walk = walkMap.get(id) || 0;
+                            wp[idStr] = prof.map((v, p) => {
+                                const oldHaulP = prevH > 1e-6 ? Math.min(Math.max(0, v - (permanent[id] || 0)), (mult?.[p] ?? 1) * prevH) : 0;
+                                const nonHaul = Math.max(0, v - oldHaulP);
+                                return nonHaul + walk + newH;
+                            });
+                            if (newH <= 1e-6) delete hp[idStr];
+                        }
+                    }
+                }
+                plan.delivery_assignments = finalDeliveryAssignments;
+                plan.hauling_busy = measured.delivery.reduce((sum, [, share]) => sum + share, 0);
+                plan.dedicated_delivery = dedicatedDelivery;
+                plan.job_switching = [];
+                attachDeliveryFlows(layout, policy, recipeIndex, measured.context.members, plan.roster_routes);
+                // Remember layout under the post-dispatch key too so switching stage tabs reuses it cleanly.
+                rememberLayout(plan, layoutOptionsFor(plan, homeLevel).key, layout);
+            }
+            if (!activeMultiStage && plan.continuous_production_checked && plan.comparison_seed && !plan.recipe_schedule
                 && plan.reactive_dispatch && !compactedLayouts.has(layout)) {
                 compactedLayouts.add(layout);
                 setStep('fit_roster', 'start');
@@ -3229,11 +3683,11 @@ function renderHomelandLayout(plan, keepLayout = false) {
                     setStep('fit_roster', 'done');
                     showSelectedPlan(true);
                 };
-                if (prefetchedStage2?.mappedMaterial) {
+                if (!activeMultiStage && prefetchedStage2?.mappedMaterial) {
                     applyMappedSwitch(prefetchedStage2.mappedMaterial);
                     return;
                 }
-                if(!prefetchedStage2 && lastPlanInput.priorities?.[0]==='level_up' && Number.isFinite(plan.crop_peaks?.completion) && lastPlanInput.e_mode_rv>=12){
+                if(!activeMultiStage && !prefetchedStage2 && lastPlanInput.priorities?.[0]==='level_up' && Number.isFinite(plan.crop_peaks?.completion) && lastPlanInput.e_mode_rv>=12){
                     try{
                         const switched=await callWorker('mapped_material_plan',{plan,context,limit:ANIIMO_MAX[homeLevel-1],
                             input:{...lastPlanInput,...aniimoInput(setup)}});
@@ -3247,16 +3701,17 @@ function renderHomelandLayout(plan, keepLayout = false) {
                 let compact = prefetchedStage2 ? prefetchedStage2.compact : undefined;
                 if (!prefetchedStage2) {
                     try {
+                        const stage2Input = { ...lastPlanInput, ...aniimoInput(setup) };
                         const userRosterPayload = roster.map(a => ({
                             count: a.count,
                             abilities: a.abilities,
-                            personalities: a.personalities.filter(Boolean),
+                            personalities: effectiveRosterPersonalities(a, stage2Input),
                             family: a.family,
                             catalogId: rosterCatalogId(a.catalogId, a.name),
                             name: a.name,
                         }));
                         compact = await callWorker('compact_team',{plan,context,limit:ANIIMO_MAX[homeLevel-1],
-                            input:{...lastPlanInput,...aniimoInput(setup)},
+                            input: stage2Input,
                             userRoster: userRosterPayload,
                             templates: plan.suggested_templates || {}});
                     } catch (error) {
@@ -3338,7 +3793,7 @@ function renderHomelandLayout(plan, keepLayout = false) {
             if (assignLayoutHauling(layout, plan)) return;
         }
         const setup=selectedAniimoSetup();
-        if ((setup.startsWith('best') || setup === 'minimum') && lastPlanInput.e_mode_rv>=12 && !lastPlanInput.fixed_homeland
+        if (!activeMultiStage && (setup.startsWith('best') || setup === 'minimum') && lastPlanInput.e_mode_rv>=12 && !lastPlanInput.fixed_homeland
             && plan.schedule_sources?.length && plan.comparison_seed && measuredPowerPlans.get(plan)!==layoutKey) {
             const controller=new AbortController();
             powerTeamController=controller;
@@ -3368,6 +3823,10 @@ function renderHomelandLayout(plan, keepLayout = false) {
             }
         } else {
             cancelPowerTeamPrefetch();
+            if (activeMultiStage) {
+                setStep('refine', 'skip');
+                setStep('fit_roster', 'skip');
+            }
             setStep('power_team',measuredPowerPlans.get(plan)===layoutKey?'done':'skip');
             if (!planResultsDeferred) renderAniimoSummary(plan);
         }
@@ -4090,7 +4549,9 @@ function startProgress(input, runId) {
 }
 
 function isSolveStepKey(key) {
-    return key === 'plan' || key === 'season' || key === 'continuous' || key.startsWith('priority:') || key === 'backup';
+    return key === 'plan' || key === 'season' || key === 'crop_variety'
+        || key === 'continuous_production' || key === 'recipe_switching'
+        || key.startsWith('priority:') || key === 'backup';
 }
 
 function computeApproxProgress(now) {
@@ -4225,7 +4686,7 @@ function searchNote(proven) {
 function finishSolveSteps() {
     if (!progress) return;
     progress.steps
-        .filter(s => s.key === 'plan' || s.key.startsWith('priority:'))
+        .filter(s => isSolveStepKey(String(s.key || '')))
         .forEach(s => { if (s.state === 'pending' || s.state === 'running') s.state = 'skipped'; });
     if (progress.steps.some(s => s.key === 'backup')) setStep('backup', 'done');
     renderProgress();
@@ -4360,15 +4821,17 @@ const HAULING_ESTIMATE_HINT = 'Deliveries start at 40% output storage, rounded u
 function dispatchMembersFor(plan) {
     const { members } = rosterWorkload(plan);
     const hasTemplates = Boolean(plan?.suggested_templates && Object.keys(plan.suggested_templates).length);
+    const useBest = plan?.roster_best_personalities ?? useRosterBestPersonalities();
     return members.map((m, i) => {
         if (i < roster.length) {
+            const personalities = effectiveRosterPersonalities(m, lastPlanInput, useBest);
             if (plan?.active_owned_counts) {
-                return { ...m, count: plan.active_owned_counts[i] ?? 0, assumed: false };
+                return { ...m, personalities, count: plan.active_owned_counts[i] ?? 0, assumed: false };
             }
             if (hasTemplates) {
-                return { ...m, count: isRareEntry(m) ? (m.count || 0) : 0, assumed: false };
+                return { ...m, personalities, count: isRareEntry(m) ? (m.count || 0) : 0, assumed: false };
             }
-            return m;
+            return { ...m, personalities };
         }
         if (plan?.suggested_templates?.[i]) {
             return { ...plan.suggested_templates[i], assumed: true, catalogTemplate: true };
@@ -4385,7 +4848,21 @@ function measureRosterRoutes(layout,plan,previous,{skipPeaks=false}={}) {
     const limit=ANIIMO_MAX[layoutHomeLevel()-1];
     const measured=measureRosterDispatch(context,plan,previous,lastPlanInput?.fixed_homeland?0:limit);
     if (!skipPeaks) {
-        plan.crop_peaks=selectCropPeakTeam(cropPeakInput({...measured.context,delivery:measured.delivery,limit}));
+        const cropInput = cropPeakInput({...measured.context,delivery:measured.delivery,limit});
+        if (selectedSetupTab() === 'custom') {
+            for (let u = roster.length; u < measured.context.members.length; u++) {
+                const m = measured.context.members[u];
+                if (!m?.catalogTemplate) continue;
+                if (!cropInput.jobs.some(j => Number.isFinite(j.seconds[u]))) continue;
+                cropInput.members[u] = { ...cropInput.members[u], count: cropInput.counts[u] || 0 };
+                for (const j of cropInput.jobs) {
+                    if (Number.isFinite(j.seconds[u]) && Array.isArray(j.eligibleMembers) && !j.eligibleMembers.includes(u)) {
+                        j.eligibleMembers.push(u);
+                    }
+                }
+            }
+        }
+        plan.crop_peaks=selectCropPeakTeam(cropInput);
         const haulingWork = haulingWorkload(layout, plan.coin_items || [], haulingRouteBound(true), recipeIndex, lastPlanInput?.facilities, true, 3);
         const growerSet = new Set((plan.roster_routes || []).filter(r => r.facility === 'Farmland' || r.facility === 'Woodland').map(r => r.member));
         const dedicatedCouriers = measured.delivery.reduce((sum, [id, load]) => {
@@ -4396,7 +4873,7 @@ function measureRosterRoutes(layout,plan,previous,{skipPeaks=false}={}) {
         const activeTotal = plan.crop_peaks?.counts?.reduce((s, n) => s + n, 0) ?? 0;
         plan.delivery_peaks = evaluateDeliveryPeaks({
             layout, hauling: haulingWork, recipes: recipeIndex,
-            dedicatedCouriers: Math.max(1, Math.round(dedicatedCouriers)),
+            dedicatedCouriers: Math.floor(dedicatedCouriers + 0.15),
             totalTeam: activeTotal, limit,
         });
     }
@@ -4490,6 +4967,7 @@ function freshRelievesOverload(oldPolicy, freshPolicy, overloadedIds) {
 }
 
 function refineReactiveDispatch(layout, plan) {
+    if (activeMultiStage) return false;
     if(measuredMaterialLayouts.get(plan)?.layout===layout)return false;
     // A Stage-2 compacted/substituted plan already has verified measured dispatch,
     // delivery assignments, and owned non-Prismana member IDs; never restart Stage 1
@@ -4586,6 +5064,10 @@ function assignLayoutHauling(layout, plan) {
         .map(([, , member]) => member));
     const allocation = allocateHauling(members, busy, work, Infinity, anchored, switching, growers);
     if (allocation.unassigned > 1e-6) {
+        if (activeMultiStage) {
+            plan.delivery_assignments = plan.hauling_staffing?.length ? plan.hauling_staffing : allocation.assignments;
+            return false;
+        }
         if (haulingDefaultSeconds >= bound && plan.hauling_staffing?.length) {
             // The final model used a whole-homeland route bound. Its independently checked
             // assignment remains feasible when the fast greedy allocator misses a packing.
@@ -4616,6 +5098,7 @@ function assignLayoutHauling(layout, plan) {
 }
 
 function refineWorkerMovement(layout, plan) {
+    if (activeMultiStage) return false;
     if (selectedSetupTab() !== 'custom' || !plan.mobile_work?.length) return false;
     if (Array.isArray(layout.incomeWalking)) return false;
     const measured = workerTravelDistances(layout.pieces.flatMap(p => p.members));
@@ -4655,6 +5138,7 @@ let lastStage1Templates = {};
 function rosterPayload(planInput = lastPlanInput) {
     const homeLevel = layoutHomeLevel(planInput);
     const limit = ANIIMO_MAX[homeLevel - 1] ?? 26;
+    const useBest = useRosterBestPersonalities();
     const built = buildPrismanaSearchRoster({
         userRoster: roster.map(a => ({
             ...a,
@@ -4667,6 +5151,7 @@ function rosterPayload(planInput = lastPlanInput) {
         exclude: planInput?.exclude ?? [],
         limit,
         season: planInput?.season ?? null,
+        useBestPersonalities: useBest,
     });
     lastStage1Templates = built.templates;
     return {
@@ -4679,6 +5164,7 @@ function rosterPayload(planInput = lastPlanInput) {
         residents: [...RESIDENT_FACILITIES],
         environment: ENVIRONMENT_BUILDING_ABILITY,
         personalities: Object.fromEntries(FACILITIES.filter(f => f.personality).map(f => [f.name, f.personality])),
+        best_personalities: useBest,
     };
 }
 
@@ -4697,15 +5183,21 @@ function tileAbilities(abilities) {
         <img src="${gameAbilityIcon(name)}" alt="" width="24" height="24" loading="lazy" draggable="false"><b aria-hidden="true">${level}</b></span>`).join('');
 }
 
-function portraitTile(member, label, id = rosterCatalogId(member.catalogId, member.name), showTraitBadge = false) {
+function portraitTile(member, label, id = rosterCatalogId(member.catalogId, member.name), showTraitBadge = false, overrideTraits = null) {
     const portrait = aniimoPortrait(id);
     const traits = member.personalities?.map(personalityLetter).filter(Boolean).join('') || '';
+    const overrideLetters = overrideTraits?.length
+        ? overrideTraits.map(personalityLetter).filter(Boolean).join('')
+        : '';
     const ability = Object.keys(member.abilities)[0];
     const glyph = abilityGlyph(ability);
+    const badgeHtml = overrideLetters
+        ? `<span class="roster-trait-badge is-override" aria-hidden="true">${escapeText(overrideLetters)}</span>`
+        : (showTraitBadge && traits ? `<span class="roster-trait-badge" aria-hidden="true">${escapeText(traits)}</span>` : '');
     return `<span class="roster-portrait${id?.includes('prismana') ? ' prismana' : ''}${portrait.includes('/UI_PetHead_') ? ' game-head' : ''}">
         <span class="roster-portrait-fill"><span aria-hidden="true">${glyph ? `<svg viewBox="0 0 24 24">${glyph}</svg>` : '◇'}</span>
             ${portrait ? `<img src="${escapeText(portrait)}" alt="" width="96" height="96" loading="lazy" decoding="async" referrerpolicy="no-referrer" draggable="false">` : ''}</span>
-        ${showTraitBadge && traits ? `<span class="roster-trait-badge" aria-hidden="true">${escapeText(traits)}</span>` : ''}
+        ${badgeHtml}
         <span class="roster-card-tags">${tileAbilities(member.abilities)}</span></span>
         <strong class="roster-tile-name">${escapeText(label)}</strong>${traits ? `<small>${traits}</small>` : ''}`;
 }
@@ -4771,9 +5263,10 @@ function updateRosterEditorWorkload(fields) {
 
 function renderRoster() {
     const editor = document.getElementById('roster-editor');
+    const usingBestPers = useRosterBestPersonalities();
     editor.querySelector('.roster-cards').innerHTML = rosterBoard(rosterSlots, (i, position, copy) => {
         if (i == null) return emptyRosterCell(position);
-        const missingTraits = !roster[i].personalities?.some(Boolean);
+        const missingTraits = !usingBestPers && !roster[i].personalities?.some(Boolean);
         return `<button type="button" class="roster-tile${missingTraits ? ' needs-traits' : ''}" data-roster-tile="${i}" data-roster-position="${position}" data-roster-copy="${copy}" draggable="true" aria-haspopup="dialog"${missingTraits ? ` title="${escapeText(translate('Click to set personalities'))}"` : ''}>
             ${missingTraits ? '<span class="roster-missing-traits" aria-hidden="true">?</span>' : ''}${portraitTile(roster[i], rosterTileLabel(roster[i], i))}</button>`;
     });
@@ -4784,7 +5277,10 @@ function renderRoster() {
     const fillStatus = document.getElementById('roster-fill-status');
     if (fillStatus) {
         const missingCopies = roster.reduce((sum, m) => sum + (m.personalities?.some(Boolean) ? 0 : m.count), 0);
-        if (missingCopies > 0) {
+        if (usingBestPers) {
+            fillStatus.textContent = translate('Using best personalities where needed. Click any Aniimo to edit.');
+            fillStatus.classList.remove('roster-traits-hint');
+        } else if (missingCopies > 0) {
             fillStatus.textContent = translate('Click any Aniimo marked ? to set its personalities ({n} not set).').replace('{n}', String(missingCopies));
             fillStatus.classList.add('roster-traits-hint');
         } else if (fillStatus.classList.contains('roster-traits-hint')) {
@@ -5041,10 +5537,16 @@ function attachRosterHandlers() {
     editor.innerHTML = `<div class="roster-editor-layout">
         <div class="roster-topbar">
             <input id="roster-filter" type="search" autocomplete="off" placeholder="Filter by name or ability" aria-label="Filter your team">
-            <label class="roster-names-switch">
-                <span>Show names</span>
-                <span class="ux-switch"><input type="checkbox" id="roster-show-names"><span class="ux-switch-track" aria-hidden="true"></span></span>
-            </label>
+            <div class="roster-topbar-switches">
+                <label class="roster-names-switch">
+                    <span>Show names</span>
+                    <span class="ux-switch"><input type="checkbox" id="roster-show-names"><span class="ux-switch-track" aria-hidden="true"></span></span>
+                </label>
+                <label class="roster-names-switch">
+                    <span>Use best personalities</span>
+                    <span class="ux-switch"><input type="checkbox" id="roster-best-personalities" checked><span class="ux-switch-track" aria-hidden="true"></span></span>
+                </label>
+            </div>
             <button type="button" class="skip-add-btn" data-roster="save-import" hidden>Save this roster</button>
         </div>
         <div class="roster-move-hint" data-roster-move-hint hidden>
@@ -5252,6 +5754,12 @@ function attachRosterHandlers() {
         applyRosterNames(showNamesInput.checked);
         try { localStorage.setItem('aniimax-roster-names', showNamesInput.checked ? '1' : '0'); } catch (_) {}
     });
+    const bestPersInput = editor.querySelector('#roster-best-personalities');
+    bestPersInput.checked = rosterBestPersonalities;
+    bestPersInput.addEventListener('change', () => {
+        rosterBestPersonalities = bestPersInput.checked;
+        rosterChanged();
+    });
     editor.addEventListener('mousedown', e => {
         const input = e.target.closest('label')?.querySelector('input[data-personality]');
         if (input?.checked) input.dataset.wasChecked = '1';
@@ -5445,18 +5953,25 @@ function rosterCopyShifts(plan, members, assigned, walking) {
     for (const [member, share] of plan.job_switching || []) routes[member]?.push({
         spread: true, jobs: [[translate(TASK_SWITCHING), share]],
     });
-    const dedicated = new Map(plan.dedicated_delivery || []);
+    const dedicated = new Map((plan.dedicated_delivery || []).map(([m, share, count]) => [
+        m,
+        { hours: share, count: share > 1e-6 ? Math.max(1, count || 0, Math.ceil(share - 1e-6)) : 0 },
+    ]));
     return members.map((_, member) => {
         let shifts = scheduleRosterCopies(assigned[member], fixed[member], posts[member], routes[member]);
-        const hours = dedicated.get(member) || 0;
-        if (hours > 1e-6) shifts.push(...scheduleRosterCopies(Math.ceil(hours - 1e-6), [], [],
-            [{ jobs: [[translate('Hauling to Storage Units'), hours]] }]));
+        const ded = dedicated.get(member);
+        if (ded && ded.count > 0) {
+            const perCopy = ded.hours / ded.count;
+            for (let k = 0; k < ded.count; k++) {
+                shifts.push({ busy: perCopy, tasks: new Map([[deliveryLabel, perCopy]]) });
+            }
+        }
         if(plan.recipe_schedule){
             const profiles=scheduleProfiles(plan),labels=new Map(),totals=new Map();
             for(const [key,value] of profiles){const [facility,item]=key.split('|'),label=`${translate(facility)} (${prettyItem(item)})`;labels.set(label,value);labels.set(`${walkingLabel} → ${label}`,value);}
             labels.set(translate('Hauling to Storage Units'),plan.recipe_schedule.haulingProfiles?.[member]);
             for(const shift of shifts)for(const [label,busy] of shift.tasks)totals.set(label,(totals.get(label)||0)+busy);
-            shifts = splitPhaseTasks([...totals].map(([label,busy])=>({label,busy,crop:cropLabels.has(label),delivery:label===deliveryLabel,profile:labels.get(label),fixed:fixed[member].some(([name])=>name===label)})),plan.recipe_schedule.phases.map(p=>p.duration),assigned[member]);
+            shifts = splitPhaseTasks([...totals].map(([label,busy])=>({label,busy,crop:cropLabels.has(label),delivery:label===deliveryLabel,profile:labels.get(label),fixed:fixed[member].some(([name])=>name===label)})),plan.recipe_schedule.phases.map(p=>p.duration),assigned[member] + (ded?.count || 0));
         }
         return shifts.map(shift => ({ ...shift, allocations: [...shift.tasks].map(([label, busy]) =>
             ({ facility: facilityByTask.get(label), busy })) }));
@@ -5471,19 +5986,22 @@ function renderRosterSummary(plan) {
     });
     for (const [member, share] of plan.job_switching || []) busy[member] += share;
     const have = roster.reduce((sum, a) => sum + a.count, 0);
+    const dedicatedCounts = new Map();
+    for (const [member, share, count] of plan.dedicated_delivery || []) {
+        if (share > 1e-6) dedicatedCounts.set(member, (dedicatedCounts.get(member) || 0) + Math.max(1, count || 0, Math.ceil(share - 1e-6)));
+    }
     const regular = busy.map((load, member) => {
         const demand=Math.max(0,load,anchored[member],plan.crop_peaks?.counts?.[member]||0,
             ...(plan.recipe_schedule?.workerProfiles?.[member]||[]));
-        const cap = Math.max(members[member].count || 0, anchored[member] || 0);
+        const dedCnt = dedicatedCounts.get(member) || 0;
+        const cap = Math.max(Math.max(0, (members[member].count || 0) - dedCnt), anchored[member] || 0);
         return Math.min(cap,Math.max(0,Math.ceil(demand-1e-6)));
     });
     const assigned = [...regular];
-    for (const [member, share] of plan.dedicated_delivery || []) {
+    for (const [member, share, count] of plan.dedicated_delivery || []) {
         busy[member] += share;
-        assigned[member] += Math.ceil(share - 1e-6);
+        if (share > 1e-6) assigned[member] += Math.max(1, count || 0, Math.ceil(share - 1e-6));
     }
-    const working = assigned.slice(0, roster.length).reduce((sum, n) => sum + n, 0);
-    const reserves = assigned.slice(roster.length).reduce((sum, n) => sum + n, 0);
     const workload = share => {
         const percent = share * 100;
         if (percent > 0 && percent < 0.01) return '<0.01%';
@@ -5491,6 +6009,28 @@ function renderRosterSummary(plan) {
         return `${formatNumber(percent)}%`;
     };
     const shifts = rosterCopyShifts(plan, members, regular, walking);
+    // Drop trailing 0%-busy empty copies (e.g. from 0-rate workplace_anchors or
+    // rounding dust) unless they are genuine Crop support peak helpers.
+    for (let i = 0; i < shifts.length; i++) {
+        const cropBase = plan.crop_peaks?.baseCounts?.[i] ?? Infinity;
+        const cropTotal = plan.crop_peaks?.counts?.[i] ?? 0;
+        const dedCnt = dedicatedCounts.get(i) || 0;
+        while (shifts[i].length > dedCnt && assigned[i] > dedCnt) {
+            const lastIdx = shifts[i].length - 1;
+            const last = shifts[i][lastIdx];
+            const isCropSupportCopy = lastIdx >= cropBase && lastIdx < cropTotal;
+            const hasPhasePeak = (last?.phaseBusy || []).some(v => v > 1e-6);
+            if (last && last.busy <= 1e-6 && last.tasks.size === 0 && !hasPhasePeak && !isCropSupportCopy) {
+                shifts[i].pop();
+                assigned[i]--;
+                if (regular[i] > assigned[i] - dedCnt) regular[i] = Math.max(0, assigned[i] - dedCnt);
+            } else {
+                break;
+            }
+        }
+    }
+    const working = assigned.slice(0, roster.length).reduce((sum, n) => sum + n, 0);
+    const reserves = assigned.slice(roster.length).reduce((sum, n) => sum + n, 0);
     const unassigned = { active: false, summary: translate('Unassigned'), tasks: [], lines: [] };
     const copyWork = (i, copy) => {
         const shift = shifts[i][copy];
@@ -5513,10 +6053,14 @@ function renderRosterSummary(plan) {
         const entry = pickCatalogEntry(aniimoCatalog.entries, ability, level, member.family);
         return entry ? { ...member, catalogId: entry.id, name: rosterFormName(entry), abilities: entry.abilities } : member;
     });
+    const useBestPers = plan.roster_best_personalities ?? useRosterBestPersonalities();
     const copyShiftEntries = [];
     for (let i = 0; i < portraits.length; i++) {
         const base = portraits[i];
         const copyList = shifts[i] || [];
+        const effTraits = (!base?.assumed && useBestPers)
+            ? [...new Set([...(base?.personalities || []).filter(Boolean), ...effectiveRosterPersonalities(base, lastPlanInput, true)])]
+            : (base?.personalities || []).filter(Boolean);
         for (let copy = 0; copy < copyList.length; copy++) {
             const shift = copyList[copy];
             if (!shift) continue;
@@ -5526,7 +6070,7 @@ function renderRosterSummary(plan) {
                     ...shift,
                     abilities: base?.abilities || {},
                     family: base?.family ?? null,
-                    personalities: base?.personalities || [],
+                    personalities: effTraits,
                 },
             });
         }
@@ -5612,6 +6156,7 @@ function renderRosterSummary(plan) {
         cropSuggestionCache.set(memberIdx, resolved);
         return resolved;
     };
+    let overrideCount = 0;
     const renderTile = ({ member: i, copy, suggested, cropSuggestion, beyondLimit }) => {
         const rawMember = portraits[i];
         const baseMember = cropSuggestion ? (resolveCropSuggestion(i) ?? rawMember) : rawMember;
@@ -5623,9 +6168,34 @@ function renderRosterSummary(plan) {
         }
         const work = copyWork(i, copy);
         let member = baseMember;
+        let overrideTraits = null;
+        let overrideNote = '';
         if (suggested) {
             const filtered = rosterImportantTraits.get(`${i}|${copy}`) || [];
             member = { ...baseMember, personalities: filtered };
+        } else if (useBestPers && work.active) {
+            const userTraits = (baseMember.personalities || []).filter(Boolean);
+            const important = rosterImportantTraits.get(`${i}|${copy}`) || [];
+            const added = important.filter(t => !userTraits.includes(t));
+            if (added.length) {
+                overrideCount++;
+                overrideTraits = added;
+                const parts = added.map(t => {
+                    const letter = personalityLetter(t);
+                    const targetText = letter ? `${translate(t)} (${letter})` : translate(t);
+                    const opp = opposedPersonality(t);
+                    if (opp && userTraits.includes(opp)) {
+                        const oppLetter = personalityLetter(opp);
+                        const oppText = oppLetter ? `${translate(opp)} (${oppLetter})` : translate(opp);
+                        return `${oppText} → ${targetText}`;
+                    }
+                    return targetText;
+                });
+                const tpl = added.length > 1
+                    ? translate('Best personalities used: {traits}')
+                    : translate('Best personality used: {traits}');
+                overrideNote = tpl.replace('{traits}', parts.join(', '));
+            }
         }
         const count = member.assumed ? assigned[i] : member.count;
         let context = count > 1
@@ -5635,7 +6205,7 @@ function renderRosterSummary(plan) {
         if(work.active&&copy>=(plan.crop_peaks?.baseCounts?.[i]??Infinity)&&copy<plan.crop_peaks.counts[i]){
             context += `${context?' · ':''}${translate('Crop support')}`;
         }
-        return assignmentTile(member, label, work.tasks, work.summary, work.active, context, i, suggested);
+        return assignmentTile(member, label, work.tasks, work.summary, work.active, context, i, suggested, suggested, overrideTraits, overrideNote);
     };
     const summary = document.getElementById('roster-summary');
     const displayCropPeaks = plan.crop_peaks
@@ -5652,7 +6222,11 @@ function renderRosterSummary(plan) {
     const cap = ANIIMO_MAX[layoutHomeLevel() - 1];
     const capNote = cap && total > cap ? `<p class="hint small">${translate('This RV level can host {n} Aniimo.').replace('{n}', cap)}</p>` : '';
     const groups = groupRosterAssignments(members, assigned, shifts, displayCropPeaks);
-    summary.innerHTML = capNote + assignmentGroupsHtml(summary, groups, renderTile);
+    const groupsHtml = assignmentGroupsHtml(summary, groups, renderTile);
+    const overrideLegend = overrideCount > 0
+        ? `<p class="hint small roster-override-legend"><span class="roster-trait-badge is-override" aria-hidden="true">★</span> ${escapeText(translate('Gold badges mark owned Aniimo using a different personality where it matters.'))}</p>`
+        : '';
+    summary.innerHTML = capNote + overrideLegend + groupsHtml;
     summary.hidden = false;
     const own = translate('{assigned} of {owned} assigned').replace('{assigned}', formatNumber(working)).replace('{owned}', formatNumber(have));
     const extra = translate('{n} assumed').replace('{n}', formatNumber(totalReserves));
@@ -5702,7 +6276,7 @@ function cropPeakNote(peak, members, generated = false) {
     return `<p class="hint small">${translate('Average time from ripening to resowing')} · <strong>${time}</strong>${p95Text} · ${target}.${additions}${!met&&(!additions||!peak.recommendedTargetMet)?' Target not met within the available team/RV limit.':''}${shortfall}<br>${translate('After the first hour. Each plot regrows from its own sowing time. Includes travel, deliveries and other ongoing jobs.')}</p>`;
 }
 
-function assignmentTile(member, label, detail, status, active = true, context = '', memberIndex = null, suggested = false, showTraitBadge = suggested) {
+function assignmentTile(member, label, detail, status, active = true, context = '', memberIndex = null, suggested = false, showTraitBadge = suggested, overrideTraits = null, overrideNote = '') {
     const tasks = Array.isArray(detail) ? detail : detail.split('\n').filter(Boolean).map(line => [line, '']);
     const traitList = showTraitBadge && member.personalities?.length
         ? member.personalities.filter(Boolean).map(t => {
@@ -5711,14 +6285,15 @@ function assignmentTile(member, label, detail, status, active = true, context = 
             return letter ? `${name} (${letter})` : name;
         }).join(', ')
         : '';
-    const fullContext = [traitList, context].filter(Boolean).join(' · ');
+    const fullContext = [overrideNote, traitList, context].filter(Boolean).join(' · ');
     const tip = tipAttrs(label, {
         detail: tasks.map(([job, share]) => share ? `${job} · ${share}` : job).join('\n'),
         stats: status, work: fullContext,
     });
-    return `<button type="button" class="roster-tile${suggested ? ' is-suggested' : ''}${active ? ' is-assigned' : ' is-idle'}" data-roster-work ${memberIndex == null ? '' : `data-work-member="${memberIndex}"`}
+    const hasOverride = Boolean(overrideTraits?.length);
+    return `<button type="button" class="roster-tile${suggested ? ' is-suggested' : ''}${hasOverride ? ' has-trait-override' : ''}${active ? ' is-assigned' : ' is-idle'}" data-roster-work ${memberIndex == null ? '' : `data-work-member="${memberIndex}"`}
         data-roster-tasks="${escapeText(JSON.stringify(tasks))}" ${tip} aria-haspopup="dialog">
-        ${portraitTile(member, label, rosterCatalogId(member.catalogId, member.name), showTraitBadge)}<small>${escapeText(status)}</small></button>`;
+        ${portraitTile(member, label, rosterCatalogId(member.catalogId, member.name), showTraitBadge, overrideTraits)}<small>${escapeText(status)}</small></button>`;
 }
 
 function renderAssignmentDetails(container, tile, maxTasks = Infinity) {
@@ -6293,7 +6868,10 @@ function updateTeamSummary() {
     const tab = selectedSetupTab();
     if (tab === 'custom') {
         const count = document.getElementById('roster-config-count')?.textContent || '0';
-        summary.innerHTML = `<span class="team-summary-mode">My Aniimo</span><span> (${count})</span>`;
+        const pers = useRosterBestPersonalities()
+            ? `<span> · </span><span>${escapeText(translate('Best personalities'))}</span>`
+            : '';
+        summary.innerHTML = `<span class="team-summary-mode">${escapeText(translate('My Aniimo'))}</span><span> (${count})</span>${pers}`;
         return;
     }
     const { isDefaultMax, uniform, customList } = abilityLevelStats();
@@ -6751,15 +7329,20 @@ function buildStageRecipeMeta(plan) {
             }
         }
         const prev = meta[key];
+        const unitEntry = { electric, loadPct, workers: electric ? [] : workers, busy };
         if (prev) {
             const merged = [...(prev.workers || [])];
             for (const w of workers) {
                 if (!merged.some(m => m.name === w.name)) merged.push(w);
             }
+            const unitMetas = [...(prev.unitMetas || []), unitEntry].sort((a, b) =>
+                Number(a.electric) - Number(b.electric) || (b.busy || 0) - (a.busy || 0)
+            );
             meta[key] = {
                 electric: prev.electric && electric,
                 loadPct: prev.loadPct ?? loadPct,
                 workers: merged,
+                unitMetas,
                 elecBusy: (prev.elecBusy || 0) + (electric ? busy : 0),
                 workerBusy: (prev.workerBusy || 0) + (!electric ? busy : 0),
             };
@@ -6768,6 +7351,7 @@ function buildStageRecipeMeta(plan) {
                 electric,
                 loadPct,
                 workers,
+                unitMetas: [unitEntry],
                 elecBusy: electric ? busy : 0,
                 workerBusy: !electric ? busy : 0,
             };
@@ -6795,10 +7379,13 @@ function buildFlowCarryInfo(plan, stage = activeMultiStage, prevStage = activePr
             carryOut.set(id, Math.round(qty));
         }
     }
+    const planHorizon = currentUpgradeHorizonSec(plan);
+    const stageDaysSec = Number.isFinite(stage?.days) && stage.days > 0 ? stage.days * 86400 : null;
     return {
         carryIn,
         carryOut,
-        stageSeconds: currentUpgradeHorizonSec(plan),
+        stageSeconds: (stageDaysSec && (!planHorizon || stageDaysSec > planHorizon)) ? stageDaysSec : planHorizon,
+        stageSwitches: Array.isArray(stage?.switches) ? stage.switches : null,
     };
 }
 
@@ -8573,14 +9160,15 @@ function revealPlanResults(plan = lastPlan) {
 // keystroke.
 function displayPlan(plan, keepLayout = false, revealImmediately = false) {
     const scheduleCard=document.getElementById('recipe-schedule-container');
-    scheduleCard.innerHTML=renderRecipeSchedule(plan.recipe_schedule,{
+    const useRareStageSwitches = Boolean(activeMultiStage && Array.isArray(activeMultiStage.switches));
+    scheduleCard.innerHTML = useRareStageSwitches ? '' : renderRecipeSchedule(plan.recipe_schedule,{
         itemName:prettyItem,
         buildingIcon:facilityIconUrl,
         buildingName:b=>`${translate(b.facility)} #${b.id.split(':').at(-1)}`,
         tr:translate,
         formatSummary:formatScheduleSummary,
     });
-    if(!plan.recipe_schedule&&plan.recipe_switching_note){const note=document.createElement('p');note.className='hint';note.textContent=plan.recipe_switching_note;scheduleCard.append(note);}
+    if(!useRareStageSwitches&&!plan.recipe_schedule&&plan.recipe_switching_note){const note=document.createElement('p');note.className='hint';note.textContent=plan.recipe_switching_note;scheduleCard.append(note);}
     const resultsSection = document.getElementById('results-section');
     const errorEl = document.getElementById('error-message');
     const resultsContent = document.getElementById('results-content');
@@ -8820,6 +9408,116 @@ async function runFindPlan() {
             const parsedMs = JSON.parse(msJson);
             mainSolve = null;
             if (parsedMs.success) {
+                if (bestSetup.startsWith('roster') && stage1Templates && Object.keys(stage1Templates).length && Array.isArray(parsedMs.stages)) {
+                    const userRosterPayload = roster.map(a => ({
+                        count: a.count,
+                        abilities: a.abilities,
+                        personalities: effectiveRosterPersonalities(a, input),
+                        family: a.family,
+                        catalogId: rosterCatalogId(a.catalogId, a.name),
+                        name: a.name,
+                    }));
+                    const rosterTeamMapOf = (plan) => {
+                        const counts = new Map();
+                        if (!plan?.success) return counts;
+                        try {
+                            const { members, busy } = rosterWorkload(plan);
+                            const deliv = new Map(plan.delivery_assignments ?? plan.hauling_staffing ?? []);
+                            const facBusy = new Map();
+                            const addFac = (m, fac, amt) => {
+                                if (!fac || !(amt > 0)) return;
+                                if (!facBusy.has(m)) facBusy.set(m, new Map());
+                                const mm = facBusy.get(m);
+                                mm.set(fac, (mm.get(fac) || 0) + amt);
+                            };
+                            for (const [b, m, c] of plan.staffing || []) addFac(m, b, c);
+                            for (const s of plan.coin_items || []) {
+                                if (s.status === 'producing' && s.crew != null) {
+                                    addFac(s.crew, s.facility, RESIDENT_FACILITIES.has(s.facility) ? s.facility_count : (s.busy_units ?? s.facility_count));
+                                }
+                            }
+                            for (const r of plan.roster_routes || []) {
+                                const w = (r.jobs || []).reduce((acc, [, t]) => acc + (t || 0), 0);
+                                addFac(r.member, r.facility, w);
+                            }
+                            for (let mIdx = 0; mIdx < members.length; mIdx++) {
+                                const total = (busy[mIdx] || 0) + (deliv.get(mIdx) || 0);
+                                if (!(total > 1e-6)) continue;
+                                const m = members[mIdx];
+                                const cnt = Math.max(1, Math.ceil(total - 1e-6));
+                                const resolved = (!m.name && m.assumed) ? bestRosterMember(m) : null;
+                                const catId = m.catalogId || resolved?.id || rosterCatalogId(m.catalogId, m.name);
+                                const name = m.name?.trim() || resolved?.name || (m.assumed ? translate('Assumed Aniimo') : `Aniimo ${mIdx + 1}`);
+                                const portrait = aniimoPortrait(catId);
+                                let facility = '';
+                                let bestAmt = -1;
+                                for (const [fac, amt] of facBusy.get(mIdx) || []) {
+                                    if (amt > bestAmt) { bestAmt = amt; facility = fac; }
+                                }
+                                const mapKey = `${facility}\0${name}`;
+                                const prev = counts.get(mapKey);
+                                if (prev) prev.count += cnt;
+                                else counts.set(mapKey, { facility, name, portrait, count: cnt });
+                            }
+                        } catch (_) { /* ignore */ }
+                        return counts;
+                    };
+                    let prevTeamMap = new Map();
+                    for (const st of parsedMs.stages) {
+                        if (st?.plan?.success) {
+                            const stageLimit = ANIIMO_MAX[(st.rv || input.home_level) - 1] ?? Infinity;
+                            st.plan = substituteOwnedInPlan(st.plan, userRosterPayload, stage1Templates, stageLimit);
+                            if (st.plan.workshop_route_fallback) {
+                                st.plan.workshop_route_fallback = substituteOwnedInPlan(
+                                    st.plan.workshop_route_fallback, userRosterPayload, stage1Templates, stageLimit,
+                                );
+                            }
+                        }
+                        const currTeamMap = rosterTeamMapOf(st.plan);
+                        const removedByFac = new Map();
+                        const addedByFac = new Map();
+                        for (const [k, entry] of [...prevTeamMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+                            const d = entry.count - (currTeamMap.get(k)?.count || 0);
+                            if (d <= 0) continue;
+                            if (!removedByFac.has(entry.facility)) removedByFac.set(entry.facility, []);
+                            for (let k2 = 0; k2 < d; k2++) removedByFac.get(entry.facility).push({ name: entry.name, portrait: entry.portrait });
+                        }
+                        for (const [k, entry] of [...currTeamMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+                            const d = entry.count - (prevTeamMap.get(k)?.count || 0);
+                            if (d <= 0) continue;
+                            if (!addedByFac.has(entry.facility)) addedByFac.set(entry.facility, []);
+                            for (let k2 = 0; k2 < d; k2++) addedByFac.get(entry.facility).push({ name: entry.name, portrait: entry.portrait });
+                        }
+                        const removes = [];
+                        const swaps = [];
+                        const adds = [];
+                        const allFacs = new Set([...removedByFac.keys(), ...addedByFac.keys()]);
+                        for (const facility of [...allFacs].sort()) {
+                            const remList = removedByFac.get(facility) || [];
+                            const addList = addedByFac.get(facility) || [];
+                            const swapN = facility ? Math.min(remList.length, addList.length) : 0;
+                            for (let k = 0; k < swapN; k++) {
+                                swaps.push({ kind: 'swap', from: remList[k].name, to: addList[k].name, fromPortrait: remList[k].portrait, toPortrait: addList[k].portrait, facility });
+                            }
+                            for (let k = swapN; k < remList.length; k++) {
+                                removes.push({ kind: 'remove', from: remList[k].name, fromPortrait: remList[k].portrait, facility });
+                            }
+                            for (let k = swapN; k < addList.length; k++) {
+                                adds.push({ kind: 'add', to: addList[k].name, toPortrait: addList[k].portrait, facility });
+                            }
+                        }
+                        const rawTeam = [...removes, ...swaps, ...adds];
+                        const grouped = new Map();
+                        for (const item of rawTeam) {
+                            const gk = `${item.kind}|${item.from || ''}|${item.to || ''}|${item.facility || ''}`;
+                            const prev = grouped.get(gk);
+                            if (prev) prev.count = (prev.count || 1) + 1;
+                            else grouped.set(gk, { ...item });
+                        }
+                        st.diff = { ...(st.diff || {}), team: [...grouped.values()] };
+                        prevTeamMap = currTeamMap;
+                    }
+                }
                 if (!bestSetup.startsWith('roster') && Array.isArray(parsedMs.stages)) {
                     const teamMapOf = (plan) => {
                         const counts = new Map();

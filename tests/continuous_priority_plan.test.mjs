@@ -546,6 +546,48 @@ test('restoreCatalogue native fast path enforces allowPairRelax=false and short-
     assert.equal(solveModelCalls,0);
 });
 
+test('restoreCatalogue warm-integer LP fast path skips MIP when warm staff matches LP ceiling and falls back when infeasible', async () => {
+    const highs=await highsModule({wasmBinary:fs.readFileSync(new URL('../web/vendor/highs/highs.wasm',import.meta.url)),
+        print(){},printErr(){}});
+    const n=66;
+    const keys=['rate:crop#0','units:crop#0','staff:Farm:a#0','staff:Farm:b#0',
+        ...Array.from({length:n-4},(_,i)=>`rate:idle_${i}#0`)];
+    // LP relaxation prefers fractional x2=0.5, x3=0.5 (or symmetric 0.5/0.5) to satisfy 2*x2 + 2*x3 >= 2
+    // while objective has -0.001*x2 - 0.001*x3? No: make x2 + x3 <= 1, cap: x2 <= 0.5 + x0?
+    // Simpler: x0 <= x1, 2*x2 + 2*x3 >= x1, x2 <= 1, x3 <= 1, cap_a: 2*x2 <= 1 + x3?
+    // If 2*x2 + 2*x3 >= x1 (with x1=1) and x2 + x3 <= 1, LP has fractional x2=0.5, x3=0, obj=10 (primary_objective=[[0,10]]).
+    const lp=[
+        'Maximize',' obj: + 10 x0',
+        'Subject To',
+        ' produce: x0 - x1 <= 0',
+        ' staff_req: 2 x2 + 2 x3 - x1 >= 0',
+        ' staff_cap: x2 + x3 <= 1',
+        'Bounds',
+        ' 0 <= x0 <= 1',' 0 <= x1 <= 1',' 0 <= x2 <= 1',' 0 <= x3 <= 1',
+        ...Array.from({length:n-4},(_,i)=>` 0 <= x${i+4} <= 1`),
+        'General',' x1',' x2',' x3','End',
+    ].join('\n');
+    const problem={variables:n,variable_keys:keys,primary_objective:[[0,10]],tiebreak:[],lp};
+    const values=Array(n).fill(0);
+    values[0]=1; values[1]=1; values[2]=1; values[3]=0;
+    let solveModelCalls=0;
+    const solveModel=async()=>{solveModelCalls++;return null;};
+    const res=await restoreCatalogue(highs,solveModel,problem,{keys,values},{allowPairRelax:false});
+    assert.ok(res?.proven && res?.polished);
+    assert.equal(res.objective,10);
+    assert.equal(res.values[2],1);
+    assert.equal(res.values[3],0);
+    assert.equal(solveModelCalls,0);
+    // When warm-start has an infeasible integer staff assignment (x2=0, x3=0), it falls back to MIP and still finds x2+x3>=1.
+    const badWarm=Array(n).fill(0);
+    badWarm[0]=1; badWarm[1]=1;
+    const fallback=await restoreCatalogue(highs,solveModel,problem,{keys,values:badWarm},{allowPairRelax:false});
+    assert.ok(fallback?.proven && fallback?.polished);
+    assert.equal(fallback.objective,10);
+    assert.ok(fallback.values[2]+fallback.values[3]>=1);
+    assert.equal(solveModelCalls,0);
+});
+
 test('refines integer-infeasible non-level_up prefix priorities before coins instead of failing', async () => {
     const highs=await highsModule({wasmBinary:fs.readFileSync(new URL('../web/vendor/highs/highs.wasm',import.meta.url)),
         print(){},printErr(){}});
@@ -641,4 +683,58 @@ test('falsely low dual bound below verified witness does not poison bestBoundUpp
     assert.ok(plan?.success,'valid later bound closes even after a falsely low Round-0 dual');
     assert.equal(plan.rate_per_second,10);
     assert.ok(boundCalls<=3,`expected quick closure without extra rounds, got ${boundCalls} bound calls`);
+});
+
+test('skipCoinProof returns checked prefix plan without failing when coins gap exceeds threshold', async () => {
+    const highs=await highsModule({wasmBinary:fs.readFileSync(new URL('../web/vendor/highs/highs.wasm',import.meta.url)),
+        print(){},printErr(){}});
+    const keys=['rate:pod#0','units:pod#0','rate:crop#0','units:crop#0','rate:alt#0','units:alt#0','staff:Farm:a#0'];
+    const build=(_payload,stageJson,key)=>{
+        const stage=JSON.parse(stageJson);
+        const podFloor=(stage.floors??[]).find(([n])=>n==='aniipods')?.[1]??0;
+        const obj=key==='aniipods' ? '1 x0' : '10 x2 + 15 x4';
+        const pri=key==='aniipods' ? [[0,1]] : [[2,10],[4,15]];
+        const rows=[
+            ' cap0: x0 - x1 <= 0',' cap2: x2 - x3 <= 0',' cap4: x4 - x5 <= 0',
+            ' cap_pod: x1 <= 1',' cap_crop: x3 <= 1',' cap_alt: x5 <= 1',
+            ' staff_alt: x4 - x6 <= 0',' half_staff: 2 x6 <= 1',
+            ...(podFloor>0 ? [` floor_pod: x0 >= ${podFloor}`] : []),
+        ];
+        return JSON.stringify({
+            variables:7,variable_keys:keys,primary_objective:pri,tiebreak:[],
+            recipe_variables:[[0,'pod'],[1,'pod'],[2,'crop'],[3,'crop'],[4,'alt'],[5,'alt']],
+            recipe_options:[[0,'pod','Aniipod Maker',false,false,1],[2,'crop','Farm',false,false,1],[4,'alt','Farm',false,false,1]],
+            integer_groups:[['pod',[[1,1]],1],['crop',[[3,1]],1],['alt',[[5,1]],1]],
+            production_only:true,
+            lp:['Maximize',' obj: '+obj,'Subject To',...rows,'Bounds',
+                ' x0 >= 0',' x1 >= 0',' x2 >= 0',' x3 >= 0',' x4 >= 0',' x5 >= 0',' x6 >= 0',
+                'General',' x1',' x3',' x5',' x6','End'].join('\n'),
+        });
+    };
+    const pkg={
+        exact_priority_problem:build,
+        exact_problem:(p,s)=>build(p,s,'coins'),
+        exact_plan:(_p,_s,rep)=>{
+            const v=JSON.parse(rep).values;
+            return JSON.stringify({success:true,rate_per_second:10*v[2]+15*v[4],priorities:[{target:'aniipods',per_second:v[0]}]});
+        },
+    };
+    const solveModel=(p,o,_,seed)=>{
+        const r=solveWithIncumbent(highs,p,o,seed,false);
+        if(!r.Columns)return null;
+        return {values:p.variable_keys.map((_k,i)=>r.Columns['x'+i].Primal),objective:r.ObjectiveValue,proven:r.Status==='Optimal',upper:r.UpperBound};
+    };
+    const baseInput={currency:'coins',always_running:true,priorities:['aniipods','coins'],roster:{members:[],dispatch:{}}};
+    let incumbentSeen=null, boundCalls=0;
+    const evaluateBound=async()=>{boundCalls++;return {upper:17.5,values:null,activeRecipes:[]};};
+    const strict=await tryPriorityPlan(pkg,baseInput,{highs,solveModel,evaluateBound,onIncumbent:p=>{incumbentSeen=p;}});
+    assert.equal(strict,null);
+    assert.ok(incumbentSeen?.success);
+    assert.ok(boundCalls>0);
+    boundCalls=0;
+    const fast=await tryPriorityPlan(pkg,baseInput,{highs,solveModel,evaluateBound,skipCoinProof:true});
+    assert.ok(fast?.success,'skipCoinProof returns checked plan directly');
+    assert.equal(boundCalls,0,'skipCoinProof skips economic bound rounds');
+    assert.equal(fast.comparison_goals.floors.find(([k])=>k==='aniipods')?.[1],1);
+    assert.equal(fast.rate_per_second,10);
 });

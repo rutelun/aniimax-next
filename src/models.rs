@@ -1374,6 +1374,7 @@ pub struct FacilityCounts {
     restrict_to_checked_recipes: bool,
     recipe_site_limits: std::collections::HashMap<String,u32>,
     recipe_switching_facilities: Vec<String>,
+    recipe_switching_max_electric_one: std::collections::HashSet<String>,
     relax_pair_coverage: bool,
     relax_work_posts: bool,
     compact_dispatch: bool,
@@ -1430,6 +1431,7 @@ impl Default for FacilityCounts {
             restrict_to_checked_recipes: false,
             recipe_site_limits: Default::default(),
             recipe_switching_facilities: Vec::new(),
+            recipe_switching_max_electric_one: std::collections::HashSet::new(),
             relax_pair_coverage: false,
             relax_work_posts: false,
             compact_dispatch: false,
@@ -1459,6 +1461,10 @@ impl FacilityCounts {
 
     pub fn set_recipe_switching_facilities(&mut self, facilities: Vec<String>) {
         self.recipe_switching_facilities = facilities;
+    }
+
+    pub fn set_recipe_switching_max_electric_one(&mut self, recipes: Vec<String>) {
+        self.recipe_switching_max_electric_one = recipes.into_iter().collect();
     }
 
     pub fn set_relax_pair_coverage(&mut self, enabled: bool) {
@@ -1512,14 +1518,42 @@ impl FacilityCounts {
     }
 
     pub fn recipe_site_limit(&self, recipe: &ProductionItem) -> u32 {
-        let owned = self.get_count(&recipe.facility);
-        self.recipe_site_limits.get(base_item_name(&recipe.name)).map_or(owned, |&limit| owned.min(limit))
+        let tier_cap: u32 = if let Some(e_lvl) = crate::power::electric_level(&recipe.name) {
+            self.tiers(&recipe.facility).into_iter().filter(|&(_, lvl)| lvl == e_lvl).map(|(c, _)| c).sum()
+        } else {
+            self.tiers(&recipe.facility).into_iter().filter(|&(_, lvl)| lvl >= recipe.facility_level).map(|(c, _)| c).sum()
+        };
+        let mut cap = self.get_count(&recipe.facility).min(tier_cap);
+        if let Some(e_lvl) = crate::power::electric_level(&recipe.name) {
+            if let Some(power) = self.power() {
+                let watts = crate::power::watts_per_level(&recipe.facility) as f64
+                    * e_lvl as f64 * (power.grid.percent as f64 / 100.0);
+                if watts > 0.0 && power.grid.watts > 0 {
+                    cap = cap.min(((power.grid.watts as f64 + 1e-6) / watts).floor() as u32);
+                }
+            }
+            if self.recipe_switching_max_electric_one.contains(base_item_name(&recipe.name)) {
+                cap = cap.min(1);
+            }
+        }
+        if let (Some(member), Some(crew)) = (recipe.crew, self.crew()) {
+            if crew.residents.contains(&recipe.facility) {
+                if let Some(m) = crew.members.get(member) {
+                    cap = cap.min(m.count);
+                }
+            }
+        }
+        self.recipe_site_limits.get(base_item_name(&recipe.name)).map_or(cap, |&limit| cap.min(limit))
     }
 
     /// Limit a candidate solve to its chosen recipes, keeping the item catalog
     /// intact for ingredient names, prices and quick production variants.
     pub fn restrict_to_checked_recipes(&mut self, enabled: bool) {
         self.restrict_to_checked_recipes = enabled;
+    }
+
+    pub fn is_restricted_to_checked_recipes(&self) -> bool {
+        self.restrict_to_checked_recipes
     }
 
     pub fn includes_candidate_recipe(&self, name: &str) -> bool {
@@ -1672,7 +1706,7 @@ impl FacilityCounts {
         // Hauling policies contain the full route cost per original production batch;
         // production/crop policies instead contain approach time per task request.
         self.dispatch(recipe, "Hauling").and_then(|entries| entries.iter().find(|entry| entry.member == member))
-            .map_or_else(|| self.hauling_seconds_for(recipe, self.crew.as_ref().unwrap().members[member].level("Hauling")),
+            .map_or_else(|| self.hauling_seconds_for(recipe, self.crew.as_ref().and_then(|c| c.members.get(member)).map_or(0, |m| m.level("Hauling"))),
                 |entry| entry.travel_seconds)
     }
 

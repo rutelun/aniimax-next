@@ -1,4 +1,5 @@
 import {parseLinearLp} from './highs-reuse.js';
+import {csrToParsedLinear, appendRowsToCsrLp} from './csr-decode.js';
 
 // At positive upgrade pace, every unstocked input must be produced. A material
 // balance can offer several variants for the same output. If a whole set of
@@ -65,7 +66,7 @@ export function requiredRecipeSites(problem, model, positiveObjective=false) {
 
 export function requiredSiteRows(problem, parsed, positiveObjective=false) {
     if (!problem.recipe_options?.length || problem.variable_keys?.length!==problem.variables) return [];
-    const groups=requiredRecipeSites(problem,parsed ?? parseLinearLp(problem.lp,problem.variables),positiveObjective);
+    const groups=requiredRecipeSites(problem,parsed ?? parseLinearLp(problem.lp,problem.variables,false,false),positiveObjective);
     return groups.map((group,i)=>` required_site_${i}: ${group.map(v=>'x'+v).join(' + ')} >= 1`);
 }
 
@@ -73,7 +74,7 @@ export function requiredSiteRows(problem, parsed, positiveObjective=false) {
 // owns four kilns. Deduce those limits from the model's actual capacity rows.
 export function requiredSiteCapacity(problem) {
     if(!problem.recipe_options?.length || !problem.recipe_variables?.length)return;
-    const model=parseLinearLp(problem.lp,problem.variables,false);
+    const model=parseLinearLp(problem.lp,problem.variables,false,false);
     if(!model)return;
     const sites=new Map(),owners=new Map();
     for(const [v,name] of problem.recipe_variables){
@@ -128,7 +129,37 @@ export function applyRequiredSites(problem,capacity){
 // This is an upper bound only. A plan reaching it has to be checked against
 // every integer decision and every continuous-production constraint.
 export function priorityCeiling(highs, problem, goal, onOptimum) {
-    if (!problem?.lp || !(goal==='crop_variety' || problem.production_only)) return null;
+    if ((!problem?.lp && !problem?.csrLp) || !(goal==='crop_variety' || problem.production_only)) return null;
+    if (problem.csrLp && typeof highs.createModel === 'function') {
+        let csrLp = problem.csrLp;
+        let addedRequired = false;
+        if ((goal==='level_up' || goal==='material_work') && problem.recipe_options?.length && problem.variable_keys?.length===problem.variables) {
+            const groups = requiredRecipeSites(problem, csrToParsedLinear(csrLp, problem.csrIntegrality), goal==='level_up');
+            if (groups.length) {
+                csrLp = appendRowsToCsrLp(csrLp, groups.map(group => ({
+                    indices: group.slice().sort((a, b) => a - b),
+                    values: group.map(() => 1),
+                    lo: 1,
+                    hi: Infinity,
+                })));
+                addedRequired = true;
+            }
+        }
+        const model = highs.createModel(csrLp);
+        try {
+            model.options.set({primal_feasibility_tolerance:1e-9,dual_feasibility_tolerance:1e-9});
+            model.run();
+            const status = model.getModelStatus();
+            if (goal==='level_up' && status===highs.constants.modelStatus.infeasible && addedRequired) return 0;
+            if (status!==highs.constants.modelStatus.optimal) return null;
+            const upper = model.getObjectiveValue();
+            if (!Number.isFinite(upper)) return null;
+            onOptimum?.(model, true);
+            return goal==='crop_variety' ? Math.floor(upper+1e-7) : Math.max(0,upper);
+        } finally {
+            model.dispose();
+        }
+    }
     let lp = problem.lp;
     if ((goal==='level_up' || goal==='material_work') && problem.recipe_options?.length && problem.variable_keys?.length===problem.variables) {
         const cuts = requiredSiteRows(problem,null,goal==='level_up');
@@ -141,8 +172,48 @@ export function priorityCeiling(highs, problem, goal, onOptimum) {
         const status = model.getModelStatus();
         if (goal==='level_up' && status===highs.constants.modelStatus.infeasible && lp!==problem.lp) return 0;
         if (status!==highs.constants.modelStatus.optimal) return null;
-        const upper = model.getObjectiveValue();
+        let upper = model.getObjectiveValue();
         if (!Number.isFinite(upper)) return null;
+        if (upper > 0 && goal !== 'crop_variety' && goal !== 'level_up' && goal !== 'coins' && goal !== 'material_work'
+            && problem.recipe_options?.length && problem.variable_keys?.length === problem.variables) {
+            const groups = requiredRecipeSites(problem, parseLinearLp(lp, problem.variables, false, false), true);
+            if (groups.length) {
+                const sol = model.getSolution()?.colValue;
+                if (sol) {
+                    const numCols = model.getDimensions().numCols;
+                    const nativeByVar = new Map();
+                    for (let i = 0; i < numCols; i++) {
+                        nativeByVar.set(Number(model.getColName(i).slice(1)), i);
+                    }
+                    const violated = [];
+                    for (const group of groups) {
+                        const cols = [];
+                        let sum = 0, ok = true;
+                        for (const v of group) {
+                            const c = nativeByVar.get(v);
+                            if (c == null) { ok = false; break; }
+                            cols.push(c);
+                            sum += sol[c] || 0;
+                        }
+                        if (ok && sum < 1 - 1e-6) {
+                            cols.sort((a, b) => a - b);
+                            violated.push(cols);
+                        }
+                    }
+                    if (violated.length) {
+                        for (const cols of violated) {
+                            model.addRow(1, Infinity, { indices: cols, values: cols.map(() => 1) });
+                        }
+                        model.run();
+                        const st2 = model.getModelStatus();
+                        if (st2 === highs.constants.modelStatus.infeasible) return 0;
+                        if (st2 !== highs.constants.modelStatus.optimal) return null;
+                        upper = model.getObjectiveValue();
+                        if (!Number.isFinite(upper)) return null;
+                    }
+                }
+            }
+        }
         onOptimum?.(model);
         // Crop variety awards an integer score for each distinct crop.
         return goal==='crop_variety' ? Math.floor(upper+1e-7) : Math.max(0,upper);

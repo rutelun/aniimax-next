@@ -75,20 +75,29 @@ export const isLegendaryEntry = entry => Boolean(
 );
 const rareRank = entry => isPrismanaEntry(entry) ? 2 : isLegendaryEntry(entry) ? 1 : 0;
 
+const HAULING_SIDE_RISK = Object.freeze({
+    Ice: 0, Light: 0, Lightning: 1,
+    Wind: 2, Fire: 2, Artisanship: 2, Perfumery: 2, Leisure: 2,
+    Dark: 3, Water: 3, Earth: 3, Grass: 3,
+});
+
 export function pickCatalogEntry(entries, ability, level, family = null) {
     let best = null, bestScore = null;
     for (const entry of entries) {
         if (family && entry.family !== family) continue;
         const lv = entry.abilities?.[ability] ?? 0;
         if (lv < level) continue;
+        const otherKeys = Object.keys(entry.abilities || {}).filter(k => k !== ability);
+        const haulingRisk = ability === 'Hauling'
+            ? otherKeys.reduce((max, k) => Math.max(max, HAULING_SIDE_RISK[k] ?? 2), 0)
+            : 0;
         const score = [
             rareRank(entry),
             lv - level,
-            Object.keys(entry.abilities || {}).length,
+            haulingRisk,
+            otherKeys.length,
         ];
-        if (!bestScore || score[0] < bestScore[0]
-            || (score[0] === bestScore[0] && (score[1] < bestScore[1]
-                || (score[1] === bestScore[1] && score[2] < bestScore[2])))) {
+        if (!bestScore || score.some((v, idx) => v !== bestScore[idx] && v < bestScore[idx] && score.slice(0, idx).every((p, j) => p === bestScore[j]))) {
             best = entry;
             bestScore = score;
         }
@@ -734,21 +743,40 @@ export function shiftImportantTraits(shifts, plan, options = {}) {
     const perShift = shifts.map(shift => {
         if (!shift) return [];
         const allocs = (shift.allocations || []).filter(a => a.busy > 1e-8 && a.facility);
-        const candidates = [...(shift.personalities || [])].filter(Boolean);
-        return candidates.filter(tr => {
+        const candidates = [...new Set([...(shift.personalities || [])].filter(Boolean))];
+        const peakBusy = Math.max(shift.busy || 0, ...(shift.phaseBusy || []));
+        const scored = [];
+        for (const tr of candidates) {
             const matching = allocs.filter(a =>
                 (!checkAllocPersonality || a.personality === tr)
                 && FACILITY_BY_NAME.get(a.facility)?.personality === tr
             );
-            if (!matching.length) return false;
-            if (matching.some(a => RESIDENT_FACILITY_NAMES.has(a.facility) || a.facility === 'Mine' || a.facility === 'Well')) {
-                return true;
-            }
+            if (!matching.length) continue;
             const traitBusy = matching.reduce((s, a) => s + Math.max(0, a.busy - (a.walking || 0)), 0);
-            if (!(traitBusy > 1e-8)) return false;
-            if ((shift.busy || 0) + 0.2 * traitBusy >= 0.99) return true;
-            return matching.some(a => (manualFacilityLoad.get(a.facility) || 0) * 1.2 >= 0.99);
-        });
+            let maxFacLoad = 0;
+            let unmeasuredCore = false;
+            for (const a of matching) {
+                if (manualFacilityLoad.has(a.facility)) {
+                    maxFacLoad = Math.max(maxFacLoad, manualFacilityLoad.get(a.facility) || 0);
+                } else if (RESIDENT_FACILITY_NAMES.has(a.facility) || a.facility === 'Mine' || a.facility === 'Well') {
+                    unmeasuredCore = true;
+                }
+            }
+            const needed = unmeasuredCore
+                || (traitBusy > 1e-8 && (peakBusy + 0.2 * traitBusy >= 0.99))
+                || (maxFacLoad * 1.2 >= 0.99);
+            if (!needed) continue;
+            const weight = unmeasuredCore ? 2.0 + traitBusy : Math.max(maxFacLoad * 1.2, peakBusy + 0.2 * traitBusy);
+            scored.push({ tr, weight });
+        }
+        scored.sort((a, b) => b.weight - a.weight);
+        const picked = [];
+        for (const { tr } of scored) {
+            const opp = opposedPersonality(tr);
+            if (opp && picked.includes(opp)) continue;
+            picked.push(tr);
+        }
+        return picked;
     });
 
     // Collect open manual workstations whose personality is relied on by at least

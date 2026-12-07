@@ -1,54 +1,245 @@
 // Keep a bounded native model per WASM runtime. Only the planner's small, explicit
 // LP dialect is patched; unknown syntax always takes the ordinary native parser.
 const runtimes = new WeakMap();
-const number = '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?';
-const range = new RegExp(`^(${number}) <= x(\\d+) <= (${number})$`);
-const lower = new RegExp(`^x(\\d+) >= (${number})$`);
-const rowPattern = new RegExp(`^\\s*[^:]+:\\s*(.*?)\\s*(<=|>=|=)\\s*(${number})\\s*$`);
 
-export function parseLinearLp(lp, variables, includeOrder = true) {
-    const match = lp.match(/^Maximize\n\s*obj:\s*([^\n]*)\nSubject To\n([\s\S]*?)\n?Bounds\n([\s\S]*?)(?:\nGeneral\n([\s\S]*?))?\nEnd\s*$/);
-    if (!match || !Number.isInteger(variables) || variables < 1) return null;
-    const terms = expression => {
-        if (!expression.trim() || expression.trim() === '0') return [];
-        const result = new Map();
-        const pattern = /([+-]?)\s*(?:(\d+(?:\.\d*)?|\.\d+)(?:([eE][+-]?\d+))?\s+)?x(\d+)/g;
-        let end = 0;
-        for (const term of expression.matchAll(pattern)) {
-            if (expression.slice(end, term.index).trim()) return null;
-            const variable = Number(term[4]), value = (term[1] === '-' ? -1 : 1) * Number((term[2] || '1') + (term[3] || ''));
-            if (variable >= variables || !Number.isFinite(value)) return null;
-            result.set(variable, (result.get(variable) || 0) + value);
-            end = term.index + term[0].length;
+function parseNumSlice(str, start, end) {
+    while (start < end && str.charCodeAt(start) <= 32) start++;
+    while (end > start && str.charCodeAt(end - 1) <= 32) end--;
+    if (start >= end) return NaN;
+    let p = start;
+    const c0 = str.charCodeAt(p);
+    if (c0 === 43 || c0 === 45) p++;
+    let hasDigits = false;
+    while (p < end) {
+        const c = str.charCodeAt(p);
+        if (c >= 48 && c <= 57) { hasDigits = true; p++; }
+        else break;
+    }
+    if (p < end && str.charCodeAt(p) === 46) {
+        p++;
+        while (p < end) {
+            const c = str.charCodeAt(p);
+            if (c >= 48 && c <= 57) { hasDigits = true; p++; }
+            else break;
         }
-        return expression.slice(end).trim() ? null : [...result];
+    }
+    if (!hasDigits) return NaN;
+    if (p < end && (str.charCodeAt(p) === 101 || str.charCodeAt(p) === 69)) {
+        p++;
+        if (p < end && (str.charCodeAt(p) === 43 || str.charCodeAt(p) === 45)) p++;
+        let expDigits = false;
+        while (p < end && str.charCodeAt(p) >= 48 && str.charCodeAt(p) <= 57) { expDigits = true; p++; }
+        if (!expDigits) return NaN;
+    }
+    if (p !== end) return NaN;
+    const v = Number(str.slice(start, end));
+    return Number.isFinite(v) ? v : NaN;
+}
+
+function parseVarToken(str, start, end, variables) {
+    while (start < end && str.charCodeAt(start) <= 32) start++;
+    while (end > start && str.charCodeAt(end - 1) <= 32) end--;
+    if (end - start < 2 || str.charCodeAt(start) !== 120) return -1;
+    let v = 0;
+    for (let p = start + 1; p < end; p++) {
+        const d = str.charCodeAt(p) - 48;
+        if (d < 0 || d > 9) return -1;
+        v = v * 10 + d;
+    }
+    return v < variables ? v : -1;
+}
+
+export function parseLinearLp(lp, variables, includeOrder = true, includeKeys = true) {
+    if (typeof lp !== 'string' || !Number.isInteger(variables) || variables < 1) return null;
+    if (!lp.startsWith('Maximize\n')) return null;
+    const stIdx = lp.indexOf('\nSubject To\n', 9);
+    if (stIdx < 0) return null;
+    const objColon = lp.indexOf(':', 9);
+    if (objColon < 0 || objColon >= stIdx || lp.slice(9, objColon).trim() !== 'obj') return null;
+
+    const stBodyStart = stIdx + 12;
+    let stBodyEnd, boundsStart;
+    if (lp.startsWith('Bounds\n', stBodyStart)) {
+        stBodyEnd = stBodyStart;
+        boundsStart = stBodyStart + 7;
+    } else {
+        const boundsHdr = lp.indexOf('\nBounds\n', stBodyStart);
+        if (boundsHdr < 0) return null;
+        stBodyEnd = boundsHdr;
+        boundsStart = boundsHdr + 8;
+    }
+
+    let endPos = lp.length;
+    while (endPos > 0 && lp.charCodeAt(endPos - 1) <= 32) endPos--;
+    const endIdx = lp.lastIndexOf('\nEnd', endPos);
+    if (endIdx < boundsStart - 1 || endIdx + 4 !== endPos) return null;
+
+    const genHdr = lp.indexOf('\nGeneral\n', boundsStart);
+    const hasGeneral = genHdr >= 0 && genHdr < endIdx;
+    const boundsEnd = hasGeneral ? genHdr : endIdx;
+    const genStart = hasGeneral ? genHdr + 9 : -1;
+
+    const seen = includeOrder ? new Uint8Array(variables) : null;
+    const order = includeOrder ? [] : undefined;
+    const recordOrder = (v) => {
+        if (seen && !seen[v]) { seen[v] = 1; order.push(v); }
     };
-    const objective = terms(match[1]);
+
+    const parseTerms = (start, end) => {
+        while (start < end && lp.charCodeAt(start) <= 32) start++;
+        while (end > start && lp.charCodeAt(end - 1) <= 32) end--;
+        if (start >= end || (end - start === 1 && lp.charCodeAt(start) === 48)) return [];
+        const out = [];
+        let byVar = null;
+        let p = start;
+        while (p < end) {
+            while (p < end && lp.charCodeAt(p) <= 32) p++;
+            if (p >= end) break;
+            let sign = 1;
+            const c0 = lp.charCodeAt(p);
+            if (c0 === 43) p++;
+            else if (c0 === 45) { sign = -1; p++; }
+            while (p < end && lp.charCodeAt(p) <= 32) p++;
+            const numStart = p;
+            let hasDigits = false;
+            while (p < end) {
+                const c = lp.charCodeAt(p);
+                if (c >= 48 && c <= 57) { hasDigits = true; p++; }
+                else break;
+            }
+            if (p < end && lp.charCodeAt(p) === 46) {
+                p++;
+                while (p < end) {
+                    const c = lp.charCodeAt(p);
+                    if (c >= 48 && c <= 57) { hasDigits = true; p++; }
+                    else break;
+                }
+            }
+            if (p > numStart && !hasDigits) return null;
+            if (hasDigits && p < end && (lp.charCodeAt(p) === 101 || lp.charCodeAt(p) === 69)) {
+                p++;
+                if (p < end && (lp.charCodeAt(p) === 43 || lp.charCodeAt(p) === 45)) p++;
+                let expDigits = false;
+                while (p < end && lp.charCodeAt(p) >= 48 && lp.charCodeAt(p) <= 57) { expDigits = true; p++; }
+                if (!expDigits) return null;
+            }
+            const value = hasDigits ? sign * Number(lp.slice(numStart, p)) : sign;
+            if (!Number.isFinite(value)) return null;
+            while (p < end && lp.charCodeAt(p) <= 32) p++;
+            if (p >= end || lp.charCodeAt(p) !== 120) return null;
+            p++;
+            if (p >= end || lp.charCodeAt(p) < 48 || lp.charCodeAt(p) > 57) return null;
+            let v = 0;
+            while (p < end) {
+                const d = lp.charCodeAt(p) - 48;
+                if (d < 0 || d > 9) break;
+                v = v * 10 + d;
+                p++;
+            }
+            if (v >= variables) return null;
+            recordOrder(v);
+            if (byVar) {
+                const slot = byVar.get(v);
+                if (slot != null) out[slot][1] += value;
+                else { byVar.set(v, out.length); out.push([v, value]); }
+            } else {
+                let found = -1;
+                for (let i = 0; i < out.length; i++) {
+                    if (out[i][0] === v) { found = i; break; }
+                }
+                if (found >= 0) out[found][1] += value;
+                else {
+                    if (out.length === 16) {
+                        byVar = new Map();
+                        for (let i = 0; i < out.length; i++) byVar.set(out[i][0], i);
+                        byVar.set(v, out.length);
+                    }
+                    out.push([v, value]);
+                }
+            }
+        }
+        return out;
+    };
+
+    const objective = parseTerms(objColon + 1, stIdx);
     if (!objective) return null;
     const costs = Array(variables).fill(0), bounds = Array.from({length:variables}, () => [0, Infinity]);
-    objective.forEach(([i, c]) => costs[i] = c);
+    for (let i = 0; i < objective.length; i++) costs[objective[i][0]] = objective[i][1];
+
     const rows = [];
-    for (const line of match[2].split('\n').filter(line => line.trim())) {
-        const row = line.match(rowPattern);
-        if (!row) return null;
-        const coefficients = terms(row[1]), rhs = Number(row[3]);
-        if (!coefficients || !Number.isFinite(rhs)) return null;
-        rows.push({name:line.slice(0,line.indexOf(':')).trim(),key:row[1].trim().replace(/\s+/g,' '), coefficients,
-            lo:row[2] === '<=' ? -Infinity : rhs, hi:row[2] === '>=' ? Infinity : rhs});
+    for (let pos = stBodyStart; pos < stBodyEnd;) {
+        let nl = lp.indexOf('\n', pos);
+        if (nl < 0 || nl > stBodyEnd) nl = stBodyEnd;
+        let s = pos, e = nl;
+        pos = nl + 1;
+        while (s < e && lp.charCodeAt(s) <= 32) s++;
+        while (e > s && lp.charCodeAt(e - 1) <= 32) e--;
+        if (s >= e) continue;
+        const colon = lp.indexOf(':', s);
+        if (colon < 0 || colon >= e) return null;
+        const eq = lp.indexOf('=', colon + 1);
+        if (eq < 0 || eq >= e) return null;
+        const prevCh = lp.charCodeAt(eq - 1);
+        const isLe = prevCh === 60, isGe = prevCh === 62;
+        const opIdx = (isLe || isGe) ? eq - 1 : eq;
+        const rhs = parseNumSlice(lp, eq + 1, e);
+        if (!Number.isFinite(rhs)) return null;
+        const coefficients = parseTerms(colon + 1, opIdx);
+        if (!coefficients) return null;
+        const name = lp.slice(s, colon).trim();
+        rows.push(includeKeys
+            ? { name, key: lp.slice(colon + 1, opIdx).trim().replace(/\s+/g, ' '), coefficients, lo: isLe ? -Infinity : rhs, hi: isGe ? Infinity : rhs }
+            : { name, coefficients, lo: isLe ? -Infinity : rhs, hi: isGe ? Infinity : rhs });
     }
-    for (const raw of match[3].split('\n').filter(line => line.trim())) {
-        const line = raw.trim(), boxed = line.match(range), unbounded = line.match(lower);
-        const index = boxed ? Number(boxed[2]) : unbounded ? Number(unbounded[1]) : -1;
-        if (index < 0 || index >= variables) return null;
-        bounds[index] = boxed ? [Number(boxed[1]),Number(boxed[3])] : [Number(unbounded[2]),Infinity];
+
+    for (let pos = boundsStart; pos < boundsEnd;) {
+        let nl = lp.indexOf('\n', pos);
+        if (nl < 0 || nl > boundsEnd) nl = boundsEnd;
+        let s = pos, e = nl;
+        pos = nl + 1;
+        while (s < e && lp.charCodeAt(s) <= 32) s++;
+        while (e > s && lp.charCodeAt(e - 1) <= 32) e--;
+        if (s >= e) continue;
+        const le1 = lp.indexOf('<=', s);
+        if (le1 >= 0 && le1 < e) {
+            const le2 = lp.indexOf('<=', le1 + 2);
+            if (le2 < 0 || le2 >= e) return null;
+            const lo = parseNumSlice(lp, s, le1), hi = parseNumSlice(lp, le2 + 2, e);
+            const v = parseVarToken(lp, le1 + 2, le2, variables);
+            if (v < 0 || !Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+            recordOrder(v);
+            bounds[v] = [lo, hi];
+        } else {
+            const ge = lp.indexOf('>=', s);
+            if (ge < 0 || ge >= e) return null;
+            const v = parseVarToken(lp, s, ge, variables);
+            const lo = parseNumSlice(lp, ge + 2, e);
+            if (v < 0 || !Number.isFinite(lo)) return null;
+            recordOrder(v);
+            bounds[v] = [lo, Infinity];
+        }
     }
+
     const integers = Array(variables).fill(0);
-    for (const raw of (match[4] || '').split('\n').filter(line => line.trim())) {
-        const integer = raw.trim().match(/^x(\d+)$/);
-        if (!integer || Number(integer[1]) >= variables) return null;
-        integers[Number(integer[1])] = 1;
+    if (hasGeneral) {
+        for (let pos = genStart; pos < endIdx;) {
+            let nl = lp.indexOf('\n', pos);
+            if (nl < 0 || nl > endIdx) nl = endIdx;
+            let s = pos, e = nl;
+            pos = nl + 1;
+            while (s < e) {
+                while (s < e && lp.charCodeAt(s) <= 32) s++;
+                if (s >= e) break;
+                let tokEnd = s;
+                while (tokEnd < e && lp.charCodeAt(tokEnd) > 32) tokEnd++;
+                const v = parseVarToken(lp, s, tokEnd, variables);
+                if (v < 0) return null;
+                recordOrder(v);
+                integers[v] = 1;
+                s = tokEnd;
+            }
+        }
     }
-    const order = includeOrder ? [...new Set([...lp.matchAll(/\bx(\d+)\b/g)].map(match=>Number(match[1])))] : undefined;
     return {costs,bounds,integers,rows,order};
 }
 

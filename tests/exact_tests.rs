@@ -218,11 +218,13 @@ fn test_crop_variety_grows_available_level_six_resources() {
     let Some(items) = load_items() else { return };
     let mut counts = FacilityCounts::only(&[("Farmland", 4, 6), ("Woodland", 2, 6)]);
     let modules = ModuleLevels { ecological_module: 5, ..Default::default() };
-    let uncovered = solve_crop_variety(&items, &counts, &modules, 4);
-    assert!(!uncovered.units.contains_key("grape"));
-    assert!(!uncovered.units.contains_key("orange_flower"));
+    let neutral = solve_crop_variety(&items, &counts, &modules, 2);
+    assert!(!neutral.units.contains_key("grape"));
+    assert!(!neutral.units.contains_key("orange_flower"));
 
     counts.set("Sunlamp", 1, 1);
+    counts.set("Heat Furnace", 1, 1);
+    counts.set("Cooling Unit", 1, 1);
     let plan = solve_crop_variety(&items, &counts, &modules, 6);
     let planted: std::collections::BTreeSet<_> = plan.units.keys().map(|name| aniimax::models::base_item_name(name)).collect();
     assert_eq!(planted, ["ginseng", "grape", "premium_wheat", "quick_rice", "cocoa", "orange_flower"].into());
@@ -340,16 +342,14 @@ fn exact_keeps_prioritized_byproducts_at_their_maximum() {
     assert!(plan.rate_per_second <= unfloored.rate_per_second + 1e-9);
 }
 
-// A crop grows without its environment building, just slower: chestnut (Warm) grows in 3000s
-// rather than 2400s at 80% speed, which watering brings to 2400s and 1800s, and it still beats
-// every crop that wants no environment.
+// Crops requiring a growing environment cannot be grown without their building.
 #[test]
 fn exact_grows_crops_without_their_environment() {
     let Some(items) = load_items() else { return };
     let counts = FacilityCounts::only(&[("Woodland", 4, 4)]);
     let plan = solve_and_check(&items, &counts, &ModuleLevels::default());
-    assert!((plan.rate_per_second - 4.0 * 653.0 / 2400.0).abs() < 1e-9, "got {}", plan.rate_per_second);
-    assert_eq!(plan.units.get("chestnut__uncovered"), Some(&4));
+    assert_eq!(plan.units.get("chestnut"), None);
+    assert_eq!(plan.units.get("walnut"), None);
 
     // A Heat Furnace covers all four plots, and palm bark (Scorching, 673 a harvest over 1800s
     // once watered) is the best thing to put under it.
@@ -363,11 +363,6 @@ fn exact_grows_crops_without_their_environment() {
     assert!(summary.environment_assignments.is_empty());
     full.environment_assignments.clear();
     assert_eq!(format!("{full:?}"),format!("{summary:?}"),"comparison reports retain every production metric");
-
-    // Adequate crops still need their Sunlamp: walnut is worth more than chestnut but can't grow
-    // without one.
-    assert_eq!(plan.units.get("walnut__uncovered"), None);
-    assert_eq!(plan.units.get("walnut"), None);
 }
 
 fn level_up(cost: &[(&str, f64)], stock: &[(&str, f64)]) -> LevelUp {
@@ -950,7 +945,7 @@ fn load_items_with_wonder_night() -> Option<Vec<ProductionItem>> {
 fn test_crop_variety_keeps_season_crops_and_priority_on_higher_level_plots() {
     let Some(mut items) = load_items_with_wonder_night() else { return };
     items.iter_mut().filter(|item| item.season.is_some()).for_each(|item| item.sell_value = 1.0);
-    let counts = FacilityCounts::only(&[("Farmland", 6, 6), ("Sunlamp", 1, 1)]);
+    let counts = FacilityCounts::only(&[("Farmland", 6, 6), ("Sunlamp", 1, 1), ("Heat Furnace", 1, 1), ("Cooling Unit", 1, 1)]);
     let modules = ModuleLevels::default();
     let solve = |currency, goal| solve_exact(&items, currency, &counts, &modules, goal, None, None).unwrap();
     let coverage = solve("coins", Goal::CropVariety { seasonal_only: false });
@@ -2058,4 +2053,20 @@ fn priced_stage_lp_builds_and_forbids_unimportable_deficit() {
     assert!(prob.lp.contains("Maximize"));
     assert!(prob.lp.contains("General"));
     assert!(prob.variables > 0);
+}
+
+#[test]
+fn mixed_tier_facilities_do_not_prune_base_recipe_when_quick_requires_higher_level() {
+    use aniimax::exact::write_lp;
+    let base = walking_item("wheat", "Farmland", 10.0, "coins");
+    let mut quick = walking_item("quick_wheat", "Farmland", 5.0, "coins");
+    quick.facility_level = 2;
+    let items = [base, quick];
+    let mut counts = FacilityCounts::only(&[("Farmland", 1, 1)]);
+    counts.add_tier("Farmland", 1, 2);
+    let modules = ModuleLevels::default();
+    let lp = write_lp(&items, "coins", &counts, &modules, Goal::Earn { floors: &[] });
+    assert!(lp.variable_keys.iter().any(|k| k == "rate:wheat#0"), "lower-tier base recipe pruned: {:?}", lp.variable_keys);
+    let plan = solve_exact(&items, "coins", &counts, &modules, Goal::Earn { floors: &[] }, None, None).unwrap();
+    assert!((plan.rate_per_second - 0.3).abs() < 1e-9, "expected 0.3/s using both tiers, got {}", plan.rate_per_second);
 }

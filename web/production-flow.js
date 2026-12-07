@@ -630,9 +630,22 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
             if (workers.length > 3) badge.append(text('small', '+' + (workers.length - 3)));
             return badge;
         }
-        function switchRow({site, start, from, to}) {
+        function formatSwitchElapsed(seconds) {
+            const secs = Math.max(0, Number(seconds) || 0);
+            if (secs >= 86400) {
+                const totalHours = Math.max(1, Math.round(secs / 3600));
+                const d = Math.floor(totalHours / 24);
+                const h = totalHours % 24;
+                return h > 0 ? `+${d}d ${h}h` : `+${d}d`;
+            }
+            return elapsed(secs);
+        }
+        function switchRow({site, start, from, to, count = 1, buildingNum = null}) {
             const row = text('div', '', 'flow-switch');
-            const name = site.facility ? translate(site.facility) + ' #' + site.id.split(':').at(-1) : site.id;
+            const slotSuffix = count > 1
+                ? ` ×${count}`
+                : (buildingNum != null ? ` #${buildingNum}` : (site.id?.includes(':') ? ` #${site.id.split(':').at(-1)}` : ''));
+            const name = site.facility ? translate(site.facility) + slotSuffix : site.id;
             row.tabIndex = 0;
             row.dataset.tip = name;
             const recipes = text('span', '', 'flow-switch-recipes');
@@ -643,7 +656,9 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
             appendRecipes(from);
             recipes.append(text('span', '→'));
             appendRecipes(to);
-            row.append(recipes, text('strong', elapsed(start), 'flow-switch-time'));
+            if (count > 1) recipes.append(text('small', `×${count}`, 'flow-switch-count'));
+            else if (buildingNum != null) recipes.append(text('small', `#${buildingNum}`, 'flow-switch-count'));
+            row.append(recipes, text('strong', formatSwitchElapsed(start), 'flow-switch-time'));
             return row;
         }
         const saleLabels = new Map([['flow-sale-only', 'All output sold'], ['flow-sale-partial', 'Part of output sold'], ['flow-carry-out', 'Carried to next stage']]);
@@ -788,7 +803,24 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
         if (period === 'rv' && horizon === null) period = 'day';
         requirements = (plan.level_up_preview ?? plan.level_up)?.requirements || [];
         switchesByItem = new Map();
-        for (const change of recipeTransitions(plan.recipe_schedule)) {
+        const transitions = Array.isArray(carryInfo?.stageSwitches)
+            ? carryInfo.stageSwitches
+                .filter(sw => sw?.fromItem && sw?.toItem)
+                .map(sw => {
+                    const startSec = Number.isFinite(sw.afterMinutes)
+                        ? sw.afterMinutes * 60
+                        : (Number.isFinite(sw.afterHours) ? sw.afterHours * 3600 : 0);
+                    return {
+                        site: { facility: sw.facility, id: `${sw.facility}:${sw.buildingNum || sw.count || 1}` },
+                        start: startSec,
+                        from: [sw.fromItem],
+                        to: [sw.toItem],
+                        count: sw.count || 1,
+                        buildingNum: sw.buildingNum ?? null,
+                    };
+                })
+            : recipeTransitions(plan.recipe_schedule);
+        for (const change of transitions) {
             const changed = [...change.from.filter(id => !change.to.includes(id)), ...change.to.filter(id => !change.from.includes(id))];
             for (const item of new Set(changed.map(id => id.replace(/^quick_/, '')))) {
                 if (!switchesByItem.has(item)) switchesByItem.set(item, []);

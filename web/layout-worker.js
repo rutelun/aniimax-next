@@ -80,9 +80,10 @@ async function buildLayout(event) {
     const storage = { w: 2, h: 2 };
     // A failed grouped layout explicitly falls back to Shortest delivery.
     const accountForWorkers = !grouped && style !== 'delivery';
-    let incompleteRegularSeed, fastRefine = null;
+    let incompleteRegularSeed, triedNetworkOnRegular = false, fastRefine = null;
     if(!accountForWorkers&&storageCount>0&&cells.length) {
         try {
+            const query = new URL(import.meta.url).search;
             const [refineJSON,{fastLayoutSeed,refineFastLayout,polishFastLayout},{layoutKeepsIncome}]=await Promise.all([
                 loadRefinement(),import('./fast-layout.js'),
                 import('./group-layout.js'),
@@ -91,8 +92,9 @@ async function buildLayout(event) {
                 fastRefine = { refineJSON, refineFastLayout, polishFastLayout, layoutKeepsIncome };
                 let seed=fastLayoutSeed({pieces,cells,storageCount,poleLimit});
                 if(!seed.unplaced.length && seed.power.disconnected) {
+                    triedNetworkOnRegular = true;
                     const networked=optimizePowerNetworks(seed,cells,poleLimit);
-                    if(!networked.power.disconnected)seed=networked;
+                    if(!networked.power.disconnected || networked.power.disconnected < seed.power.disconnected)seed=networked;
                 }
                 if(seed.unplaced.length || seed.power.disconnected)incompleteRegularSeed=seed;
                 else {
@@ -153,7 +155,10 @@ async function buildLayout(event) {
         }
     }
     if (!complete(best)) {
-        for (const candidate of incompleteRegularSeed && incompleteRegularSeed !== best ? [best, incompleteRegularSeed] : [best]) {
+        const candidates = [];
+        if (!(triedNetworkOnRegular && best === incompleteRegularSeed)) candidates.push(best);
+        if (incompleteRegularSeed && incompleteRegularSeed !== best && !triedNetworkOnRegular) candidates.push(incompleteRegularSeed);
+        for (const candidate of candidates) {
             const networked = optimizePowerNetworks(candidate, cells, poleLimit);
             if (complete(networked)) { best = networked; break; }
             if (fewerProblems(networked, best)) best = networked;
