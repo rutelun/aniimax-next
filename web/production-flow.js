@@ -805,7 +805,7 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
         switchesByItem = new Map();
         const transitions = Array.isArray(carryInfo?.stageSwitches)
             ? carryInfo.stageSwitches
-                .filter(sw => sw?.fromItem && sw?.toItem)
+                .filter(sw => sw?.fromItem || sw?.toItem)
                 .map(sw => {
                     const startSec = Number.isFinite(sw.afterMinutes)
                         ? sw.afterMinutes * 60
@@ -813,8 +813,8 @@ export function attachProductionFlow(card, { itemName, formatAmount, formatReven
                     return {
                         site: { facility: sw.facility, id: `${sw.facility}:${sw.buildingNum || sw.count || 1}` },
                         start: startSec,
-                        from: [sw.fromItem],
-                        to: [sw.toItem],
+                        from: sw.fromItem ? [sw.fromItem] : [],
+                        to: sw.toItem ? [sw.toItem] : [],
                         count: sw.count || 1,
                         buildingNum: sw.buildingNum ?? null,
                     };

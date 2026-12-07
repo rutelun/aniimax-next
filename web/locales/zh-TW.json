@@ -1336,5 +1336,8 @@
   "30-day plan": "30天規劃",
   "Base RV {rv} income": "基礎 RV {rv} 收益",
   "Start {item}": "開始 {item}",
-  "Stop {item}": "停止 {item}"
+  "Stop {item}": "停止 {item}",
+  "Phase 1": "階段 1",
+  "Phase 2": "階段 2",
+  "Day {from}–{to}": "第 {from}–{to} 天"
 }

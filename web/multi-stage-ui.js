@@ -145,6 +145,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
     let activeCat = 'All';
     let lastResult = null;
     let activeStageIdx = 0;
+    let activePhaseIdx = 0;
     let rateUnit = 'hour';
     let currentRenderBody = null;
     const doneByStage = {};
@@ -157,6 +158,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
     let stagePlan = null;
     let stagePlanDays = null;
     let stageRecipeMeta = {};
+    let stageSwitchRecipeMeta = {};
     let seedsHorizonLabel = '';
     let onGotoLayoutCb = null;
     let onOpenClimateGuideCb = null;
@@ -1104,7 +1106,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 targetSwitched = new Set([...wsInit.switchedSet, ...(wsInit.switchedFacs || [])]);
             }
         }
-        return { entries: targetEntries, maxSlotByFac, switchedSet: targetSwitched };
+        return { entries: targetEntries, maxSlotByFac, switchedSet: targetSwitched, slotsByFac };
     };
 
     const renderActionsCard = () => {
@@ -1165,7 +1167,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             ? lastResult.stages
             : [{ diff: d, plan: st?.plan || stagePlan, switches: hasAuthoritativeSwitches ? stageSwitches : undefined }];
         const slotIdx = (isMultiStageVisible && lastResult?.stages?.length) ? activeStageIdx : 0;
-        const { entries: recipeEntries, maxSlotByFac, switchedSet } = computePersistentStageSlots(stageListForSlots, slotIdx);
+        const { entries: recipeEntries, maxSlotByFac, switchedSet, slotsByFac } = computePersistentStageSlots(stageListForSlots, slotIdx);
 
         const seedByItem = new Map(stageSeeds.map(s => [s.rawName, s]));
         const coveredSeedIds = new Set();
@@ -1367,17 +1369,58 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             return translate('Switch after {h}h').replace('{h}', String(h));
         };
 
+        const microSlotPools = new Map();
+        const resolveMicroSlot = (sw) => {
+            if (!sw.microPhase || (sw.count || 1) > 1) return sw.buildingNum || 0;
+            const fac = sw.facility || '';
+            if (!microSlotPools.has(fac)) {
+                const fm = slotsByFac?.get(fac);
+                const copy = new Map();
+                if (fm) for (const [s, id] of fm.entries()) copy.set(s, id);
+                microSlotPools.set(fac, copy);
+            }
+            const pool = microSlotPools.get(fac);
+            if (sw.fromItem) {
+                const matching = [...pool.entries()]
+                    .filter(([, id]) => id === sw.fromItem)
+                    .map(([s]) => s)
+                    .sort((a, b) => b - a);
+                if (matching.length) {
+                    const chosen = matching[0];
+                    if (sw.toItem) pool.set(chosen, sw.toItem);
+                    else pool.delete(chosen);
+                    return chosen;
+                }
+            }
+            let nextFree = 1;
+            while (pool.has(nextFree)) nextFree++;
+            if (sw.toItem) pool.set(nextFree, sw.toItem);
+            return nextFree;
+        };
+
         stageSwitches.forEach((sw) => {
             const fromName = sw.fromItem ? formatName(sw.fromItem) : null;
             const toName = sw.toItem ? formatName(sw.toItem) : null;
             const countTxt = (sw.count || 1) > 1 ? ` ×${sw.count}` : '';
-            const slotLabel = sw.buildingNum ? `#${sw.buildingNum}` : '';
+            const resolvedSlot = resolveMicroSlot(sw);
+            const slotLabel = resolvedSlot ? `#${resolvedSlot}` : '';
             const swMins = Number.isFinite(sw.afterMinutes) ? sw.afterMinutes : (sw.afterHours || 0) * 60;
-            const swKey = `sw:${sw.recurringDaily ? 'd' : 'f'}:${swMins}:${sw.facility}:${sw.buildingNum || 0}:${sw.fromItem || ''}:${sw.toItem || ''}`;
+            const swKey = `sw:${sw.recurringDaily ? 'd' : 'f'}:${swMins}:${sw.facility}:${resolvedSlot || 0}:${sw.fromItem || ''}:${sw.toItem || ''}`;
             const swGroupId = `sw:${sw.recurringDaily ? 'daily:' : ''}${String(swMins).padStart(6, '0')}`;
             const timeLabel = formatSwitchAfter(sw);
             const targetItem = sw.toItem || sw.fromItem;
-            const swMeta = stageRecipeMeta[`${sw.facility}|${targetItem}`] || stageRecipeMeta[targetItem] || null;
+            const swMetaPool = (sw.microPhase && sw.toItem && stageSwitchRecipeMeta && Object.keys(stageSwitchRecipeMeta).length)
+                ? stageSwitchRecipeMeta
+                : stageRecipeMeta;
+            const modeKey = sw.microPhase && sw.toItem && typeof sw.toElectric === 'boolean'
+                ? `${sw.facility}|${targetItem}|${sw.toElectric ? 'e' : 'w'}`
+                : null;
+            const swMeta = (modeKey && swMetaPool[modeKey])
+                || swMetaPool[`${sw.facility}|${targetItem}`]
+                || swMetaPool[targetItem]
+                || stageRecipeMeta[`${sw.facility}|${targetItem}`]
+                || stageRecipeMeta[targetItem]
+                || null;
             const primaryTitle = fromName && toName
                 ? `${fromName} → ${toName}`
                 : (toName ? translate('Start {item}').replace('{item}', toName) : translate('Stop {item}').replace('{item}', fromName));
@@ -2164,8 +2207,9 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                     b.innerHTML = `<span class="ms-tab-head"><strong>${esc(t)}</strong>${total ? `<span class="ms-tab-checks">${done}/${total} ✓</span>` : ''}</span><span class="ms-tab-metrics"><span class="ms-tab-time">⏱ ${esc(durTxt)}</span><span class="ms-tab-income"><img src="./home-coin.webp" alt="" class="ms-tab-coin">${esc(incTxt)}</span></span>${total ? `<span class="ms-step-bar"><i style="width:${pct}%"></i></span>` : ''}`;
                     b.onclick = () => {
                         activeStageIdx = i;
+                        activePhaseIdx = 0;
                         renderStageBody();
-                        onSelectStage?.(sItem, i);
+                        onSelectStage?.(sItem, i, 0);
                     };
                     return b;
                 };
@@ -2218,10 +2262,13 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 const procGroup = procItems.length
                     ? buildPhaseGroup('is-proc', `${phaseNum++}. ${translate('Spend saved goods')}`, '', procItems)
                     : null;
+                const isHorizonSteady = steadyItems.length === 1 && steadyItems[0]?.sItem?.kind === 'horizon';
                 const steadyGroup = steadyItems.length
                     ? buildPhaseGroup(
                         'is-steady',
-                        `${phaseNum++}. ${hasProcessing ? translate('After stock runs out') : translate('After reaching RV {rv}').replace('{rv}', String(targetRv))}`,
+                        isHorizonSteady
+                            ? `${phaseNum++}. ${translate('30-day plan')}`
+                            : `${phaseNum++}. ${hasProcessing ? translate('After stock runs out') : translate('After reaching RV {rv}').replace('{rv}', String(targetRv))}`,
                         '',
                         steadyItems
                     )
@@ -2252,10 +2299,11 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                         else if (e.key === 'End') nextIdx = tabs.length - 1;
                         e.preventDefault();
                         activeStageIdx = nextIdx;
+                        activePhaseIdx = 0;
                         renderStageBody();
                         tabsEl.querySelectorAll('.p1-tab')[nextIdx]?.focus();
                         const sItem = result.stages[nextIdx];
-                        if (sItem) onSelectStage?.(sItem, nextIdx);
+                        if (sItem) onSelectStage?.(sItem, nextIdx, 0);
                     });
                 }
             }
@@ -2264,8 +2312,39 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
 
             const prodEl = document.getElementById('ms-stage-prod');
             if (prodEl) {
+                const hasPhases = Array.isArray(st.phases) && st.phases.length === 2;
+                const phaseIdx = hasPhases ? Math.min(1, Math.max(0, activePhaseIdx)) : 0;
+                const activePlan = hasPhases ? st.phases[phaseIdx] : st.plan;
                 const [, sub] = stageLabel(st, activeStageIdx);
                 prodEl.innerHTML = `<p class="m3-title">${esc(translate('Stage production'))} · ${esc(sub)}</p>`;
+
+                if (hasPhases) {
+                    const p0Days = st.phaseDays?.[0] ?? (st.days ? st.days * 0.5 : 15);
+                    const totalD = Number.isFinite(st.days) ? st.days : (p0Days + (st.phaseDays?.[1] ?? 0));
+                    const fmtD = (v) => (Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1));
+                    const switcher = document.createElement('div');
+                    switcher.className = 'ms-phase-switcher';
+                    switcher.setAttribute('role', 'group');
+                    const labels = [
+                        { title: translate('Phase 1'), range: translate('Day {from}–{to}').replace('{from}', '0').replace('{to}', fmtD(p0Days)) },
+                        { title: translate('Phase 2'), range: translate('Day {from}–{to}').replace('{from}', fmtD(p0Days)).replace('{to}', fmtD(totalD)) },
+                    ];
+                    labels.forEach((lbl, pIdx) => {
+                        const btn = document.createElement('button');
+                        btn.type = 'button';
+                        btn.className = 'ms-phase-btn';
+                        btn.setAttribute('aria-pressed', String(phaseIdx === pIdx));
+                        btn.innerHTML = `${esc(lbl.title)}<small>${esc(lbl.range)}</small>`;
+                        btn.onclick = () => {
+                            if (activePhaseIdx === pIdx) return;
+                            activePhaseIdx = pIdx;
+                            renderStageBody();
+                            onSelectStage?.(st, activeStageIdx, pIdx);
+                        };
+                        switcher.appendChild(btn);
+                    });
+                    prodEl.appendChild(switcher);
+                }
 
                 // Per-stage income strip (Home Coins + total + active priority rates)
                 const incRow = document.createElement('div');
@@ -2273,7 +2352,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 incRow.style.marginBottom = '0.55rem';
                 const rateMult = rateUnit === 'day' ? 24 : 1;
                 const unitLbl = translate(rateUnit === 'day' ? 'day' : 'hour');
-                const coinsPerHour = (st.plan?.rate_per_second || 0) * 3600;
+                const coinsPerHour = (activePlan?.rate_per_second || 0) * 3600;
                 const coinPill = document.createElement('span');
                 coinPill.className = 'p-pill accent';
                 const coinImg = document.createElement('img');
@@ -2282,10 +2361,11 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 coinImg.style.cssText = 'width:16px;height:16px;object-fit:contain;';
                 coinPill.appendChild(coinImg);
                 let coinTxt = `${formatCompact(coinsPerHour * rateMult)} / ${unitLbl}`;
-                if (st.kind === 'processing' && st.netGain > 0) {
+                const shownDays = hasPhases ? (st.phaseDays?.[phaseIdx] ?? st.days) : st.days;
+                if (st.kind === 'processing' && st.netGain > 0 && !hasPhases) {
                     coinTxt += ` · +${formatCompact(st.netGain)} ${translate('net')}`;
-                } else if (Number.isFinite(st.days) && st.days > 0) {
-                    coinTxt += ` · ${translate('total')} ${formatCompact(coinsPerHour * 24 * st.days)}`;
+                } else if (Number.isFinite(shownDays) && shownDays > 0) {
+                    coinTxt += ` · ${translate('total')} ${formatCompact(coinsPerHour * 24 * shownDays)}`;
                 }
                 coinPill.appendChild(document.createTextNode(coinTxt));
                 incRow.appendChild(coinPill);
@@ -2295,7 +2375,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                     const v = perHour * rateMult;
                     return v < 10 ? v.toFixed(1) : formatCompact(v);
                 };
-                for (const p of st.plan?.priorities || []) {
+                for (const p of activePlan?.priorities || []) {
                     if (!p?.target || seenTargets.has(p.target) || (p.per_second || 0) <= 1e-9) continue;
                     seenTargets.add(p.target);
                     const pill = document.createElement('span');
@@ -2303,19 +2383,19 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                     pill.textContent = `${translate(p.target)}: ${fmtRateU(p.per_second * 3600)} / ${unitLbl}`;
                     incRow.appendChild(pill);
                 }
-                if ((st.plan?.season_points || 0) > 1e-9 && !seenTargets.has('season_points')) {
+                if ((activePlan?.season_points || 0) > 1e-9 && !seenTargets.has('season_points')) {
                     const pill = document.createElement('span');
                     pill.className = 'p-pill';
-                    pill.textContent = `${translate('season_points')}: ${fmtRateU(st.plan.season_points * 3600)} / ${unitLbl}`;
+                    pill.textContent = `${translate('season_points')}: ${fmtRateU(activePlan.season_points * 3600)} / ${unitLbl}`;
                     incRow.appendChild(pill);
                 }
                 prodEl.appendChild(incRow);
 
                 const recRow = document.createElement('div');
                 recRow.className = 'p-chips-row';
-                const prodNames = st.plan?.coin_items?.length
-                    ? [...new Set(st.plan.coin_items.filter(s => s.status === 'producing').map(s => s.item_name))]
-                    : (st.plan?.recipes || []).filter(r => (r.rate_per_second || 0) > 1e-9).map(r => r.name);
+                const prodNames = activePlan?.coin_items?.length
+                    ? [...new Set(activePlan.coin_items.filter(s => s.status === 'producing').map(s => s.item_name))]
+                    : (activePlan?.recipes || []).filter(r => (r.rate_per_second || 0) > 1e-9).map(r => r.name);
                 prodNames.forEach(name => {
                     const pill = document.createElement('span');
                     pill.className = 'p-pill';
@@ -2345,8 +2425,9 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
 
         currentRenderBody = renderStageBody;
         activeStageIdx = 0;
+        activePhaseIdx = 0;
         renderStageBody();
-        if (result.stages.length) onSelectStage?.(result.stages[0], 0);
+        if (result.stages.length) onSelectStage?.(result.stages[0], 0, 0);
     };
 
     const hideMultiStageResult = () => {
@@ -2407,10 +2488,11 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         enhancePriorityList,
         renderMultiStageResult,
         hideMultiStageResult,
-        setStageSeeds: ({ seeds = [], horizonLabel = '', recipeMeta = null, planRecipes = null, plan = null, planDays = null, onGotoLayout = null, onOpenClimateGuide = null, getClimateDiagrams = null } = {}) => {
+        setStageSeeds: ({ seeds = [], horizonLabel = '', recipeMeta = null, switchRecipeMeta = null, planRecipes = null, plan = null, planDays = null, onGotoLayout = null, onOpenClimateGuide = null, getClimateDiagrams = null } = {}) => {
             stageSeeds = seeds;
             seedsHorizonLabel = horizonLabel;
             if (recipeMeta !== null) stageRecipeMeta = recipeMeta;
+            stageSwitchRecipeMeta = switchRecipeMeta || {};
             if (planRecipes !== null) stagePlanRecipes = planRecipes;
             if (plan !== null) stagePlan = plan;
             stagePlanDays = planDays;

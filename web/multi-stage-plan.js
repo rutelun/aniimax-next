@@ -4138,22 +4138,35 @@ function cleanRecipeName(raw) {
         .split('#')[0];
 }
 
-export function augmentLpWith2PhaseControl(prob, itemsByName, { noReplant = true, switchPenalty = 1e-6 } = {}) {
-    const groups = new Map();
+export function augmentLpWith2PhaseControl(prob, itemsByName, { noReplant = true, switchPenalty = 1e-6, lockFacilities = null } = {}) {
+    const unitGroups = new Map();
+    const rateGroups = new Map();
+    const lockSet = lockFacilities instanceof Set
+        ? lockFacilities
+        : (Array.isArray(lockFacilities) && lockFacilities.length ? new Set(lockFacilities) : null);
     const keys = prob?.variable_keys || [];
     for (let v = 0; v < keys.length; v++) {
         const key = keys[v];
         if (!key) continue;
-        const m = /^(s[01]):units:(.+)$/.exec(key);
+        const m = /^(s[01]):(units|rate):(.+)$/.exec(key);
         if (!m) continue;
         const sIdx = m[1] === 's0' ? 0 : 1;
-        const recipeKey = cleanRecipeName(m[2]);
+        const kind = m[2];
+        const rawRest = m[3];
+        const recipeKey = cleanRecipeName(rawRest);
         const obj = itemsByName?.get(recipeKey) ?? (recipeKey.startsWith('quick_') ? itemsByName?.get(recipeKey.slice(6)) : null);
         const fac = obj?.facility ?? 'Unknown';
-        const gk = `${fac}|${recipeKey}`;
-        if (!groups.has(gk)) groups.set(gk, { fac, u0: [], u1: [] });
-        if (sIdx === 0) groups.get(gk).u0.push(v);
-        else groups.get(gk).u1.push(v);
+        if (kind === 'units') {
+            const gk = `${fac}|${recipeKey}`;
+            if (!unitGroups.has(gk)) unitGroups.set(gk, { fac, u0: [], u1: [] });
+            if (sIdx === 0) unitGroups.get(gk).u0.push(v);
+            else unitGroups.get(gk).u1.push(v);
+        } else if (lockSet?.has(fac)) {
+            const gk = `${fac}|${rawRest}`;
+            if (!rateGroups.has(gk)) rateGroups.set(gk, { fac, r0: [], r1: [] });
+            if (sIdx === 0) rateGroups.get(gk).r0.push(v);
+            else rateGroups.get(gk).r1.push(v);
+        }
     }
 
     let nextVar = prob.variables;
@@ -4162,13 +4175,13 @@ export function augmentLpWith2PhaseControl(prob, itemsByName, { noReplant = true
     const newBounds = [];
     let conIdx = 0;
 
-    for (const g of groups.values()) {
+    for (const g of unitGroups.values()) {
         const terms = [];
         for (const v of g.u1) terms.push(`+ 1 x${v}`);
         for (const v of g.u0) terms.push(`- 1 x${v}`);
         if (terms.length === 0) continue;
 
-        if (noReplant && !NO_REPLANT_SWITCHABLE.has(g.fac)) {
+        if ((noReplant && !NO_REPLANT_SWITCHABLE.has(g.fac)) || lockSet?.has(g.fac)) {
             newCons.push(` sw_lock_${conIdx++}: ${terms.join(' ')} = 0`);
         } else {
             const xp = nextVar++;
@@ -4177,6 +4190,14 @@ export function augmentLpWith2PhaseControl(prob, itemsByName, { noReplant = true
             newCons.push(` sw_diff_${conIdx++}: ${terms.join(' ')} - 1 x${xp} + 1 x${xm} = 0`);
             if (switchPenalty > 0) objTerms.push(`- ${switchPenalty} x${xp} - ${switchPenalty} x${xm}`);
         }
+    }
+
+    for (const g of rateGroups.values()) {
+        const terms = [];
+        for (const v of g.r1) terms.push(`+ 1 x${v}`);
+        for (const v of g.r0) terms.push(`- 1 x${v}`);
+        if (terms.length === 0) continue;
+        newCons.push(` sw_rlock_${conIdx++}: ${terms.join(' ')} = 0`);
     }
 
     let lp = prob.lp;
@@ -4196,25 +4217,31 @@ export function augmentLpWith2PhaseControl(prob, itemsByName, { noReplant = true
     return lp;
 }
 
-export function computePhaseTransitionSwitches(phase0Plan, phase1Plan, afterDays, { existingWorkshopSwitches = [] } = {}) {
+export function computePhaseTransitionSwitches(phase0Plan, phase1Plan, afterDays, { existingWorkshopSwitches = [], excludeFacilities = null } = {}) {
+    const excludeSet = excludeFacilities instanceof Set
+        ? excludeFacilities
+        : (Array.isArray(excludeFacilities) && excludeFacilities.length ? new Set(excludeFacilities) : null);
     const mapFor = (pl) => {
         const m = new Map();
+        const elecByKey = new Map();
         for (const row of pl?.coin_items || []) {
             if (row.status !== 'producing' || !row.item_name || !row.facility) continue;
             const u = Math.round(row.facility_count ?? row.units ?? 0);
             if (u <= 0) continue;
             const k = `${row.facility}\0${row.item_name}`;
             m.set(k, (m.get(k) || 0) + u);
+            if (row.electric_level != null) elecByKey.set(k, true);
         }
-        return m;
+        return { counts: m, elecByKey };
     };
-    const m0 = mapFor(phase0Plan);
-    const m1 = mapFor(phase1Plan);
+    const { counts: m0 } = mapFor(phase0Plan);
+    const { counts: m1, elecByKey: elec1 } = mapFor(phase1Plan);
     const allFacs = new Set([...m0.keys(), ...m1.keys()].map(k => k.split('\0')[0]));
     const afterHours = Math.max(1, Math.round((afterDays || 0) * 24));
     const switches = [];
 
     for (const facility of [...allFacs].sort()) {
+        if (excludeSet?.has(facility)) continue;
         const items = new Set([...m0.keys(), ...m1.keys()].filter(k => k.startsWith(facility + '\0')).map(k => k.split('\0')[1]));
         let unchangedTotal = 0;
         const decreases = [];
@@ -4230,6 +4257,7 @@ export function computePhaseTransitionSwitches(phase0Plan, phase1Plan, afterDays
         let i = 0, j = 0;
         while (i < decreases.length && j < increases.length) {
             const take = Math.min(decreases[i].rem, increases[j].rem);
+            const toItem = increases[j].item;
             switches.push({
                 afterDays,
                 afterHours,
@@ -4237,7 +4265,9 @@ export function computePhaseTransitionSwitches(phase0Plan, phase1Plan, afterDays
                 buildingNum: take === 1 ? nextSlot++ : 0,
                 count: take,
                 fromItem: decreases[i].item,
-                toItem: increases[j].item,
+                toItem,
+                toElectric: !!elec1.get(`${facility}\0${toItem}`),
+                microPhase: true,
                 recurringDaily: false,
             });
             if (take > 1) nextSlot += take;
@@ -4256,6 +4286,7 @@ export function computePhaseTransitionSwitches(phase0Plan, phase1Plan, afterDays
                 count: take,
                 fromItem: decreases[i].item,
                 toItem: null,
+                microPhase: true,
                 recurringDaily: false,
             });
             if (take > 1) nextSlot += take;
@@ -4263,6 +4294,7 @@ export function computePhaseTransitionSwitches(phase0Plan, phase1Plan, afterDays
         }
         while (j < increases.length) {
             const take = increases[j].rem;
+            const toItem = increases[j].item;
             switches.push({
                 afterDays,
                 afterHours,
@@ -4270,7 +4302,9 @@ export function computePhaseTransitionSwitches(phase0Plan, phase1Plan, afterDays
                 buildingNum: take === 1 ? nextSlot++ : 0,
                 count: take,
                 fromItem: null,
-                toItem: increases[j].item,
+                toItem,
+                toElectric: !!elec1.get(`${facility}\0${toItem}`),
+                microPhase: true,
                 recurringDaily: false,
             });
             if (take > 1) nextSlot += take;
@@ -4284,57 +4318,98 @@ export function computePhaseTransitionSwitches(phase0Plan, phase1Plan, afterDays
     return switches.sort((a, b) => a.afterHours - b.afterHours || a.facility.localeCompare(b.facility) || (a.buildingNum || 0) - (b.buildingNum || 0));
 }
 
-function pruneFromProbe(probeProb, probeSol, stagesLen, itemsByName, baselinePlans, extraCount = 15) {
-    const prunedLists = [];
-    for (let idx = 0; idx < stagesLen; idx++) {
-        const selected = new Set();
-        const queue = [];
-        const addRecipe = (rawName) => {
-            const name = rawName ? cleanRecipeName(rawName) : '';
-            if (!name || selected.has(name)) return;
-            selected.add(name);
-            queue.push(name);
-        };
-        const bp = baselinePlans[Math.min(idx, baselinePlans.length - 1)];
-        for (const row of bp?.coin_items || []) {
-            if (!row.status || row.status === 'producing') addRecipe(row.item_name);
-        }
-        for (const row of bp?.income_streams || []) addRecipe(row.name);
-        if (idx > 0) {
-            for (const [name, vIdx] of probeProb.inventory_vars?.[idx - 1] || []) {
-                if ((probeSol.Columns?.['x' + vIdx]?.Primal ?? 0) > 1e-6) addRecipe(name);
+function pruneFromSingleStageProbe(probeProb, probeSol, itemsByName, baselinePlan, {
+    extraCount = 16,
+    isRoster = false,
+    ownedCount = Infinity,
+    maxWorkersPerRecipe = 2,
+    extraSeedItems = [],
+} = {}) {
+    const colPrimal = (v) => probeSol?.colPrimal ? (probeSol.colPrimal[v] ?? 0) : (probeSol?.Columns?.['x' + v]?.Primal ?? 0);
+    const colDual = (v) => probeSol?.colDual ? (probeSol.colDual[v] ?? -1e9) : (probeSol?.Columns?.['x' + v]?.Dual ?? -1e9);
+
+    const selected = new Set();
+    const queue = [];
+    const addRecipe = (rawName) => {
+        const name = rawName ? cleanRecipeName(rawName) : '';
+        if (!name || selected.has(name)) return;
+        selected.add(name);
+        queue.push(name);
+        if (name.startsWith('quick_')) {
+            const base = name.slice(6);
+            if (base && !selected.has(base)) {
+                selected.add(base);
+                queue.push(base);
             }
         }
-        for (const [name, vIdx] of probeProb.inventory_vars?.[idx] || []) {
-            if ((probeSol.Columns?.['x' + vIdx]?.Primal ?? 0) > 1e-6) addRecipe(name);
-        }
-        const candidates = [];
-        for (const [name, vIdx] of probeProb.stage_recipe_vars?.[idx] || []) {
-            const col = probeSol.Columns?.['x' + vIdx];
-            const primal = col?.Primal ?? 0;
-            const dual = col?.Dual ?? -1e9;
-            if (primal > 1e-9) addRecipe(name);
-            else candidates.push([name, dual]);
-        }
-        candidates.sort((a, b) => b[1] - a[1]);
-        const seenBases = new Set();
-        for (let i = 0; i < candidates.length && seenBases.size < extraCount; i++) {
-            const base = cleanRecipeName(candidates[i][0]);
-            if (seenBases.has(base)) continue;
-            seenBases.add(base);
-            addRecipe(base);
-        }
-        while (queue.length > 0) {
-            const cur = queue.shift();
-            const obj = itemsByName.get(cur);
-            if (!obj?.raw_materials) continue;
-            for (const mat of obj.raw_materials) {
-                if (itemsByName.has(mat)) addRecipe(mat);
-            }
-        }
-        prunedLists.push([...selected]);
+    };
+    for (const s of extraSeedItems || []) addRecipe(s);
+    for (const row of baselinePlan?.coin_items || []) {
+        if (!row.status || row.status === 'producing') addRecipe(row.item_name);
     }
-    return prunedLists;
+    for (const row of baselinePlan?.income_streams || []) addRecipe(row.name || row.item_name);
+    for (const [name, vIdx] of probeProb.inventory_vars?.[0] || []) {
+        if (colPrimal(vIdx) > 1e-6) addRecipe(name);
+    }
+    const rVars = probeProb.stage_recipe_vars?.[0] || [];
+    const candidates = [];
+    for (const [name, vIdx] of rVars) {
+        const primal = colPrimal(vIdx);
+        const dual = colDual(vIdx);
+        if (primal > 1e-9) addRecipe(name);
+        else if (isRoster || !name.includes('__uncovered')) candidates.push([name, dual]);
+    }
+    candidates.sort((a, b) => b[1] - a[1]);
+    const seenBases = new Set();
+    for (let i = 0; i < candidates.length && seenBases.size < extraCount; i++) {
+        const base = cleanRecipeName(candidates[i][0]);
+        if (seenBases.has(base)) continue;
+        seenBases.add(base);
+        addRecipe(base);
+    }
+    while (queue.length > 0 && itemsByName) {
+        const cur = queue.shift();
+        const obj = itemsByName.get(cur);
+        if (!obj?.raw_materials) continue;
+        const mats = Array.isArray(obj.raw_materials) ? obj.raw_materials : Object.keys(obj.raw_materials);
+        for (const mat of mats) {
+            if (itemsByName.has(mat)) addRecipe(mat);
+        }
+    }
+
+    let variants = null;
+    if (isRoster) {
+        const selectedVariants = new Set();
+        for (const rt of baselinePlan?.roster_routes || []) {
+            if (rt?.item && rt.member != null) selectedVariants.add(`${rt.item}__by${rt.member}`);
+        }
+        const byBase = new Map();
+        for (const [name, vIdx] of rVars) {
+            const base = cleanRecipeName(name);
+            if (!selected.has(base)) continue;
+            const primal = colPrimal(vIdx);
+            const dual = colDual(vIdx);
+            const mMatch = name.match(/__by(\d+)$/);
+            const isReserve = Boolean(mMatch && Number(mMatch[1]) >= ownedCount);
+            if (primal > 1e-9 || isReserve) {
+                selectedVariants.add(name);
+            } else {
+                if (!byBase.has(base)) byBase.set(base, []);
+                byBase.get(base).push([name, dual]);
+            }
+        }
+        for (const base of selected) {
+            const list = byBase.get(base);
+            if (!list?.length) continue;
+            list.sort((a, b) => b[1] - a[1]);
+            for (let i = 0; i < Math.min(maxWorkersPerRecipe, list.length); i++) {
+                selectedVariants.add(list[i][0]);
+            }
+        }
+        if (selectedVariants.size > 0) variants = [...selectedVariants];
+    }
+
+    return { recipes: [...selected], variants };
 }
 
 function mergeItemCosts(rvCost, carryOut, relax = 1 - 1e-5) {
@@ -4348,15 +4423,6 @@ function mergeItemCosts(rvCost, carryOut, relax = 1 - 1e-5) {
     return [...map.entries()];
 }
 
-function extractColValues(res, numVars) {
-    const values = new Float64Array(numVars);
-    if (!res?.Columns) return values;
-    for (let i = 0; i < numVars; i++) {
-        values[i] = res.Columns['x' + i]?.Primal ?? 0;
-    }
-    return Array.from(values);
-}
-
 async function refineStageWithMicromanagement({
     pkg,
     highs,
@@ -4368,6 +4434,11 @@ async function refineStageWithMicromanagement({
     allBaseNames,
     noReplant = true,
     alwaysRunning = true,
+    lockFacilities = null,
+    isRoster = false,
+    ownedCount = Infinity,
+    canTrustBasePlan = false,
+    solveJointMip = null,
 }) {
     const D = stageSpec.duration_days;
     if (!Number.isFinite(D) || D <= 0.2 || typeof pkg?.exact_multi_stage_problem !== 'function') {
@@ -4381,12 +4452,79 @@ async function refineStageWithMicromanagement({
         level_up: null,
         level_up_preview: null,
     };
+    const lockSet = lockFacilities instanceof Set
+        ? lockFacilities
+        : (Array.isArray(lockFacilities) && lockFacilities.length ? new Set(lockFacilities) : null);
 
-    // 1. Exact 1-stage baseline net coins under the same mergedCost & initStock
-    const solveBase1 = () => {
+    const runMip = async (prob, augLp, opts) => {
+        const targetProb = { lp: augLp, variables: prob.variables, tiebreak: prob.tiebreak || [] };
+        if (solveJointMip) {
+            const pRes = await solveJointMip(targetProb, opts, undefined);
+            if (pRes) return pRes;
+        }
+        return solveLp(highs, targetProb, opts);
+    };
+
+    // 1. Single-stage fast LP ceiling probe (continuous LP is split-invariant, so 1 solve suffices!)
+    const lpProbePayload = JSON.stringify({
+        stages: [{
+            ...stageSpec,
+            rv_cost: mergedCost,
+            input: { ...cleanStageInput, always_running: false, always_running_recipes: [] },
+        }],
+        initial_stock: initStock,
+        relax_work_posts: isRoster,
+    });
+    const useCsr = typeof pkg?.exact_multi_stage_problem_csr === 'function';
+    const lpProbeProb = useCsr
+        ? decodeCsrProblem(pkg.exact_multi_stage_problem_csr(lpProbePayload))
+        : JSON.parse(pkg.exact_multi_stage_problem(lpProbePayload));
+    const lpTarget = lpProbeProb?.csrLp || lpProbeProb?.lp;
+    if (!lpTarget) return { improved: false, deltaCoins: 0 };
+    const lpProbeSol = solveLpRelax(highs, lpTarget, {
+        mode: 'full',
+        numVars: lpProbeProb.variables || 0,
+        options: { simplex_strategy: 1 },
+    });
+    if (lpProbeSol?.Status !== 'Optimal' || !Number.isFinite(lpProbeSol.ObjectiveValue)) {
+        return { improved: false, deltaCoins: 0 };
+    }
+    const lpCoins = lpProbeSol.ObjectiveValue * 86400;
+
+    // Fast baseline estimate from existing stage plan; avoid redundant 3x MILP solveBase1 when exact
+    const basePlanCoins = (basePlan?.rate_per_second || 0) * 86400 * D;
+    if (canTrustBasePlan && basePlanCoins > 0 && lpCoins <= basePlanCoins * 1.003) {
+        return { improved: false, deltaCoins: 0 };
+    }
+
+    // Prune recipe & variant set from the single LP probe
+    const extraSeeds = [
+        ...mergedCost.map(([n]) => n),
+        ...initStock.map(([n]) => n),
+        ...(stageSpec.floors || []).map(([n]) => n),
+    ];
+    const { recipes: keepRecipes, variants: keepVariants } = pruneFromSingleStageProbe(
+        lpProbeProb,
+        lpProbeSol,
+        itemsByName,
+        basePlan,
+        { extraCount: isRoster ? 12 : 18, isRoster, ownedCount, maxWorkersPerRecipe: 2, extraSeedItems: extraSeeds },
+    );
+    const pruneOpts = {
+        include_recipes: keepRecipes,
+        ...(keepVariants?.length ? { include_variants: keepVariants } : {}),
+    };
+
+    // Determine exact 1-stage baseline net coins (skip MILP when basePlan already equals exact 1-stage baseline)
+    let baseNet = basePlanCoins;
+    if (!canTrustBasePlan || !(basePlanCoins > 0)) {
         let checked = [];
-        let last = null;
-        const iters = alwaysRunning ? 3 : 1;
+        for (const row of basePlan?.coin_items || []) {
+            if (row.status === 'producing' && row.item_name) checked.push(row.item_name);
+        }
+        checked = [...new Set(checked)];
+        let base1Dec = null;
+        const iters = alwaysRunning ? 2 : 1;
         for (let it = 0; it < iters; it++) {
             const p1 = JSON.stringify({
                 stages: [{
@@ -4396,22 +4534,24 @@ async function refineStageWithMicromanagement({
                         ...cleanStageInput,
                         always_running: alwaysRunning,
                         always_running_recipes: alwaysRunning ? checked : [],
+                        restrict_to_checked_recipes: false,
+                        ...pruneOpts,
                     },
                 }],
                 initial_stock: initStock,
                 relax_work_posts: false,
             });
             const prob = JSON.parse(pkg.exact_multi_stage_problem(p1));
-            if (!prob?.lp) return null;
-            const res = highs.solve(prob.lp, { mip_rel_gap: 0.001 });
-            if (!res?.Columns || !['Optimal', 'Objective target reached', 'Solution limit reached'].includes(res.Status)) return null;
+            if (!prob?.lp) break;
+            const sol = solveLp(highs, prob, { mip_rel_gap: 0.001, mip_max_nodes: 256, mipIterations: 80000 });
+            if (!sol) break;
             const dec = JSON.parse(pkg.exact_multi_stage_plans(p1, JSON.stringify({
-                values: extractColValues(res, prob.variables),
-                proven: res.Status === 'Optimal',
-                bound: res.ObjectiveValue ?? 0,
+                values: sol.values,
+                proven: sol.proven,
+                bound: Number.isFinite(sol.upper) ? sol.upper : sol.objective,
             })));
-            if (!dec?.success) return null;
-            last = dec;
+            if (!dec?.success) break;
+            base1Dec = dec;
             if (!alwaysRunning) break;
             const next = new Set(checked);
             let added = false;
@@ -4424,107 +4564,168 @@ async function refineStageWithMicromanagement({
             if (!added) break;
             checked = [...next];
         }
-        return last;
-    };
-
-    const base1Dec = solveBase1();
-    if (!base1Dec) return { improved: false, deltaCoins: 0 };
-    const baseNet = base1Dec.objective_coins;
-
-    // 2. Fast 3-point LP probe to pick best split ratio
-    const splits = [
-        { tag: '33/67', f0: 1 / 3, f1: 2 / 3 },
-        { tag: '50/50', f0: 0.5, f1: 0.5 },
-        { tag: '67/33', f0: 2 / 3, f1: 1 / 3 },
-    ];
-    let bestSplit = null;
-    for (const sp of splits) {
-        const s2 = [
-            { ...stageSpec, duration_days: D * sp.f0, rv_cost: [], rv_and_upgrade_coins: 0, input: { ...cleanStageInput, always_running: false, always_running_recipes: [] } },
-            { ...stageSpec, duration_days: D * sp.f1, rv_cost: mergedCost, rv_and_upgrade_coins: stageSpec.rv_and_upgrade_coins || 0, input: { ...cleanStageInput, always_running: false, always_running_recipes: [] } },
-        ];
-        const prob = JSON.parse(pkg.exact_multi_stage_problem(JSON.stringify({ stages: s2, initial_stock: initStock, relax_work_posts: false })));
-        if (!prob?.lp) continue;
-        const augLp = augmentLpWith2PhaseControl(prob, itemsByName, { noReplant, switchPenalty: 1e-6 });
-        const res = highs.solve(augLp.split('\nGeneral\n')[0] + '\nEnd\n');
-        if (res?.Status === 'Optimal' && Number.isFinite(res.ObjectiveValue)) {
-            const lpNet = res.ObjectiveValue * 86400;
-            if (!bestSplit || lpNet > bestSplit.lpNet) {
-                bestSplit = { ...sp, lpNet, prob, res };
-            }
+        if (base1Dec?.success && Number.isFinite(base1Dec.objective_coins)) {
+            baseNet = Math.max(basePlanCoins, base1Dec.objective_coins);
         }
     }
-    if (!bestSplit || bestSplit.lpNet <= baseNet * 1.003) {
+
+    if (!(baseNet > 0) || lpCoins <= baseNet * 1.003) {
         return { improved: false, deltaCoins: 0 };
     }
 
-    // 3. Pruned 2-phase MILP (with lazy always_running on Phase 0 when enabled)
-    const prunedLists = pruneFromProbe(bestSplit.prob, bestSplit.res, 2, itemsByName, [basePlan, basePlan], 15);
-    const keep0 = new Set(prunedLists[0]);
-    const extraExclude0 = allBaseNames.filter(n => !keep0.has(n));
-    let checkedP0 = [];
-    let bestDecoded = null;
-    const iters = alwaysRunning ? 3 : 1;
+    // 2. Evaluate real 2-phase MILP across principled split candidates (in parallel when worker pool is available).
+    // Empty initial stock cannot burst-drain at t=0, so late splits (67/33, 80/20) dominate;
+    // non-empty initial stock can also benefit from early drain (33/67).
+    const splits = initStock.length > 0
+        ? [
+            { tag: '33/67', f0: 1 / 3, f1: 2 / 3 },
+            { tag: '67/33', f0: 2 / 3, f1: 1 / 3 },
+            { tag: '80/20', f0: 0.8, f1: 0.2 },
+        ]
+        : [
+            { tag: '67/33', f0: 2 / 3, f1: 1 / 3 },
+            { tag: '80/20', f0: 0.8, f1: 0.2 },
+        ];
+    // Adaptive mild switch penalty (~0.02% of stage coins per unit switched) eliminates zero-value noise switches
+    // and accelerates branch-and-bound while preserving >=98% of switching profit.
+    const switchPenalty = Math.max(0.05, (baseNet / 86400) * 0.0002);
+    const screenOpts = {
+        mip_rel_gap: isRoster ? 0.005 : 0.002,
+        mip_max_nodes: isRoster ? 256 : 512,
+        mip_heuristic_effort: 0.25,
+        mipIterations: 120000,
+    };
 
-    for (let it = 0; it < iters; it++) {
+    const solveSplitCandidate = async (sp) => {
         const mipStages = [
             {
                 ...stageSpec,
-                duration_days: D * bestSplit.f0,
+                duration_days: D * sp.f0,
                 rv_cost: [],
                 rv_and_upgrade_coins: 0,
-                input: alwaysRunning
-                    ? {
-                        ...cleanStageInput,
-                        always_running: true,
-                        always_running_recipes: checkedP0,
-                        restrict_to_checked_recipes: false,
-                        exclude: [...new Set([...(cleanStageInput.exclude || []), ...extraExclude0])],
-                    }
-                    : {
-                        ...cleanStageInput,
-                        always_running: false,
-                        always_running_recipes: prunedLists[0],
-                        restrict_to_checked_recipes: true,
-                    },
+                input: {
+                    ...cleanStageInput,
+                    always_running: false,
+                    always_running_recipes: [],
+                    restrict_to_checked_recipes: false,
+                    ...pruneOpts,
+                },
             },
             {
                 ...stageSpec,
-                duration_days: D * bestSplit.f1,
+                duration_days: D * sp.f1,
                 rv_cost: mergedCost,
                 rv_and_upgrade_coins: stageSpec.rv_and_upgrade_coins || 0,
                 input: {
                     ...cleanStageInput,
                     always_running: false,
-                    always_running_recipes: prunedLists[1],
-                    restrict_to_checked_recipes: true,
+                    always_running_recipes: [],
+                    restrict_to_checked_recipes: false,
+                    ...pruneOpts,
                 },
             },
         ];
         const mipPayload = JSON.stringify({ stages: mipStages, initial_stock: initStock, relax_work_posts: false });
         const mipProb = JSON.parse(pkg.exact_multi_stage_problem(mipPayload));
-        if (!mipProb?.lp) break;
-        const augMipLp = augmentLpWith2PhaseControl(mipProb, itemsByName, { noReplant, switchPenalty: 1e-6 });
-        const mipRes = highs.solve(augMipLp, { mip_rel_gap: 0.001 });
-        if (!mipRes?.Columns || !['Optimal', 'Objective target reached', 'Solution limit reached'].includes(mipRes.Status)) break;
+        if (!mipProb?.lp) return null;
+        const augMipLp = augmentLpWith2PhaseControl(mipProb, itemsByName, { noReplant, switchPenalty, lockFacilities: lockSet });
+        const mipSol = await runMip(mipProb, augMipLp, screenOpts);
+        if (!mipSol) return null;
         const dec = JSON.parse(pkg.exact_multi_stage_plans(mipPayload, JSON.stringify({
-            values: extractColValues(mipRes, mipProb.variables),
-            proven: mipRes.Status === 'Optimal',
-            bound: mipRes.ObjectiveValue ?? 0,
+            values: mipSol.values,
+            proven: mipSol.proven,
+            bound: Number.isFinite(mipSol.upper) ? mipSol.upper : mipSol.objective,
         })));
-        if (!dec?.success) break;
-        bestDecoded = dec;
-        if (!alwaysRunning) break;
-        const next = new Set(checkedP0);
-        let added = false;
-        for (const row of dec.stages?.[0]?.coin_items || []) {
-            if (row.status === 'producing' && !next.has(row.item_name)) {
-                next.add(row.item_name);
-                added = true;
-            }
+        if (!dec?.success || dec.stages?.length < 2) return null;
+        return { sp, dec, delta: dec.objective_coins - baseNet };
+    };
+
+    const splitResults = solveJointMip
+        ? await Promise.all(splits.map(solveSplitCandidate))
+        : await (async () => {
+            const out = [];
+            for (const sp of splits) out.push(await solveSplitCandidate(sp));
+            return out;
+        })();
+
+    let winner = null;
+    for (const r of splitResults) {
+        if (r && r.delta > Math.max(1, baseNet) * 0.001 && (!winner || r.delta > winner.delta)) {
+            winner = r;
         }
-        if (!added) break;
-        checkedP0 = [...next];
+    }
+    if (!winner) {
+        return { improved: false, deltaCoins: 0 };
+    }
+
+    // 3. Enforce exact always_running on Phase 0 of the winning split (seeded with winner's active Phase-0 recipes -> usually 1 iter!)
+    let bestDecoded = winner.dec;
+    const bestSplit = winner.sp;
+    if (alwaysRunning) {
+        const seedP0 = new Set();
+        for (const row of winner.dec.stages[0]?.coin_items || []) {
+            if (row.status === 'producing' && row.item_name) seedP0.add(row.item_name);
+        }
+        let checkedP0 = [...seedP0];
+        bestDecoded = null;
+        for (let it = 0; it < 2; it++) {
+            const mipStages = [
+                {
+                    ...stageSpec,
+                    duration_days: D * bestSplit.f0,
+                    rv_cost: [],
+                    rv_and_upgrade_coins: 0,
+                    input: {
+                        ...cleanStageInput,
+                        always_running: true,
+                        always_running_recipes: checkedP0,
+                        restrict_to_checked_recipes: false,
+                        ...pruneOpts,
+                    },
+                },
+                {
+                    ...stageSpec,
+                    duration_days: D * bestSplit.f1,
+                    rv_cost: mergedCost,
+                    rv_and_upgrade_coins: stageSpec.rv_and_upgrade_coins || 0,
+                    input: {
+                        ...cleanStageInput,
+                        always_running: false,
+                        always_running_recipes: [],
+                        restrict_to_checked_recipes: false,
+                        ...pruneOpts,
+                    },
+                },
+            ];
+            const mipPayload = JSON.stringify({ stages: mipStages, initial_stock: initStock, relax_work_posts: false });
+            const mipProb = JSON.parse(pkg.exact_multi_stage_problem(mipPayload));
+            if (!mipProb?.lp) break;
+            const augMipLp = augmentLpWith2PhaseControl(mipProb, itemsByName, { noReplant, switchPenalty, lockFacilities: lockSet });
+            const mipSol = await runMip(mipProb, augMipLp, {
+                mip_rel_gap: isRoster ? 0.004 : 0.001,
+                mip_max_nodes: isRoster ? 256 : 512,
+                mip_heuristic_effort: 0.25,
+                mipIterations: 150000,
+            });
+            if (!mipSol) break;
+            const dec = JSON.parse(pkg.exact_multi_stage_plans(mipPayload, JSON.stringify({
+                values: mipSol.values,
+                proven: mipSol.proven,
+                bound: Number.isFinite(mipSol.upper) ? mipSol.upper : mipSol.objective,
+            })));
+            if (!dec?.success) break;
+            bestDecoded = dec;
+            const next = new Set(checkedP0);
+            let added = false;
+            for (const row of dec.stages?.[0]?.coin_items || []) {
+                if (row.status === 'producing' && !next.has(row.item_name)) {
+                    next.add(row.item_name);
+                    added = true;
+                }
+            }
+            if (!added) break;
+            checkedP0 = [...next];
+        }
     }
 
     if (!bestDecoded?.success || bestDecoded.stages?.length < 2) {
@@ -4537,7 +4738,7 @@ async function refineStageWithMicromanagement({
     const afterDays = D * bestSplit.f0;
     const phase0Plan = bestDecoded.stages[0];
     const phase1Plan = bestDecoded.stages[1];
-    const switches = computePhaseTransitionSwitches(phase0Plan, phase1Plan, afterDays);
+    const switches = computePhaseTransitionSwitches(phase0Plan, phase1Plan, afterDays, { excludeFacilities: lockSet });
     if (!switches.length) {
         return { improved: false, deltaCoins: 0 };
     }
@@ -4675,6 +4876,10 @@ export async function planMultiStage({
     };
 
     const allBaseNames = Array.from(new Set(Array.from(itemsByName.keys()).map(k => k.split('#')[0])));
+    const isRosterPlan = cleanBase.aniimo === 'roster' || Boolean(cleanBase.roster);
+    const ownedRosterCount = cleanBase.roster?.members?.length ?? Infinity;
+    const coinsIdx = priorities.indexOf('coins');
+    const beforeCoins = new Set((coinsIdx >= 0 ? priorities.slice(0, coinsIdx) : priorities).filter(p => p && p !== 'level_up' && p !== 'coins'));
 
     if (isFiniteHorizonOnly) {
         const D = Number.isFinite(horizonDays) && horizonDays > 0 ? horizonDays : 30;
@@ -4692,6 +4897,11 @@ export async function planMultiStage({
         }
         doneSteps++;
         report('micro', `Micromanagement RV ${fromRv} (${D}d)`);
+        const horizonFloors = (basePlan.priorities || [])
+            .filter(p => p.target && p.target !== 'level_up' && p.target !== 'coins' && (p.per_second || 0) > 1e-9
+                && beforeCoins.has(p.target))
+            .map(p => [p.target, p.per_second * 0.999]);
+        const initStockPairs = Object.entries(stock || {}).filter(([k, q]) => k !== 'coins' && q > 1e-5);
         const baseCoinsPerDay = (basePlan.rate_per_second || 0) * 86400;
         const microBaseCoins = baseCoinsPerDay * D;
         const refined = await refineStageWithMicromanagement({
@@ -4699,7 +4909,7 @@ export async function planMultiStage({
             highs,
             stageSpec: {
                 input: { ...baseHorizonInput, priorities: ['coins'] },
-                floors: [],
+                floors: horizonFloors,
                 duration_days: D,
                 rv_cost: [],
                 rv_and_upgrade_coins: 0,
@@ -4711,17 +4921,30 @@ export async function planMultiStage({
             allBaseNames,
             noReplant: !micromanagementIncludeFields,
             alwaysRunning: !!cleanBase.always_running,
+            isRoster: isRosterPlan,
+            ownedCount: ownedRosterCount,
+            canTrustBasePlan: initStockPairs.length === 0,
+            solveJointMip,
         });
         doneSteps++;
+        const expandedBasePlan = expandPlan(basePlan);
+        const expandedPhase0 = refined.improved ? expandPlan(refined.phase0Plan) : null;
+        const expandedPhase1 = refined.improved ? expandPlan(refined.phase1Plan) : null;
         const microNetGain = refined.improved ? refined.deltaCoins : 0;
         const stageSwitches = refined.improved
-            ? computePhaseTransitionSwitches(refined.phase0Plan, refined.phase1Plan, refined.afterDays, {
-                existingWorkshopSwitches: computeStageSwitches(basePlan, D),
+            ? computePhaseTransitionSwitches(expandedPhase0, expandedPhase1, refined.afterDays, {
+                existingWorkshopSwitches: computeStageSwitches(expandedBasePlan, D, null, itemsByName, baseInput.facilities),
             })
-            : computeStageSwitches(basePlan, D);
+            : computeStageSwitches(expandedBasePlan, D, null, itemsByName, baseInput.facilities);
         const stagePlan = refined.improved
-            ? { ...refined.phase0Plan, rate_per_second: refined.avgRatePerSec }
-            : basePlan;
+            ? { ...expandedPhase0, rate_per_second: refined.avgRatePerSec }
+            : expandedBasePlan;
+        const stageDiff = computeStageDiff(null, stagePlan, [], recipeLevelByName, baseInput.roster?.members || null, baseInput.facilities);
+        stageDiff.switches = stageSwitches;
+        const byFacility = {};
+        for (const sw of stageSwitches) {
+            byFacility[sw.facility] = (byFacility[sw.facility] || 0) + (sw.count || 1);
+        }
         const stageObj = {
             id: `horizon_${fromRv}`,
             kind: 'horizon',
@@ -4731,11 +4954,13 @@ export async function planMultiStage({
             days: D,
             dailyRate: (stagePlan.rate_per_second || 0) * 86400,
             plan: stagePlan,
+            stageInput: { ...baseHorizonInput, ...(baseInput.roster ? { roster: baseInput.roster } : {}) },
             switches: stageSwitches,
-            diff: { upgrades: [], recipes: [], team: [], switches: stageSwitches },
+            diff: stageDiff,
             microGain: microNetGain,
             microSplit: refined.improved ? refined.split : null,
-            phases: refined.improved ? [refined.phase0Plan, refined.phase1Plan] : null,
+            phaseDays: refined.improved ? [refined.afterDays, Math.max(0, D - refined.afterDays)] : null,
+            phases: refined.improved ? [expandedPhase0, expandedPhase1] : null,
         };
         report('done', 'Done');
         return {
@@ -4757,7 +4982,7 @@ export async function planMultiStage({
                 micromanagement: true,
                 micromanagementIncludeFields: !!micromanagementIncludeFields,
                 optimality: null,
-                workshopSwitches: { totalSwitches: stageSwitches.reduce((n, sw) => n + (sw.count || 1), 0), stagesWithSwitches: stageSwitches.length ? 1 : 0, byFacility: {} },
+                workshopSwitches: { totalSwitches: stageSwitches.reduce((n, sw) => n + (sw.count || 1), 0), stagesWithSwitches: stageSwitches.length ? 1 : 0, byFacility },
             },
             strategyComparison: null,
         };
@@ -4765,9 +4990,6 @@ export async function planMultiStage({
 
     // Step A: Solve final steady-state plan on RV M
     const useJointModel = Boolean(includeProcessing) && typeof pkg?.exact_multi_stage_problem === 'function';
-    const isRosterPlan = cleanBase.aniimo === 'roster' || Boolean(cleanBase.roster);
-    const coinsIdx = priorities.indexOf('coins');
-    const beforeCoins = new Set((coinsIdx >= 0 ? priorities.slice(0, coinsIdx) : priorities).filter(p => p && p !== 'level_up' && p !== 'coins'));
     const finalSetup = simpleSetup(toRv);
     const finalInput = {
         ...cleanBase,
@@ -5843,6 +6065,7 @@ export async function planMultiStage({
     };
 
     let microNetGain = 0;
+    let anyMicroImproved = false;
     const coinsPerDayOf = (pl) => (pl?.rate_per_second || 0) * 86400;
     let totalCoinsOutput = rushStages.reduce((s, st) => s + coinsPerDayOf(st.plan) * (Number.isFinite(st.days) ? st.days : 0), 0)
         + processingStages.reduce((s, st) => s + coinsPerDayOf(st.plan) * st.days, 0);
@@ -5856,16 +6079,28 @@ export async function planMultiStage({
             const st = finiteStages[k];
             if (!Number.isFinite(st.days) || st.days < 1.0) continue;
             const isProc = st.kind === 'processing';
-            const spec = !isProc && stageSpecs[k]
+            const specObj = !isProc && stageSpecs[k] ? stageSpecs[k] : null;
+            const swFacs = specObj?.useWorkshopSwitching || st.useWorkshopSwitching || null;
+            const stageSwInput = specObj
+                ? withWorkshopSwitching(
+                    { ...specObj.stageInput, priorities: ['coins'] },
+                    cleanBase.always_running,
+                    specObj.rvCostItems,
+                    swFacs,
+                    specObj.useWorkshopSwitchingNormalRecipes,
+                    specObj.useWorkshopSwitchingMaxElecOne,
+                )
+                : { ...finalInput, priorities: ['coins'] };
+            const spec = specObj
                 ? {
-                    input: { ...stageSpecs[k].stageInput, priorities: ['coins'] },
-                    floors: stageSpecs[k].floors || [],
+                    input: stageSwInput,
+                    floors: specObj.floors || [],
                     duration_days: st.days,
-                    rv_cost: stageSpecs[k].rvCostItems || [],
-                    rv_and_upgrade_coins: (stageSpecs[k].rvCoinCost || 0) + (stageSpecs[k].upgradeCoinCost || 0),
+                    rv_cost: specObj.rvCostItems || [],
+                    rv_and_upgrade_coins: (specObj.rvCoinCost || 0) + (specObj.upgradeCoinCost || 0),
                 }
                 : {
-                    input: { ...finalInput, priorities: ['coins'] },
+                    input: stageSwInput,
                     floors: finalFloors || [],
                     duration_days: st.days,
                     rv_cost: [],
@@ -5877,6 +6112,8 @@ export async function planMultiStage({
             const carryOut = k < finiteStages.length - 1
                 ? (jmCarry?.[k] || st.carry || [])
                 : [];
+            const lockFacs = swFacs?.length ? new Set(swFacs) : null;
+            const hasInitItems = carryIn.some(([n, q]) => n !== 'coins' && q > 1e-5);
             const refined = await refineStageWithMicromanagement({
                 pkg,
                 highs,
@@ -5888,18 +6125,23 @@ export async function planMultiStage({
                 allBaseNames,
                 noReplant: !micromanagementIncludeFields,
                 alwaysRunning: !!cleanBase.always_running,
+                lockFacilities: lockFacs,
+                isRoster: isRosterPlan,
+                ownedCount: ownedRosterCount,
+                canTrustBasePlan: jointSolved || (!hasInitItems && !carryOut.length),
+                solveJointMip,
             });
             if (refined.improved) {
-                const existing = computeStageSwitches(st.plan, st.days, st.useWorkshopSwitching);
-                const mergedSw = computePhaseTransitionSwitches(refined.phase0Plan, refined.phase1Plan, refined.afterDays, {
-                    existingWorkshopSwitches: existing,
-                });
-                st.switches = mergedSw;
-                if (st.diff) st.diff.switches = mergedSw;
+                anyMicroImproved = true;
+                const expP0 = expandPlan(refined.phase0Plan);
+                const expP1 = expandPlan(refined.phase1Plan);
                 st.microGain = refined.deltaCoins;
                 st.microSplit = refined.split;
-                st.phases = [refined.phase0Plan, refined.phase1Plan];
-                st.plan = { ...refined.phase0Plan, rate_per_second: refined.avgRatePerSec };
+                st.microAfterDays = refined.afterDays;
+                st.phaseDays = [refined.afterDays, Math.max(0, st.days - refined.afterDays)];
+                st.phases = [expP0, expP1];
+                st.plan = { ...expP0, rate_per_second: refined.avgRatePerSec };
+                st.dailyRate = refined.avgRatePerSec * 86400;
                 microNetGain += refined.deltaCoins;
             }
         }
@@ -5911,13 +6153,34 @@ export async function planMultiStage({
     let prevStagePlan = null;
     let prevStageInit = null;
     for (const st of stages) {
-        if (!st.switches) {
-            const stOwned = st.ownedFacilities || st.stageInput?.facilities || null;
+        const stOwned = st.ownedFacilities || st.stageInput?.facilities || null;
+        if (st.phases?.length === 2) {
+            const [p0, p1] = st.phases;
+            const { switches: wsSwitches, initialByFacility } = computeStageSwitchesAndInitial(p0, st.days, st.useWorkshopSwitching, itemsByName, stOwned);
+            const lockFacs = st.useWorkshopSwitching?.length ? new Set(st.useWorkshopSwitching) : null;
+            st.switches = computePhaseTransitionSwitches(p0, p1, st.microAfterDays ?? (st.phaseDays?.[0] || st.days * 0.5), {
+                existingWorkshopSwitches: wsSwitches,
+                excludeFacilities: lockFacs,
+            });
+            if (st.diff) {
+                const recomputed = computeStageDiff(prevStagePlan, p0, st.diff.upgrades || [], recipeLevelByName, baseInput.roster?.members || null, stOwned, initialByFacility, prevStageInit);
+                st.diff.recipes = recomputed.recipes;
+                st.diff.team = recomputed.team;
+                st.diff.switches = st.switches;
+            }
+            if (Number.isFinite(st.days) && st.switches.length) {
+                const maxCausalDays = st.switches.reduce((m, sw) => Math.max(m, sw.causalDoneDays || 0), st.days);
+                if (maxCausalDays > st.days) st.days = maxCausalDays;
+            }
+            prevStageInit = null;
+            prevStagePlan = p1;
+        } else if (!st.switches) {
             const { switches, initialByFacility } = computeStageSwitchesAndInitial(st.plan, st.days, st.useWorkshopSwitching, itemsByName, stOwned);
             st.switches = switches;
-            if (initialByFacility.size && st.diff) {
+            if ((initialByFacility.size || anyMicroImproved) && st.diff) {
                 const recomputed = computeStageDiff(prevStagePlan, st.plan, st.diff.upgrades || [], recipeLevelByName, baseInput.roster?.members || null, stOwned, initialByFacility, prevStageInit);
                 st.diff.recipes = recomputed.recipes;
+                if (anyMicroImproved) st.diff.team = recomputed.team;
             }
             if (st.diff) st.diff.switches = st.switches;
             if (Number.isFinite(st.days) && st.switches.length) {
@@ -5925,10 +6188,16 @@ export async function planMultiStage({
                 if (maxCausalDays > st.days) st.days = maxCausalDays;
             }
             prevStageInit = initialByFacility;
+            prevStagePlan = st.plan;
         } else {
+            if (anyMicroImproved && st.diff) {
+                const recomputed = computeStageDiff(prevStagePlan, st.plan, st.diff.upgrades || [], recipeLevelByName, baseInput.roster?.members || null, stOwned, null, prevStageInit);
+                st.diff.recipes = recomputed.recipes;
+                st.diff.team = recomputed.team;
+            }
             prevStageInit = null;
+            prevStagePlan = st.plan;
         }
-        prevStagePlan = st.plan;
     }
     const workshopSwitches = { totalSwitches: 0, stagesWithSwitches: 0, byFacility: {} };
     for (const st of stages) {

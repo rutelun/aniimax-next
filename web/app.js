@@ -1,4 +1,4 @@
-import { attachProductionFlow, flowBuildings } from './production-flow.js?v=ux-refresh-8';
+import { attachProductionFlow, flowBuildings } from './production-flow.js?v=ux-refresh-9';
 import {siteSchedule,scheduledRate,scheduledRates} from './recipe-timeline.js';
 import {elapsed as scheduleTime, facilitySchedule, renderRecipeSchedule} from './recipe-schedule-view.js?v=ux-refresh-3';
 import {switchingWorkshops} from './material-flow-schedule.js';
@@ -19,7 +19,7 @@ import { questIncome } from './quest-income.js';
 import { splitProductionSites } from './physical-production.js';
 import { cropPeakInput, selectCropPeakTeam, criticalCropJob } from './crop-peaks.js?v=team-support-3';
 import { withCropSupport } from './crop-support.js?v=team-support';
-import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-61';
+import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-62';
 
 const multiStageUi = initMultiStageUi({
     getHomeLevel: () => selectedHomeLevel(),
@@ -911,11 +911,16 @@ function invalidatePlanResults() {
 
 let activeResultsTab = 'do';
 let activeMultiStage = null;
+let activeMultiPhaseIdx = 0;
 let activePrevStage = null;
 let globalRateMode = 'day';
 
 function currentUpgradeHorizonSec(plan = lastPlan) {
     if (activeMultiStage) {
+        if (Array.isArray(activeMultiStage.phaseDays) && activeMultiStage.phaseDays.length === 2) {
+            const pDays = activeMultiStage.phaseDays[activeMultiPhaseIdx];
+            if (Number.isFinite(pDays) && pDays > 0) return pDays * 86400;
+        }
         return Number.isFinite(activeMultiStage.days) && activeMultiStage.days > 0
             ? activeMultiStage.days * 86400
             : null;
@@ -7380,11 +7385,15 @@ function buildFlowCarryInfo(plan, stage = activeMultiStage, prevStage = activePr
         }
     }
     const planHorizon = currentUpgradeHorizonSec(plan);
-    const stageDaysSec = Number.isFinite(stage?.days) && stage.days > 0 ? stage.days * 86400 : null;
+    const hasPhaseDays = Array.isArray(stage?.phaseDays) && stage.phaseDays.length === 2;
+    const rawStageDays = hasPhaseDays ? stage.phaseDays[activeMultiPhaseIdx] : stage?.days;
+    const stageDaysSec = Number.isFinite(rawStageDays) && rawStageDays > 0 ? rawStageDays * 86400 : null;
     return {
         carryIn,
         carryOut,
-        stageSeconds: (stageDaysSec && (!planHorizon || stageDaysSec > planHorizon)) ? stageDaysSec : planHorizon,
+        stageSeconds: hasPhaseDays
+            ? stageDaysSec
+            : ((stageDaysSec && (!planHorizon || stageDaysSec > planHorizon)) ? stageDaysSec : planHorizon),
         stageSwitches: Array.isArray(stage?.switches) ? stage.switches : null,
     };
 }
@@ -7521,10 +7530,13 @@ function renderSeedTable(plan) {
     const planRecipes = [...recipeGroups.values()];
 
     const planSec = plan?.level_up_preview?.seconds ?? plan?.level_up?.seconds;
+    const day0Plan = activeMultiStage?.phases?.[0] || plan;
+    const phase1Plan = activeMultiStage?.phases?.[1] || null;
     multiStageUi.setStageSeeds({
         seeds,
         horizonLabel,
-        recipeMeta: buildStageRecipeMeta(plan),
+        recipeMeta: buildStageRecipeMeta(day0Plan),
+        switchRecipeMeta: phase1Plan ? buildStageRecipeMeta(phase1Plan) : null,
         planRecipes,
         plan,
         planDays: Number.isFinite(planSec) && planSec > 0 ? planSec / 86400 : null,
@@ -8394,7 +8406,7 @@ function productionFlowBuildings(plan) {
 }
 
 function renderAniimoSummary(plan) {
-    if (plan?.success) multiStageUi.setStageRecipeMeta?.(buildStageRecipeMeta(plan));
+    if (plan?.success) multiStageUi.setStageRecipeMeta?.(buildStageRecipeMeta(activeMultiStage?.phases?.[0] || plan));
     renderProductionFlow(plan, planContext, recipeIndex.length ? recipeTerms : null, lastPlanInput, () => productionFlowBuildings(plan), buildFlowCarryInfo(plan));
     const setup = selectedSetupTab();
     const custom = setup === 'custom';
@@ -9590,18 +9602,20 @@ async function runFindPlan() {
                             else grouped.set(gk, { ...item });
                         }
                         st.diff = { ...(st.diff || {}), team: [...grouped.values()] };
-                        prevTeamMap = currTeamMap;
+                        prevTeamMap = st.phases?.[1] ? teamMapOf(st.phases[1]) : currTeamMap;
                     }
                 }
-                multiStageUi.renderMultiStageResult(parsedMs, (stage, idx) => {
+                multiStageUi.renderMultiStageResult(parsedMs, (stage, idx, phaseIdx = 0) => {
                     activeMultiStage = stage;
+                    activeMultiPhaseIdx = stage?.phases?.length === 2 ? Math.min(1, Math.max(0, phaseIdx)) : 0;
                     activePrevStage = idx > 0 ? (parsedMs.stages[idx - 1] || null) : null;
-                    plansBySetup[bestSetup] = stage.plan;
+                    plansBySetup[bestSetup] = (stage?.phases?.length === 2 ? stage.phases[activeMultiPhaseIdx] : stage.plan);
                     planContext.homeLevel = stage.fromRv ?? stage.rv ?? selectedHomeLevel();
                     showSelectedPlan(false, !planResultsDeferred);
                 });
             } else {
                 activeMultiStage = null;
+                activeMultiPhaseIdx = 0;
                 activePrevStage = null;
                 multiStageUi.hideMultiStageResult();
                 plansBySetup[bestSetup] = parsedMs;
@@ -9610,6 +9624,7 @@ async function runFindPlan() {
             return;
         }
         activeMultiStage = null;
+        activeMultiPhaseIdx = 0;
         activePrevStage = null;
         multiStageUi.hideMultiStageResult();
         const bestJson = await callWorker('find_plan', JSON.stringify({ ...input, aniimo: bestSetup,

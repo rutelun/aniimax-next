@@ -1479,5 +1479,8 @@
   "30-day plan": "План на 30д",
   "Base RV {rv} income": "Базовый доход RV {rv}",
   "Start {item}": "Запустить {item}",
-  "Stop {item}": "Остановить {item}"
+  "Stop {item}": "Остановить {item}",
+  "Phase 1": "Фаза 1",
+  "Phase 2": "Фаза 2",
+  "Day {from}–{to}": "День {from}–{to}"
 }
