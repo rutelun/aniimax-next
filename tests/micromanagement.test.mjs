@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import zlib from 'node:zlib';
 import highsModule from '../web/vendor/highs/highs.mjs';
 import { simpleSetup, SPECIAL_RECIPES, SEASONS } from '../web/facility-config.js';
+import { solveWithIncumbent } from '../web/highs-solve.js';
 import {
     NO_REPLANT_SWITCHABLE,
     MICRO_MIN_MOMENT_GAIN_RATIO,
@@ -353,4 +354,43 @@ test('planMultiStage: Stockpile OFF keeps rare Woodworking Bench & Chimney Kiln 
         assert.ok(wsSwitches.length >= 2, `expected rare Woodworking/Chimney switches (micro=${micro}), got ${wsSwitches.length}`);
         assert.ok((st.plan?.rate_per_second || 0) * 86400 > 1e7, 'expected coin-optimized stage rate');
     }
+});
+
+test('solveWithIncumbent completes extra sw_diff columns via pure LP for valid extra# warm starts', { skip: !fs.existsSync(wasmPath) }, async () => {
+    const { highs } = await loadSolver();
+    // 4 base variables (x0=s0:units:a, x1=s1:units:a, x2=s0:extra#0, x3=s1:rate:a) plus augmented x4,x5 (sw_diff).
+    // Valid incumbent switches x0=1 -> x1=2 (requiring x4=1, x5=0) with x2=1.
+    const lp = [
+        'Maximize',
+        ' obj: + 10 x0 + 20 x1 + 5 x3 - 0.1 x4 - 0.1 x5',
+        'Subject To',
+        ' c_extra: + 1 x0 - 1 x2 <= 0',
+        ' c_rate: + 1 x3 - 2 x1 <= 0',
+        ' sw_diff_0: + 1 x1 - 1 x0 - 1 x4 + 1 x5 = 0',
+        'Bounds',
+        ' 0 <= x0 <= 2',
+        ' 0 <= x1 <= 2',
+        ' 0 <= x2 <= 1',
+        ' 0 <= x3 <= 10',
+        ' 0 <= x4 <= 1000',
+        ' 0 <= x5 <= 1000',
+        'General',
+        ' x0 x1 x2',
+        'End',
+    ].join('\n');
+    const problem = {
+        lp,
+        variables: 4,
+        variable_keys: ['s0:units:a', 's1:units:a', 's0:extra#0', 's1:rate:a'],
+    };
+    const incumbent = [1, 2, 1, 4]; // obj = 10 + 40 + 20 - 0.1 = 69.9
+    const res = solveWithIncumbent(highs, problem, {
+        exactPureLpWarm: true,
+        mip_rel_gap: 0.01,
+        mip_max_nodes: 0,
+        mip_heuristic_effort: 0,
+        mip_heuristic_run_feasibility_jump: false,
+    }, incumbent, true);
+    assert.ok(Number.isFinite(res.ObjectiveValue), `expected feasible warm-started solution, got ${res.Status}`);
+    assert.ok(res.ObjectiveValue >= 69.89, `expected warm start objective >= 69.9, got ${res.ObjectiveValue}`);
 });

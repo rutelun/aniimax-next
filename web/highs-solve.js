@@ -63,7 +63,7 @@ export function solveWithIncumbent(highs, problem, options, incumbent, reuseMode
         const integerModel = /\nGeneral\n\s*x\d/.test(problem.lp);
         if (integerModel) model.clearSolver();
         model.zeroAllClocks();
-        const {mipIterations,incumbentIterations,primaryCeiling,minDual,...nativeOptions} = options;
+        const {mipIterations,incumbentIterations,primaryCeiling,minDual,exactPureLpWarm,...nativeOptions} = options;
         applyOptions(model,nativeOptions);
         if (incumbent?.length === problem.variables) {
             const keys = problem.variable_keys;
@@ -75,8 +75,51 @@ export function solveWithIncumbent(highs, problem, options, incumbent, reuseMode
                     if (Math.abs(incumbent[v] ?? 0) > 1e-12) { allExtraZero = false; break; }
                 }
             }
-            const repairWarm = Boolean(reuseModel && integerModel && hasExtra && (options.mip_rel_gap ?? 0) > 0 && (options.mip_max_nodes ?? Infinity) <= 512);
-            if (repairWarm) {
+            const tryExactPureLp = Boolean(exactPureLpWarm && reuseModel && integerModel && !(hasExtra && allExtraZero));
+            let warmSet = false;
+            if (tryExactPureLp) {
+                const genIdx = problem.lp.indexOf('\nGeneral\n');
+                const bndIdx = problem.lp.indexOf('\nBounds\n');
+                if (genIdx > bndIdx && bndIdx >= 0) {
+                    const ints = new Set(Array.from(problem.lp.slice(genIdx).matchAll(/\bx(\d+)\b/g), m => Number(m[1])));
+                    let allIntFinite = true;
+                    const bndLines = problem.lp.slice(bndIdx + 8, genIdx).split('\n').map(line => {
+                        const bm = line.match(/\bx(\d+)\b/);
+                        if (!bm) return line;
+                        const v = Number(bm[1]);
+                        if (!ints.has(v)) return line;
+                        const val = incumbent[v];
+                        if (!Number.isFinite(val) || Math.abs(val - Math.round(val)) > 1e-4) { allIntFinite = false; return line; }
+                        const rVal = Math.round(val);
+                        return ` ${rVal} <= x${v} <= ${rVal}`;
+                    });
+                    if (allIntFinite) {
+                        const pureLp = problem.lp.slice(0, bndIdx + 8) + bndLines.join('\n') + '\nEnd\n';
+                        const repModel = highs.createModel({ format: 'lp', data: pureLp });
+                        try {
+                            repModel.options.set({ primal_feasibility_tolerance: 1e-9, dual_feasibility_tolerance: 1e-9 });
+                            repModel.run();
+                            if (repModel.getModelStatus() === highs.constants.modelStatus.optimal
+                                && repModel.info.get('primal_solution_status') === highs.constants.solutionStatus.feasible) {
+                                const repSol = repModel.getSolution().colValue;
+                                if (repSol?.length === names.length) {
+                                    const repByName = new Map();
+                                    for (let ri = 0; ri < repSol.length; ri++) repByName.set(repModel.getColName(ri), repSol[ri]);
+                                    const aligned = names.map(nm => repByName.get(nm) ?? 0);
+                                    if (aligned.every(Number.isFinite)) {
+                                        model.setSolution({ colValue: aligned });
+                                        warmSet = true;
+                                    }
+                                }
+                            }
+                        } catch (_) { /* fall through */ } finally { repModel.dispose(); }
+                    }
+                }
+            }
+            const repairWarm = Boolean(!warmSet && reuseModel && integerModel && hasExtra && (options.mip_rel_gap ?? 0) > 0 && (options.mip_max_nodes ?? Infinity) <= 512);
+            if (warmSet) {
+                // Seeded with exact feasible solution from pure LP completion.
+            } else if (repairWarm) {
                 const sec = problem.lp.match(/\nGeneral\n([\s\S]*?)\nEnd/)?.[1] ?? '';
                 const ints = new Set(Array.from(sec.matchAll(/\bx(\d+)\b/g), m => Number(m[1])));
                 const parts = problem.lp.split('\nBounds\n');

@@ -4910,12 +4910,12 @@ async function refineStageWithMicromanagement({
             });
             const opts = enforceP0AlwaysRunning
                 ? {
-                    mip_rel_gap: isRoster ? 0.0025 : 0.0015,
-                    mip_max_nodes: isRoster ? (K <= 2 ? 96 : 64) : (K <= 2 ? 128 : 96),
+                    mip_rel_gap: isRoster ? 0.0025 : (K <= 2 ? 0.0025 : 0.0015),
+                    mip_max_nodes: isRoster ? (K <= 2 ? 96 : 64) : 96,
                     mip_heuristic_effort: 0.25,
                     mip_pscost_minreliable: 2,
                     mip_heuristic_run_feasibility_jump: false,
-                    mipIterations: isRoster ? (K <= 2 ? 70000 : 50000) : (K <= 2 ? 90000 : 75000),
+                    mipIterations: isRoster ? (K <= 2 ? 70000 : 50000) : (K <= 2 ? 60000 : 75000),
                 }
                 : screenOpts(K);
             const warmVecFrom = (map) => (map && mipProb.variable_keys?.length
@@ -5016,24 +5016,40 @@ async function refineStageWithMicromanagement({
                     ? Math.max(0, (lpCoins - bestSweep.objective * 86400) / lpCoins)
                     : 1;
                 const sweepMissedGain = !bestSweep || bestSweep.objective * 86400 <= baseNet + minGainPerMoment(baseNet);
-                const matchedScreened = enforceP0AlwaysRunning && screenedObj > 0 && bestSweep
+                const sweepMatchedScreen = Boolean(bestSweep) && enforceP0AlwaysRunning && screenedObj > 0
                     && bestSweep.objective >= screenedObj * 0.996;
+                const tightDualPolish = sweepMatchedScreen && isRoster && K === 2
+                    && D >= 15 && sweepGapToLp > 0.02 && (mipProb.variables || 0) <= 3600;
+                const matchedScreened = sweepMatchedScreen && !tightDualPolish;
                 // On iter > 0, if Phase-0 sweep already matched iter 0's jointSol objective, adding the
                 // extra checkedP0 constraints did not degrade the solution; reuse iter 0's valid upper bound
                 // instead of re-running the full joint MIP. Also skip joint polish on large roster models
-                // when sweep already matched >= 99.6% of the screened objective.
+                // when sweep already matched >= 99.6% of the screened objective (unless tightening a wide dual gap).
                 const runJointPolish = !bestSweep
                     || (enforceP0AlwaysRunning && !matchedPrevIter && !matchedScreened && sweepGapToLp > 0.002)
                     || (K === 2 && noReplantOverride && sweepMissedGain && sweepGapToLp > 0.01 && (fracs[0] >= 0.7 || fracs[0] <= 0.3));
                 if (runJointPolish) {
                     const largeRosterMip = isRoster && (mipProb.variables || 0) > 2200;
                     const jointOpts = enforceP0AlwaysRunning
-                        ? {
-                            ...opts,
-                            mip_max_nodes: largeRosterMip ? 48 : (K <= 2 ? 96 : 64),
-                            mipIterations: largeRosterMip ? 35000 : (K <= 2 ? 65000 : 50000),
-                        }
-                        : { ...opts, mip_max_nodes: 32, mipIterations: 20000 };
+                        ? (tightDualPolish
+                            ? {
+                                ...opts,
+                                exactPureLpWarm: true,
+                                mip_rel_gap: 0.009,
+                                mip_max_nodes: 96,
+                                mip_heuristic_effort: 0,
+                                mip_pscost_minreliable: 8,
+                                primal_feasibility_tolerance: 1e-9,
+                                mip_feasibility_tolerance: 1e-9,
+                                mipIterations: 120000,
+                            }
+                            : {
+                                ...opts,
+                                exactPureLpWarm: Boolean(bestSweep),
+                                mip_max_nodes: largeRosterMip ? 48 : (K <= 2 ? 96 : 64),
+                                mipIterations: largeRosterMip ? 35000 : (K <= 2 ? 65000 : 50000),
+                            })
+                        : { ...opts, exactPureLpWarm: Boolean(bestSweep), mip_max_nodes: 32, mipIterations: 20000 };
                     const jointSol = await runMip(mipProb, augMipLp, jointOpts, curVals);
                     if (jointSol && (!bestSweep || jointSol.objective >= bestSweep.objective - 1e-6)) {
                         mipSol = { ...jointSol, upperIsPenalized: Number.isFinite(jointSol.upper) };
@@ -5110,11 +5126,21 @@ async function refineStageWithMicromanagement({
                     ? Math.max(0, (effUpper - effObj) / Math.max(effUpper, realObj))
                     : Math.max(0, (effUpper - realObj) / effUpper))
                 : Infinity;
-            // A dual bound from a pruned subspace only bounds that subset; if it disagrees wildly
-            // with the unpruned LP bound (> 0.6% discrepancy), report the unpruned LP bound.
+            // A dual bound from a focused subspace only bounds that subset; verify its LP relaxation
+            // matches the unpruned LP bound and add any LP pruning shortfall honestly to the MIP gap.
             const isPrunedSubspace = pruneOverride !== pruneOpts;
-            const useMipBound = !isPrunedSubspace || (gapFromLp - gapFromMip <= 0.006);
-            const rawGap = useMipBound ? Math.min(gapFromLp, gapFromMip) : gapFromLp;
+            let prunedLpLoss = 0;
+            if (isPrunedSubspace && gapFromMip < gapFromLp - 0.003 && mipProb?.lp) {
+                const subLpSol = solveLpRelax(highs, mipProb.lp, { mode: 'obj', options: { simplex_strategy: 1 } });
+                if (subLpSol?.Status === 'Optimal' && Number.isFinite(subLpSol.ObjectiveValue)) {
+                    prunedLpLoss = Math.max(0, (lpBound - subLpSol.ObjectiveValue) / lpBound);
+                } else {
+                    prunedLpLoss = Infinity;
+                }
+            }
+            const adjGapFromMip = gapFromMip + prunedLpLoss;
+            const useMipBound = !isPrunedSubspace || prunedLpLoss <= 0.005;
+            const rawGap = useMipBound ? Math.min(gapFromLp, adjGapFromMip) : gapFromLp;
             lastMipGap = Number.isFinite(rawGap) ? rawGap : 0;
             lastProven = Boolean(effProven && !isPrunedSubspace && lastMipGap < 0.001);
             if (!enforceP0AlwaysRunning) break;
