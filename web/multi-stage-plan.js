@@ -4501,6 +4501,7 @@ async function refineStageWithMicromanagement({
     isRoster = false,
     ownedCount = Infinity,
     canTrustBasePlan = false,
+    routeFairShareCoins = 0,
     solveJointMip = null,
 }) {
     const D = stageSpec.duration_days;
@@ -4668,7 +4669,11 @@ async function refineStageWithMicromanagement({
     // Fast baseline estimate from existing stage plan; avoid redundant solves if LP can't even beat it by > 0.3%
     const minRatio = MICRO_MIN_MOMENT_GAIN_RATIO;
     const basePlanCoins = (basePlan?.rate_per_second || 0) * 86400 * D;
-    if (canTrustBasePlan && !isRoster && basePlanCoins > 0 && lpCoins <= basePlanCoins * (1 + minRatio)) {
+    const minGainPerMoment = (b) => Math.max(b, routeFairShareCoins || 0) * minRatio;
+    if (canTrustBasePlan && !isRoster && basePlanCoins > 0 && lpCoins <= basePlanCoins + minGainPerMoment(basePlanCoins)) {
+        return { improved: false, deltaCoins: 0 };
+    }
+    if (basePlanCoins > 0 && lpCoins <= basePlanCoins + minGainPerMoment(basePlanCoins)) {
         return { improved: false, deltaCoins: 0 };
     }
 
@@ -4727,7 +4732,8 @@ async function refineStageWithMicromanagement({
             const sol = await runMip(prob, prob.lp, {
                 mip_rel_gap: isRoster ? 0.004 : 0.001,
                 mip_max_nodes: 256,
-                ...(isRoster ? { mip_pscost_minreliable: 2, mip_heuristic_run_feasibility_jump: false } : {}),
+                mip_pscost_minreliable: 2,
+                mip_heuristic_run_feasibility_jump: false,
                 mipIterations: 80000,
             });
             if (!sol) break;
@@ -4768,7 +4774,7 @@ async function refineStageWithMicromanagement({
         }
     }
 
-    if (!(baseNet > 0) || lpCoins <= baseNet * (1 + minRatio)) {
+    if (!(baseNet > 0) || lpCoins <= baseNet + minGainPerMoment(baseNet)) {
         return { improved: false, deltaCoins: 0 };
     }
 
@@ -4778,10 +4784,11 @@ async function refineStageWithMicromanagement({
     const switchPenalty = Math.max(0.05, (baseNet / 86400) * 0.00018);
     const screenOpts = (K) => ({
         mip_rel_gap: isRoster ? 0.004 : (K <= 2 ? 0.0015 : 0.002),
-        mip_max_nodes: 256,
+        mip_max_nodes: isRoster ? 128 : (K <= 2 ? 192 : 160),
         mip_heuristic_effort: 0.25,
-        ...(isRoster ? { mip_pscost_minreliable: 2, mip_heuristic_run_feasibility_jump: false } : {}),
-        mipIterations: K <= 2 ? 120000 : 140000,
+        mip_pscost_minreliable: 2,
+        mip_heuristic_run_feasibility_jump: false,
+        mipIterations: K <= 2 ? 100000 : 120000,
     });
 
     const fixOtherPhaseInts = (lpStr, prob, vals, freePhaseIdx, noReplantMode = false) => {
@@ -4823,6 +4830,7 @@ async function refineStageWithMicromanagement({
         seedCheckedP0 = null,
         noReplantOverride = noReplant,
         pruneOverride = pruneOpts,
+        warmByKey = null,
     } = {}) => {
         const K = fracs.length;
         const tag = fracs.map(f => String(Math.round(f * 100))).join('/');
@@ -4831,6 +4839,7 @@ async function refineStageWithMicromanagement({
         let lastDec = null;
         let lastMipGap = 0;
         let lastProven = false;
+        let lastWarmByKey = null;
         for (let it = 0; it < iters; it++) {
             const mipStages = fracs.map((f, idx) => ({
                 ...stageSpec,
@@ -4858,40 +4867,55 @@ async function refineStageWithMicromanagement({
             const opts = enforceP0AlwaysRunning
                 ? {
                     mip_rel_gap: isRoster ? 0.004 : 0.0015,
-                    mip_max_nodes: 256,
+                    mip_max_nodes: isRoster ? 128 : 192,
                     mip_heuristic_effort: 0.25,
-                    ...(isRoster ? { mip_pscost_minreliable: 2, mip_heuristic_run_feasibility_jump: false } : {}),
-                    mipIterations: 140000,
+                    mip_pscost_minreliable: 2,
+                    mip_heuristic_run_feasibility_jump: false,
+                    mipIterations: 120000,
                 }
                 : screenOpts(K);
+            const warmVecFrom = (map) => (map && mipProb.variable_keys?.length
+                ? mipProb.variable_keys.map(k => (k ? (map.get(k) ?? 0) : 0))
+                : undefined);
             let mipSol = null;
-            if (isRoster && base1S0Map.size > 0 && mipProb.variable_keys?.length) {
-                // Alternating-phase coordinate sweep from 1-phase base1 warm-start:
-                // each pass frees only one phase's integer variables (1-phase size -> fast & tight!).
-                let curVals = mipProb.variable_keys.map(k => {
-                    const m = k && /^s\d+:(.+)$/.exec(k);
-                    return m ? (base1S0Map.get(m[1]) ?? 0) : 0;
-                });
+            if (isRoster && (warmByKey?.size || base1S0Map.size) && mipProb.variable_keys?.length) {
+                let curVals = warmByKey?.size
+                    ? warmVecFrom(warmByKey)
+                    : mipProb.variable_keys.map(k => {
+                        const m = k && /^s\d+:(.+)$/.exec(k);
+                        return m ? (base1S0Map.get(m[1]) ?? 0) : 0;
+                    });
                 const sweepOpts = {
                     mip_rel_gap: 0.004,
-                    mip_max_nodes: 256,
+                    mip_max_nodes: 96,
                     mip_heuristic_effort: 0.3,
                     mip_pscost_minreliable: 2,
                     mip_heuristic_run_feasibility_jump: false,
-                    mipIterations: 80000,
+                    mipIterations: 60000,
                 };
                 let bestSweep = null;
                 let prevP0Obj = -Infinity;
-                for (let fp = K - 1; fp >= 0; fp--) {
-                    const subLp = fixOtherPhaseInts(augMipLp, mipProb, curVals, fp, noReplantOverride);
+                if (enforceP0AlwaysRunning && warmByKey?.size) {
+                    // During always_running verification, warmByKey already holds the winning phases;
+                    // re-optimize Phase 0 under always_running first, then optionally polish Phase K-1.
+                    const subLp = fixOtherPhaseInts(augMipLp, mipProb, curVals, 0, noReplantOverride);
                     const subSol = await runMip(mipProb, subLp, sweepOpts, curVals);
-                    if (subSol && (!bestSweep || subSol.objective > bestSweep.objective + 1e-6)) {
+                    if (subSol) {
                         bestSweep = subSol;
                         curVals = subSol.values;
-                        if (fp === 0) prevP0Obj = subSol.objective;
+                        prevP0Obj = subSol.objective;
+                    }
+                } else {
+                    for (let fp = K - 1; fp >= 0; fp--) {
+                        const subLp = fixOtherPhaseInts(augMipLp, mipProb, curVals, fp, noReplantOverride);
+                        const subSol = await runMip(mipProb, subLp, sweepOpts, curVals);
+                        if (subSol && (!bestSweep || subSol.objective > bestSweep.objective + 1e-6)) {
+                            bestSweep = subSol;
+                            curVals = subSol.values;
+                            if (fp === 0) prevP0Obj = subSol.objective;
+                        }
                     }
                 }
-                // One polish pass on final phase if Phase 0 changed
                 if (bestSweep && prevP0Obj > -Infinity) {
                     const polLp = fixOtherPhaseInts(augMipLp, mipProb, curVals, K - 1, noReplantOverride);
                     const polSol = await runMip(mipProb, polLp, sweepOpts, curVals);
@@ -4900,12 +4924,10 @@ async function refineStageWithMicromanagement({
                         curVals = polSol.values;
                     }
                 }
-                // Run the joint polish on the final winner, if the sweep failed, or on K=2 noReplant
-                // when sweep didn't yet find a >0.3% gain (in case simultaneous crop+workshop moves help).
-                const sweepMissedGain = !bestSweep || bestSweep.objective * 86400 <= baseNet * (1 + minRatio);
+                const sweepMissedGain = !bestSweep || bestSweep.objective * 86400 <= baseNet + minGainPerMoment(baseNet);
                 const runJointPolish = enforceP0AlwaysRunning || !bestSweep || (K === 2 && noReplantOverride && sweepMissedGain);
                 if (runJointPolish) {
-                    const jointOpts = { ...opts, mip_max_nodes: 128, mipIterations: 80000 };
+                    const jointOpts = { ...opts, mip_max_nodes: 96, mipIterations: 70000 };
                     const jointSol = await runMip(mipProb, augMipLp, jointOpts, curVals);
                     if (jointSol && (!bestSweep || jointSol.objective >= bestSweep.objective - 1e-6)) {
                         mipSol = jointSol;
@@ -4924,9 +4946,17 @@ async function refineStageWithMicromanagement({
                     };
                 }
             } else {
-                mipSol = await runMip(mipProb, augMipLp, opts);
+                const warmVec = warmVecFrom(warmByKey);
+                mipSol = await runMip(mipProb, augMipLp, opts, warmVec);
             }
             if (!mipSol) break;
+            if (mipProb.variable_keys?.length && mipSol.values?.length) {
+                lastWarmByKey = new Map();
+                for (let vi = 0; vi < mipProb.variable_keys.length; vi++) {
+                    const vk = mipProb.variable_keys[vi];
+                    if (vk) lastWarmByKey.set(vk, mipSol.values[vi] ?? 0);
+                }
+            }
             let dec = null;
             let effUpper = Number.isFinite(mipSol.upper) ? mipSol.upper : mipSol.objective;
             let effObj = mipSol.objective;
@@ -4972,6 +5002,7 @@ async function refineStageWithMicromanagement({
             }
             if (!added) break;
             checkedP0 = [...next];
+            warmByKey = lastWarmByKey;
         }
         if (!lastDec?.success || lastDec.stages?.length < 2) return null;
         const rawDays = fracs.map(f => D * f);
@@ -4990,6 +5021,8 @@ async function refineStageWithMicromanagement({
             mipGap: lastMipGap,
             proven: lastProven,
             noReplantUsed: noReplantOverride,
+            warmByKey: collapsedFracs.length === fracs.length ? lastWarmByKey : null,
+            pruneUsed: pruneOverride,
         };
     };
 
@@ -5014,17 +5047,19 @@ async function refineStageWithMicromanagement({
         for (let m = 1; m <= 4; m++) {
             const cand = map.get(m);
             if (!cand) continue;
-            const requiredCoins = best.coins * (1 + minRatio * (m - best.moments));
-            if (cand.coins > requiredCoins) {
+            const stepReq = minGainPerMoment(best.coins) * (m - best.moments);
+            if (cand.coins > best.coins + stepReq) {
                 best = cand;
             }
         }
         return best;
     };
 
+    const hasProcessableStock = initStock.some(([k]) => k !== 'wood_block' && k !== 'mineral_sand');
+
     // Level 1: 1 switch moment (K = 2, every phase >= 20%)
-    const level1Fracs = initStock.length > 0
-        ? [[0.8, 0.2], [0.6, 0.4], [0.4, 0.6], [0.2, 0.8]]
+    const level1Fracs = hasProcessableStock
+        ? [[0.8, 0.2], [0.6, 0.4], [0.2, 0.8]]
         : [[0.8, 0.2], [0.6, 0.4]];
     const level1Res = await runBatch(level1Fracs);
     let bestLevel1Coins = baseNet;
@@ -5035,30 +5070,70 @@ async function refineStageWithMicromanagement({
 
     let currentBest = pickOptimalWithReduction(bestByMoments);
 
+    // Build tighter focused recipe pruning for K >= 3 from basePlan + LP primal + Level-1 winners.
+    const buildFocusedPruneK3 = () => {
+        const focused = new Set();
+        const q = [];
+        const addR = (raw) => {
+            const bn = cleanRecipeName(raw);
+            if (!bn || focused.has(bn)) return;
+            focused.add(bn);
+            q.push(bn);
+            if (bn.startsWith('quick_')) {
+                const b = bn.slice(6);
+                if (b && !focused.has(b)) { focused.add(b); q.push(b); }
+            }
+        };
+        for (const s of extraSeeds) addR(s);
+        for (const row of basePlan?.coin_items || []) if (row.status === 'producing') addR(row.item_name);
+        for (const [name, vIdx] of lpProbeProb.stage_recipe_vars?.[0] || []) {
+            const primal = lpProbeSol?.colPrimal ? (lpProbeSol.colPrimal[vIdx] ?? 0) : (lpProbeSol?.Columns?.['x' + vIdx]?.Primal ?? 0);
+            if (primal > 1e-9) addR(name);
+        }
+        for (const r of level1Res) {
+            for (const ph of r?.phases || []) {
+                for (const row of ph?.coin_items || []) if (row.status === 'producing') addR(row.item_name);
+            }
+        }
+        while (q.length && itemsByName) {
+            const cur = q.shift();
+            const mats = itemsByName.get(cur)?.raw_materials;
+            const list = Array.isArray(mats) ? mats : (mats ? Object.keys(mats) : []);
+            for (const m of list) if (itemsByName.has(m)) addR(m);
+        }
+        if (focused.size === 0 || focused.size >= keepRecipes.length) return pruneOpts;
+        const fVars = keepVariants?.length
+            ? keepVariants.filter(v => focused.has(cleanRecipeName(v)))
+            : null;
+        return {
+            include_recipes: [...focused],
+            ...(fVars?.length ? { include_variants: fVars } : {}),
+        };
+    };
+
     // Level 2: 2 switch moments (K = 3, >= 20% spacing) — only if LP ceiling leaves > 0.3% headroom per added moment
-    // AND Level 1 showed meaningful switching signal (> 0.15% gain) so hopeless stages skip K=3 entirely.
-    const reqFor2 = currentBest.coins * (1 + minRatio * (2 - currentBest.moments));
-    const hasSwitchSignal = currentBest.moments >= 1 || bestLevel1Coins > baseNet * (1 + minRatio * 0.5);
+    // AND Level 1 showed meaningful switching signal so hopeless stages skip K=3 entirely.
+    const reqFor2 = currentBest.coins + minGainPerMoment(currentBest.coins) * (2 - currentBest.moments);
+    const hasSwitchSignal = currentBest.moments >= 1 || bestLevel1Coins > baseNet + minGainPerMoment(baseNet) * 0.5;
+    let pruneK3 = pruneOpts;
     if (hasSwitchSignal && lpCoins > reqFor2) {
-        const level2Fracs = initStock.length > 0
+        if (isRoster || keepRecipes.length > 65) pruneK3 = buildFocusedPruneK3();
+        const level2Fracs = hasProcessableStock
             ? [[0.6, 0.2, 0.2], [0.4, 0.4, 0.2], [0.2, 0.6, 0.2]]
             : [[0.6, 0.2, 0.2], [0.4, 0.4, 0.2]];
-        for (const r of await runBatch(level2Fracs)) recordCandidate(r);
+        for (const r of await runBatch(level2Fracs, { pruneOverride: pruneK3 })) recordCandidate(r);
         currentBest = pickOptimalWithReduction(bestByMoments);
     }
 
     // Level 3: 3 switch moments (K = 4, >= 20% spacing) — only if Level 2 won AND LP headroom > 0.3%
-    if (currentBest.moments >= 2 && lpCoins > currentBest.coins * (1 + minRatio)) {
-        const level3Fracs = initStock.length > 0
-            ? [[0.4, 0.2, 0.2, 0.2], [0.2, 0.4, 0.2, 0.2]]
-            : [[0.4, 0.2, 0.2, 0.2]];
-        for (const r of await runBatch(level3Fracs)) recordCandidate(r);
+    if (currentBest.moments >= 2 && lpCoins > currentBest.coins + minGainPerMoment(currentBest.coins)) {
+        for (const r of await runBatch([[0.4, 0.2, 0.2, 0.2]], { pruneOverride: pruneK3 })) recordCandidate(r);
         currentBest = pickOptimalWithReduction(bestByMoments);
     }
 
     // Level 4: 4 switch moments (K = 5, 20% x 5) — only if Level 3 won AND LP headroom > 0.3%
-    if (currentBest.moments >= 3 && lpCoins > currentBest.coins * (1 + minRatio)) {
-        for (const r of await runBatch([[0.2, 0.2, 0.2, 0.2, 0.2]])) recordCandidate(r);
+    if (currentBest.moments >= 3 && lpCoins > currentBest.coins + minGainPerMoment(currentBest.coins)) {
+        for (const r of await runBatch([[0.2, 0.2, 0.2, 0.2, 0.2]], { pruneOverride: pruneK3 })) recordCandidate(r);
         currentBest = pickOptimalWithReduction(bestByMoments);
     }
 
@@ -5075,6 +5150,8 @@ async function refineStageWithMicromanagement({
                 enforceP0AlwaysRunning: true,
                 seedCheckedP0: seedP0,
                 noReplantOverride: cand.noReplantUsed ?? noReplant,
+                pruneOverride: cand.pruneUsed || pruneOpts,
+                warmByKey: cand.warmByKey || null,
             });
         };
         if (solveJointMip) return Promise.all(cands.map(verifyOne));
@@ -5090,7 +5167,7 @@ async function refineStageWithMicromanagement({
         for (let m = currentBest.moments - 1; m >= 1; m--) {
             const lower = bestByMoments.get(m);
             if (!lower) continue;
-            if (lower.coins * (1 + minRatio * Math.max(1, currentBest.moments - m)) >= currentBest.coins * 0.992) {
+            if (lower.coins + minGainPerMoment(lower.coins) * Math.max(1, currentBest.moments - m) >= currentBest.coins * 0.992) {
                 toVerify.push(lower);
             }
         }
@@ -5107,20 +5184,20 @@ async function refineStageWithMicromanagement({
     // Fallback: when Including fields & woodlands (noReplant=false) found a > 0.3% switching signal
     // during screening on a hard roster MILP but lost it under always_running verification, try the
     // tighter noReplant=true subspace so enabling fields never underperforms disabling fields.
-    if ((!finalWinner || finalWinner.moments === 0 || (finalWinner.coins - baseNet) <= Math.max(1, baseNet) * minRatio * finalWinner.moments)
-        && !noReplant && isRoster && bestLevel1Coins > baseNet * (1 + minRatio)) {
+    if ((!finalWinner || finalWinner.moments === 0 || (finalWinner.coins - baseNet) <= minGainPerMoment(baseNet) * finalWinner.moments)
+        && !noReplant && isRoster && bestLevel1Coins > baseNet + minGainPerMoment(baseNet)) {
         const fbRes = await runBatch([[0.8, 0.2], [0.6, 0.4]], { noReplantOverride: true });
         let bestFb = null;
         for (const r of fbRes) {
             if (r && r.moments > 0 && (!bestFb || r.coins > bestFb.coins)) bestFb = r;
         }
-        if (bestFb && bestFb.coins > baseNet * (1 + minRatio * bestFb.moments)) {
+        if (bestFb && bestFb.coins > baseNet + minGainPerMoment(baseNet) * bestFb.moments) {
             if (alwaysRunning) {
                 const [vFb] = await verifyCandidateList([bestFb]);
                 if (vFb && vFb.moments > 0) bestFb = vFb;
                 else bestFb = null;
             }
-            if (bestFb && (bestFb.coins - baseNet) > Math.max(1, baseNet) * minRatio * bestFb.moments) {
+            if (bestFb && (bestFb.coins - baseNet) > minGainPerMoment(baseNet) * bestFb.moments) {
                 finalWinner = bestFb;
             }
         }
@@ -5130,7 +5207,7 @@ async function refineStageWithMicromanagement({
         return { improved: false, deltaCoins: 0 };
     }
     const deltaCoins = finalWinner.coins - baseNet;
-    if (!(deltaCoins > Math.max(1, baseNet) * minRatio * finalWinner.moments)) {
+    if (!(deltaCoins > minGainPerMoment(baseNet) * finalWinner.moments)) {
         return { improved: false, deltaCoins: 0 };
     }
     const switches = computeMultiPhaseSwitches(finalWinner.phases, finalWinner.phaseDays, { excludeFacilities: lockSet });
@@ -6484,6 +6561,7 @@ export async function planMultiStage({
     if (micromanagement && typeof pkg?.exact_multi_stage_problem === 'function') {
         report('micro', 'Micromanagement');
         const finiteStages = [...rushStages, ...processingStages];
+        const totalFiniteDaysForShare = finiteStages.reduce((s, st) => s + (Number.isFinite(st.days) && st.days > 0 ? st.days : 0), 0);
         const jmCarry = jointSolved && jm?.decoded?.carry ? jm.decoded.carry : null;
         const refineOneStage = async (k) => {
             const st = finiteStages[k];
@@ -6539,6 +6617,7 @@ export async function planMultiStage({
                 isRoster: isRosterPlan,
                 ownedCount: ownedRosterCount,
                 canTrustBasePlan: jointSolved || (!hasInitItems && !carryOut.length),
+                routeFairShareCoins: totalFiniteDaysForShare > 0 ? (st.days / totalFiniteDaysForShare) * microBaseCoins : 0,
                 solveJointMip,
             });
             return { k, refined };
@@ -6593,6 +6672,17 @@ export async function planMultiStage({
             const pLast = st.phases[st.phases.length - 1];
             const { switches: wsSwitches, initialByFacility } = computeStageSwitchesAndInitial(p0, st.days, st.useWorkshopSwitching, itemsByName, stOwned);
             const lockFacs = st.useWorkshopSwitching?.length ? new Set(st.useWorkshopSwitching) : null;
+            if (Number.isFinite(st.days) && st.days > 0 && wsSwitches.length) {
+                const maxCausalDays = wsSwitches.reduce((m, sw) => Math.max(m, sw.causalDoneDays || 0), st.days);
+                if (maxCausalDays > st.days) {
+                    const scale = maxCausalDays / st.days;
+                    st.days = maxCausalDays;
+                    if (Array.isArray(st.phaseDays) && st.phaseDays.length >= 2) {
+                        st.phaseDays = st.phaseDays.map(d => d * scale);
+                        st.microAfterDays = st.phaseDays[0];
+                    }
+                }
+            }
             st.switches = computeMultiPhaseSwitches(st.phases, st.phaseDays || [st.microAfterDays || st.days * 0.5, st.days * 0.5], {
                 existingWorkshopSwitches: wsSwitches,
                 excludeFacilities: lockFacs,
@@ -6602,17 +6692,6 @@ export async function planMultiStage({
                 st.diff.recipes = recomputed.recipes;
                 st.diff.team = recomputed.team;
                 st.diff.switches = st.switches;
-            }
-            if (Number.isFinite(st.days) && st.switches.length) {
-                const maxCausalDays = st.switches.reduce((m, sw) => Math.max(m, sw.causalDoneDays || 0), st.days);
-                if (maxCausalDays > st.days) {
-                    const extra = maxCausalDays - st.days;
-                    st.days = maxCausalDays;
-                    if (Array.isArray(st.phaseDays) && st.phaseDays.length >= 2) {
-                        st.phaseDays = [...st.phaseDays];
-                        st.phaseDays[st.phaseDays.length - 1] += extra;
-                    }
-                }
             }
             prevStageInit = null;
             prevStagePlan = pLast;
