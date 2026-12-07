@@ -1463,5 +1463,15 @@
   "Click any Aniimo marked ? to set its personalities ({n} not set).",
   "Remove one",
   "{n} off",
-  "These take a rare currency to unlock. Enabled by default — untick any you don't have yet."
+  "These take a rare currency to unlock. Enabled by default — untick any you don't have yet.",
+  "Micromanagement",
+  "Switch recipes mid-stage for extra coins",
+  "Including fields & woodlands",
+  "Also replant crops and trees mid-stage",
+  "Micromanagement bonus",
+  "Horizon",
+  "30-day plan",
+  "Base RV {rv} income",
+  "Start {item}",
+  "Stop {item}"
 ]

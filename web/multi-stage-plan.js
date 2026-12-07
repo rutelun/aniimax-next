@@ -2577,12 +2577,444 @@ export function applyFutureRvProcessing(pkg, highs, baseInput, fp, toRv, fpFloor
     return fp;
 }
 
+export const NO_REPLANT_SWITCHABLE = new Set([
+    'Carousel Mill', 'Crafting Table', 'Claw Game Cooker', 'Jukebox Dryer',
+    'Simmering Pot', 'Phonolfactory Table', 'Bouncy Brew Keg', 'Blazing Stove',
+    'Pickling Jar', 'Joy Wheel Loom', 'Dance Pad Polisher', 'Aniipod Maker',
+    'Woodworking Bench', 'Chimney Kiln', 'Mine', 'Starfall Hammock',
+]);
+
+function cleanRecipeName(raw) {
+    return String(raw || '')
+        .replace(/~.*$/, '')
+        .replace(/(__by(?:owned:\d+|reserve:[^#]+|\d+)|__electric\d*|__uncovered).*$/g, '')
+        .split('#')[0];
+}
+
+export function augmentLpWith2PhaseControl(prob, itemsByName, { noReplant = true, switchPenalty = 1e-6 } = {}) {
+    const groups = new Map();
+    const keys = prob?.variable_keys || [];
+    for (let v = 0; v < keys.length; v++) {
+        const key = keys[v];
+        if (!key) continue;
+        const m = /^(s[01]):units:(.+)$/.exec(key);
+        if (!m) continue;
+        const sIdx = m[1] === 's0' ? 0 : 1;
+        const recipeKey = cleanRecipeName(m[2]);
+        const obj = itemsByName?.get(recipeKey) ?? (recipeKey.startsWith('quick_') ? itemsByName?.get(recipeKey.slice(6)) : null);
+        const fac = obj?.facility ?? 'Unknown';
+        const gk = `${fac}|${recipeKey}`;
+        if (!groups.has(gk)) groups.set(gk, { fac, u0: [], u1: [] });
+        if (sIdx === 0) groups.get(gk).u0.push(v);
+        else groups.get(gk).u1.push(v);
+    }
+
+    let nextVar = prob.variables;
+    const objTerms = [];
+    const newCons = [];
+    const newBounds = [];
+    let conIdx = 0;
+
+    for (const g of groups.values()) {
+        const terms = [];
+        for (const v of g.u1) terms.push(`+ 1 x${v}`);
+        for (const v of g.u0) terms.push(`- 1 x${v}`);
+        if (terms.length === 0) continue;
+
+        if (noReplant && !NO_REPLANT_SWITCHABLE.has(g.fac)) {
+            newCons.push(` sw_lock_${conIdx++}: ${terms.join(' ')} = 0`);
+        } else {
+            const xp = nextVar++;
+            const xm = nextVar++;
+            newBounds.push(` 0 <= x${xp} <= 1000`, ` 0 <= x${xm} <= 1000`);
+            newCons.push(` sw_diff_${conIdx++}: ${terms.join(' ')} - 1 x${xp} + 1 x${xm} = 0`);
+            if (switchPenalty > 0) objTerms.push(`- ${switchPenalty} x${xp} - ${switchPenalty} x${xm}`);
+        }
+    }
+
+    let lp = prob.lp;
+    if (objTerms.length > 0) {
+        const subjIdx = lp.indexOf('\nSubject To\n');
+        if (subjIdx >= 0) lp = lp.slice(0, subjIdx) + ' ' + objTerms.join(' ') + lp.slice(subjIdx);
+    }
+    if (newCons.length > 0) {
+        const bndIdx = lp.indexOf('\nBounds\n');
+        if (bndIdx >= 0) lp = lp.slice(0, bndIdx) + '\n' + newCons.join('\n') + lp.slice(bndIdx);
+    }
+    if (newBounds.length > 0) {
+        let genIdx = lp.indexOf('\nGeneral\n');
+        if (genIdx < 0) genIdx = lp.indexOf('\nEnd');
+        if (genIdx >= 0) lp = lp.slice(0, genIdx) + '\n' + newBounds.join('\n') + lp.slice(genIdx);
+    }
+    return lp;
+}
+
+export function computePhaseTransitionSwitches(phase0Plan, phase1Plan, afterDays, { existingWorkshopSwitches = [] } = {}) {
+    const mapFor = (pl) => {
+        const m = new Map();
+        for (const row of pl?.coin_items || []) {
+            if (row.status !== 'producing' || !row.item_name || !row.facility) continue;
+            const u = Math.round(row.facility_count ?? row.units ?? 0);
+            if (u <= 0) continue;
+            const k = `${row.facility}\0${row.item_name}`;
+            m.set(k, (m.get(k) || 0) + u);
+        }
+        return m;
+    };
+    const m0 = mapFor(phase0Plan);
+    const m1 = mapFor(phase1Plan);
+    const allFacs = new Set([...m0.keys(), ...m1.keys()].map(k => k.split('\0')[0]));
+    const afterHours = Math.max(1, Math.round((afterDays || 0) * 24));
+    const switches = [];
+
+    for (const facility of [...allFacs].sort()) {
+        const items = new Set([...m0.keys(), ...m1.keys()].filter(k => k.startsWith(facility + '\0')).map(k => k.split('\0')[1]));
+        let unchangedTotal = 0;
+        const decreases = [];
+        const increases = [];
+        for (const item of [...items].sort()) {
+            const u0 = m0.get(`${facility}\0${item}`) || 0;
+            const u1 = m1.get(`${facility}\0${item}`) || 0;
+            unchangedTotal += Math.min(u0, u1);
+            if (u0 > u1) decreases.push({ item, rem: u0 - u1 });
+            else if (u1 > u0) increases.push({ item, rem: u1 - u0 });
+        }
+        let nextSlot = unchangedTotal + 1;
+        let i = 0, j = 0;
+        while (i < decreases.length && j < increases.length) {
+            const take = Math.min(decreases[i].rem, increases[j].rem);
+            switches.push({
+                afterDays,
+                afterHours,
+                facility,
+                buildingNum: take === 1 ? nextSlot++ : 0,
+                count: take,
+                fromItem: decreases[i].item,
+                toItem: increases[j].item,
+                recurringDaily: false,
+            });
+            if (take > 1) nextSlot += take;
+            decreases[i].rem -= take;
+            increases[j].rem -= take;
+            if (decreases[i].rem === 0) i++;
+            if (increases[j].rem === 0) j++;
+        }
+        while (i < decreases.length) {
+            const take = decreases[i].rem;
+            switches.push({
+                afterDays,
+                afterHours,
+                facility,
+                buildingNum: take === 1 ? nextSlot++ : 0,
+                count: take,
+                fromItem: decreases[i].item,
+                toItem: null,
+                recurringDaily: false,
+            });
+            if (take > 1) nextSlot += take;
+            i++;
+        }
+        while (j < increases.length) {
+            const take = increases[j].rem;
+            switches.push({
+                afterDays,
+                afterHours,
+                facility,
+                buildingNum: take === 1 ? nextSlot++ : 0,
+                count: take,
+                fromItem: null,
+                toItem: increases[j].item,
+                recurringDaily: false,
+            });
+            if (take > 1) nextSlot += take;
+            j++;
+        }
+    }
+
+    for (const sw of existingWorkshopSwitches || []) {
+        switches.push({ ...sw });
+    }
+    return switches.sort((a, b) => a.afterHours - b.afterHours || a.facility.localeCompare(b.facility) || (a.buildingNum || 0) - (b.buildingNum || 0));
+}
+
+function pruneFromProbe(probeProb, probeSol, stagesLen, itemsByName, baselinePlans, extraCount = 15) {
+    const prunedLists = [];
+    for (let idx = 0; idx < stagesLen; idx++) {
+        const selected = new Set();
+        const queue = [];
+        const addRecipe = (rawName) => {
+            const name = rawName ? cleanRecipeName(rawName) : '';
+            if (!name || selected.has(name)) return;
+            selected.add(name);
+            queue.push(name);
+        };
+        const bp = baselinePlans[Math.min(idx, baselinePlans.length - 1)];
+        for (const row of bp?.coin_items || []) {
+            if (!row.status || row.status === 'producing') addRecipe(row.item_name);
+        }
+        for (const row of bp?.income_streams || []) addRecipe(row.name);
+        if (idx > 0) {
+            for (const [name, vIdx] of probeProb.inventory_vars?.[idx - 1] || []) {
+                if ((probeSol.Columns?.['x' + vIdx]?.Primal ?? 0) > 1e-6) addRecipe(name);
+            }
+        }
+        for (const [name, vIdx] of probeProb.inventory_vars?.[idx] || []) {
+            if ((probeSol.Columns?.['x' + vIdx]?.Primal ?? 0) > 1e-6) addRecipe(name);
+        }
+        const candidates = [];
+        for (const [name, vIdx] of probeProb.stage_recipe_vars?.[idx] || []) {
+            const col = probeSol.Columns?.['x' + vIdx];
+            const primal = col?.Primal ?? 0;
+            const dual = col?.Dual ?? -1e9;
+            if (primal > 1e-9) addRecipe(name);
+            else candidates.push([name, dual]);
+        }
+        candidates.sort((a, b) => b[1] - a[1]);
+        const seenBases = new Set();
+        for (let i = 0; i < candidates.length && seenBases.size < extraCount; i++) {
+            const base = cleanRecipeName(candidates[i][0]);
+            if (seenBases.has(base)) continue;
+            seenBases.add(base);
+            addRecipe(base);
+        }
+        while (queue.length > 0) {
+            const cur = queue.shift();
+            const obj = itemsByName.get(cur);
+            if (!obj?.raw_materials) continue;
+            for (const mat of obj.raw_materials) {
+                if (itemsByName.has(mat)) addRecipe(mat);
+            }
+        }
+        prunedLists.push([...selected]);
+    }
+    return prunedLists;
+}
+
+function mergeItemCosts(rvCost, carryOut, relax = 1 - 1e-5) {
+    const map = new Map();
+    for (const [k, v] of rvCost || []) {
+        if (k !== 'coins' && v > 0) map.set(k, (map.get(k) || 0) + v);
+    }
+    for (const [k, v] of carryOut || []) {
+        if (k !== 'coins' && v > 1e-5) map.set(k, (map.get(k) || 0) + v * relax);
+    }
+    return [...map.entries()];
+}
+
+function extractColValues(res, numVars) {
+    const values = new Float64Array(numVars);
+    if (!res?.Columns) return values;
+    for (let i = 0; i < numVars; i++) {
+        values[i] = res.Columns['x' + i]?.Primal ?? 0;
+    }
+    return Array.from(values);
+}
+
+async function refineStageWithMicromanagement({
+    pkg,
+    highs,
+    stageSpec,
+    carryIn,
+    carryOut,
+    basePlan,
+    itemsByName,
+    allBaseNames,
+    noReplant = true,
+    alwaysRunning = true,
+}) {
+    const D = stageSpec.duration_days;
+    if (!Number.isFinite(D) || D <= 0.2 || typeof pkg?.exact_multi_stage_problem !== 'function') {
+        return { improved: false, deltaCoins: 0 };
+    }
+    const mergedCost = mergeItemCosts(stageSpec.rv_cost, carryOut);
+    const initStock = (carryIn || []).filter(([k, v]) => k !== 'coins' && v > 1e-5);
+    const cleanStageInput = {
+        ...stageSpec.input,
+        compact_dispatch: true,
+        level_up: null,
+        level_up_preview: null,
+    };
+
+    // 1. Exact 1-stage baseline net coins under the same mergedCost & initStock
+    const solveBase1 = () => {
+        let checked = [];
+        let last = null;
+        const iters = alwaysRunning ? 3 : 1;
+        for (let it = 0; it < iters; it++) {
+            const p1 = JSON.stringify({
+                stages: [{
+                    ...stageSpec,
+                    rv_cost: mergedCost,
+                    input: {
+                        ...cleanStageInput,
+                        always_running: alwaysRunning,
+                        always_running_recipes: alwaysRunning ? checked : [],
+                    },
+                }],
+                initial_stock: initStock,
+                relax_work_posts: false,
+            });
+            const prob = JSON.parse(pkg.exact_multi_stage_problem(p1));
+            if (!prob?.lp) return null;
+            const res = highs.solve(prob.lp, { mip_rel_gap: 0.001 });
+            if (!res?.Columns || !['Optimal', 'Objective target reached', 'Solution limit reached'].includes(res.Status)) return null;
+            const dec = JSON.parse(pkg.exact_multi_stage_plans(p1, JSON.stringify({
+                values: extractColValues(res, prob.variables),
+                proven: res.Status === 'Optimal',
+                bound: res.ObjectiveValue ?? 0,
+            })));
+            if (!dec?.success) return null;
+            last = dec;
+            if (!alwaysRunning) break;
+            const next = new Set(checked);
+            let added = false;
+            for (const row of dec.stages?.[0]?.coin_items || []) {
+                if (row.status === 'producing' && !next.has(row.item_name)) {
+                    next.add(row.item_name);
+                    added = true;
+                }
+            }
+            if (!added) break;
+            checked = [...next];
+        }
+        return last;
+    };
+
+    const base1Dec = solveBase1();
+    if (!base1Dec) return { improved: false, deltaCoins: 0 };
+    const baseNet = base1Dec.objective_coins;
+
+    // 2. Fast 3-point LP probe to pick best split ratio
+    const splits = [
+        { tag: '33/67', f0: 1 / 3, f1: 2 / 3 },
+        { tag: '50/50', f0: 0.5, f1: 0.5 },
+        { tag: '67/33', f0: 2 / 3, f1: 1 / 3 },
+    ];
+    let bestSplit = null;
+    for (const sp of splits) {
+        const s2 = [
+            { ...stageSpec, duration_days: D * sp.f0, rv_cost: [], rv_and_upgrade_coins: 0, input: { ...cleanStageInput, always_running: false, always_running_recipes: [] } },
+            { ...stageSpec, duration_days: D * sp.f1, rv_cost: mergedCost, rv_and_upgrade_coins: stageSpec.rv_and_upgrade_coins || 0, input: { ...cleanStageInput, always_running: false, always_running_recipes: [] } },
+        ];
+        const prob = JSON.parse(pkg.exact_multi_stage_problem(JSON.stringify({ stages: s2, initial_stock: initStock, relax_work_posts: false })));
+        if (!prob?.lp) continue;
+        const augLp = augmentLpWith2PhaseControl(prob, itemsByName, { noReplant, switchPenalty: 1e-6 });
+        const res = highs.solve(augLp.split('\nGeneral\n')[0] + '\nEnd\n');
+        if (res?.Status === 'Optimal' && Number.isFinite(res.ObjectiveValue)) {
+            const lpNet = res.ObjectiveValue * 86400;
+            if (!bestSplit || lpNet > bestSplit.lpNet) {
+                bestSplit = { ...sp, lpNet, prob, res };
+            }
+        }
+    }
+    if (!bestSplit || bestSplit.lpNet <= baseNet * 1.003) {
+        return { improved: false, deltaCoins: 0 };
+    }
+
+    // 3. Pruned 2-phase MILP (with lazy always_running on Phase 0 when enabled)
+    const prunedLists = pruneFromProbe(bestSplit.prob, bestSplit.res, 2, itemsByName, [basePlan, basePlan], 15);
+    const keep0 = new Set(prunedLists[0]);
+    const extraExclude0 = allBaseNames.filter(n => !keep0.has(n));
+    let checkedP0 = [];
+    let bestDecoded = null;
+    const iters = alwaysRunning ? 3 : 1;
+
+    for (let it = 0; it < iters; it++) {
+        const mipStages = [
+            {
+                ...stageSpec,
+                duration_days: D * bestSplit.f0,
+                rv_cost: [],
+                rv_and_upgrade_coins: 0,
+                input: alwaysRunning
+                    ? {
+                        ...cleanStageInput,
+                        always_running: true,
+                        always_running_recipes: checkedP0,
+                        restrict_to_checked_recipes: false,
+                        exclude: [...new Set([...(cleanStageInput.exclude || []), ...extraExclude0])],
+                    }
+                    : {
+                        ...cleanStageInput,
+                        always_running: false,
+                        always_running_recipes: prunedLists[0],
+                        restrict_to_checked_recipes: true,
+                    },
+            },
+            {
+                ...stageSpec,
+                duration_days: D * bestSplit.f1,
+                rv_cost: mergedCost,
+                rv_and_upgrade_coins: stageSpec.rv_and_upgrade_coins || 0,
+                input: {
+                    ...cleanStageInput,
+                    always_running: false,
+                    always_running_recipes: prunedLists[1],
+                    restrict_to_checked_recipes: true,
+                },
+            },
+        ];
+        const mipPayload = JSON.stringify({ stages: mipStages, initial_stock: initStock, relax_work_posts: false });
+        const mipProb = JSON.parse(pkg.exact_multi_stage_problem(mipPayload));
+        if (!mipProb?.lp) break;
+        const augMipLp = augmentLpWith2PhaseControl(mipProb, itemsByName, { noReplant, switchPenalty: 1e-6 });
+        const mipRes = highs.solve(augMipLp, { mip_rel_gap: 0.001 });
+        if (!mipRes?.Columns || !['Optimal', 'Objective target reached', 'Solution limit reached'].includes(mipRes.Status)) break;
+        const dec = JSON.parse(pkg.exact_multi_stage_plans(mipPayload, JSON.stringify({
+            values: extractColValues(mipRes, mipProb.variables),
+            proven: mipRes.Status === 'Optimal',
+            bound: mipRes.ObjectiveValue ?? 0,
+        })));
+        if (!dec?.success) break;
+        bestDecoded = dec;
+        if (!alwaysRunning) break;
+        const next = new Set(checkedP0);
+        let added = false;
+        for (const row of dec.stages?.[0]?.coin_items || []) {
+            if (row.status === 'producing' && !next.has(row.item_name)) {
+                next.add(row.item_name);
+                added = true;
+            }
+        }
+        if (!added) break;
+        checkedP0 = [...next];
+    }
+
+    if (!bestDecoded?.success || bestDecoded.stages?.length < 2) {
+        return { improved: false, deltaCoins: 0 };
+    }
+    const deltaCoins = bestDecoded.objective_coins - baseNet;
+    if (!(deltaCoins > Math.max(1, baseNet) * 0.001)) {
+        return { improved: false, deltaCoins: 0 };
+    }
+    const afterDays = D * bestSplit.f0;
+    const phase0Plan = bestDecoded.stages[0];
+    const phase1Plan = bestDecoded.stages[1];
+    const switches = computePhaseTransitionSwitches(phase0Plan, phase1Plan, afterDays);
+    if (!switches.length) {
+        return { improved: false, deltaCoins: 0 };
+    }
+    const avgRatePerSec = (basePlan.rate_per_second || 0) + deltaCoins / (D * 86400);
+    return {
+        improved: true,
+        deltaCoins,
+        split: bestSplit.tag,
+        afterDays,
+        phase0Plan,
+        phase1Plan,
+        switches,
+        avgRatePerSec,
+    };
+}
+
 export async function planMultiStage({
     pkg,
     highs,
     baseInput,
     targetRv,
     includeProcessing = false,
+    micromanagement = false,
+    micromanagementIncludeFields = false,
     stock = {},
     dailyCoinExpense = 0,
     horizonDays = null,
@@ -2604,11 +3036,13 @@ export async function planMultiStage({
         } catch (_) { /* ignore */ }
     }
     const fromRv = baseInput.home_level || baseInput.e_mode_rv || 1;
-    const toRv = Math.min(22, Math.max(fromRv + 1, targetRv));
+    const requestedToRv = Math.min(22, targetRv ?? fromRv);
+    const isFiniteHorizonOnly = micromanagement && requestedToRv <= fromRv;
+    const toRv = isFiniteHorizonOnly ? fromRv : Math.min(22, Math.max(fromRv + 1, requestedToRv));
     const priorities = baseInput.priorities || ['level_up', 'coins'];
     const nonLevelPriorities = priorities.filter(p => p !== 'level_up');
     const primaryNonLevel = nonLevelPriorities[0] || 'coins';
-    const totalSteps = 1 + (toRv - fromRv) + (includeProcessing ? 1 : 0) + (priorities.indexOf('level_up') > 0 ? 1 : 0);
+    const totalSteps = isFiniteHorizonOnly ? 2 : (1 + (toRv - fromRv) + (includeProcessing ? 1 : 0) + (priorities.indexOf('level_up') > 0 ? 1 : 0) + (micromanagement ? 1 : 0));
     let doneSteps = 0;
     const report = (stage, label) => onProgress?.({ stage, label, done: doneSteps, total: totalSteps });
 
@@ -2619,6 +3053,95 @@ export async function planMultiStage({
         level_up_strategy: false,
         prioritize_byproducts: false,
     };
+
+    const allBaseNames = Array.from(new Set(Array.from(itemsByName.keys()).map(k => k.split('#')[0])));
+
+    if (isFiniteHorizonOnly) {
+        const D = Number.isFinite(horizonDays) && horizonDays > 0 ? horizonDays : 30;
+        report('steady', `Base RV ${fromRv}`);
+        const baseHorizonInput = {
+            ...cleanBase,
+            home_level: fromRv,
+            e_mode_rv: fromRv,
+            priorities: nonLevelPriorities.length ? nonLevelPriorities : ['coins'],
+            daily_coin_expense: dailyCoinExpense,
+        };
+        const basePlan = await solve(baseHorizonInput);
+        if (!basePlan?.success) {
+            return { success: false, error: basePlan?.error || `Failed to solve RV ${fromRv}` };
+        }
+        doneSteps++;
+        report('micro', `Micromanagement RV ${fromRv} (${D}d)`);
+        const baseCoinsPerDay = (basePlan.rate_per_second || 0) * 86400;
+        const microBaseCoins = baseCoinsPerDay * D;
+        const refined = await refineStageWithMicromanagement({
+            pkg,
+            highs,
+            stageSpec: {
+                input: { ...baseHorizonInput, priorities: ['coins'] },
+                floors: [],
+                duration_days: D,
+                rv_cost: [],
+                rv_and_upgrade_coins: 0,
+            },
+            carryIn: Object.entries(stock || {}).filter(([, q]) => q > 0),
+            carryOut: [],
+            basePlan,
+            itemsByName,
+            allBaseNames,
+            noReplant: !micromanagementIncludeFields,
+            alwaysRunning: !!cleanBase.always_running,
+        });
+        doneSteps++;
+        const microNetGain = refined.improved ? refined.deltaCoins : 0;
+        const stageSwitches = refined.improved
+            ? computePhaseTransitionSwitches(refined.phase0Plan, refined.phase1Plan, refined.afterDays, {
+                existingWorkshopSwitches: computeStageSwitches(basePlan, D),
+            })
+            : computeStageSwitches(basePlan, D);
+        const stagePlan = refined.improved
+            ? { ...refined.phase0Plan, rate_per_second: refined.avgRatePerSec }
+            : basePlan;
+        const stageObj = {
+            id: `horizon_${fromRv}`,
+            kind: 'horizon',
+            rv: fromRv,
+            fromRv,
+            toRv: fromRv,
+            days: D,
+            dailyRate: (stagePlan.rate_per_second || 0) * 86400,
+            plan: stagePlan,
+            switches: stageSwitches,
+            diff: { upgrades: [], recipes: [], team: [], switches: stageSwitches },
+            microGain: microNetGain,
+            microSplit: refined.improved ? refined.split : null,
+            phases: refined.improved ? [refined.phase0Plan, refined.phase1Plan] : null,
+        };
+        report('done', 'Done');
+        return {
+            success: true,
+            route: { fromRv, toRv: fromRv, finiteHorizonDays: D },
+            stages: [stageObj],
+            summary: {
+                totalLevelUpDays: 0,
+                processingDays: 0,
+                totalDays: D,
+                totalRvCoins: 0,
+                totalUpgradeCoins: 0,
+                totalCostsCoins: 0,
+                avgIncomePerDay: (microBaseCoins + microNetGain) / D,
+                c6NetGain: 0,
+                finalDailyRate: baseCoinsPerDay,
+                microNetGain,
+                microBaseCoins,
+                micromanagement: true,
+                micromanagementIncludeFields: !!micromanagementIncludeFields,
+                optimality: null,
+                workshopSwitches: { totalSwitches: stageSwitches.reduce((n, sw) => n + (sw.count || 1), 0), stagesWithSwitches: stageSwitches.length ? 1 : 0, byFacility: {} },
+            },
+            strategyComparison: null,
+        };
+    }
 
     // Step A: Solve final steady-state plan on RV M
     const useJointModel = Boolean(includeProcessing) && typeof pkg?.exact_multi_stage_problem === 'function';
@@ -3182,9 +3705,10 @@ export async function planMultiStage({
     ]);
 
     let jointSolved = false;
+    let jm = null;
     if (useJointModel && stageSpecs.length > 0) {
         report(`proc_${toRv}`, `Joint Optimization RV ${fromRv} → ${toRv}`);
-        const jm = await solveJointMilpContinuous({
+        jm = await solveJointMilpContinuous({
             pkg,
             highs,
             stageSpecs,
@@ -3381,6 +3905,71 @@ export async function planMultiStage({
         switches: finalSwitches,
     };
 
+    let microNetGain = 0;
+    const coinsPerDayOf = (pl) => (pl?.rate_per_second || 0) * 86400;
+    let totalCoinsOutput = rushStages.reduce((s, st) => s + coinsPerDayOf(st.plan) * (Number.isFinite(st.days) ? st.days : 0), 0)
+        + processingStages.reduce((s, st) => s + coinsPerDayOf(st.plan) * st.days, 0);
+    const microBaseCoins = totalCoinsOutput;
+
+    if (micromanagement && typeof pkg?.exact_multi_stage_problem === 'function') {
+        report('micro', 'Micromanagement');
+        const finiteStages = [...rushStages, ...processingStages];
+        const jmCarry = jointSolved && jm?.decoded?.carry ? jm.decoded.carry : null;
+        for (let k = 0; k < finiteStages.length; k++) {
+            const st = finiteStages[k];
+            if (!Number.isFinite(st.days) || st.days < 1.0) continue;
+            const isProc = st.kind === 'processing';
+            const spec = !isProc && stageSpecs[k]
+                ? {
+                    input: { ...stageSpecs[k].stageInput, priorities: ['coins'] },
+                    floors: stageSpecs[k].floors || [],
+                    duration_days: st.days,
+                    rv_cost: stageSpecs[k].rvCostItems || [],
+                    rv_and_upgrade_coins: (stageSpecs[k].rvCoinCost || 0) + (stageSpecs[k].upgradeCoinCost || 0),
+                }
+                : {
+                    input: { ...finalInput, priorities: ['coins'] },
+                    floors: finalFloors || [],
+                    duration_days: st.days,
+                    rv_cost: [],
+                    rv_and_upgrade_coins: 0,
+                };
+            const carryIn = k === 0
+                ? Object.entries(stock || {}).filter(([, q]) => q > 0)
+                : (jmCarry?.[k - 1] || finiteStages[k - 1].carry || []);
+            const carryOut = k < finiteStages.length - 1
+                ? (jmCarry?.[k] || st.carry || [])
+                : [];
+            const refined = await refineStageWithMicromanagement({
+                pkg,
+                highs,
+                stageSpec: spec,
+                carryIn,
+                carryOut,
+                basePlan: st.plan,
+                itemsByName,
+                allBaseNames,
+                noReplant: !micromanagementIncludeFields,
+                alwaysRunning: !!cleanBase.always_running,
+            });
+            if (refined.improved) {
+                const existing = computeStageSwitches(st.plan, st.days, st.useWorkshopSwitching);
+                const mergedSw = computePhaseTransitionSwitches(refined.phase0Plan, refined.phase1Plan, refined.afterDays, {
+                    existingWorkshopSwitches: existing,
+                });
+                st.switches = mergedSw;
+                if (st.diff) st.diff.switches = mergedSw;
+                st.microGain = refined.deltaCoins;
+                st.microSplit = refined.split;
+                st.phases = [refined.phase0Plan, refined.phase1Plan];
+                st.plan = { ...refined.phase0Plan, rate_per_second: refined.avgRatePerSec };
+                microNetGain += refined.deltaCoins;
+            }
+        }
+        totalCoinsOutput += microNetGain;
+        doneSteps++;
+    }
+
     const stages = [...rushStages, ...processingStages, finalStage];
     for (const st of stages) {
         if (!st.switches) {
@@ -3403,13 +3992,10 @@ export async function planMultiStage({
     const totalDays = totalLevelUpDays + procDays;
     const finiteDays = Number.isFinite(totalDays) ? totalDays : 30;
     const totalHorizon = horizonDays ?? Math.max(finiteDays * 2, finiteDays + 7);
-    const coinsPerDayOf = (pl) => (pl?.rate_per_second || 0) * 86400;
-    const totalCoinsOutput = rushStages.reduce((s, st) => s + coinsPerDayOf(st.plan) * (Number.isFinite(st.days) ? st.days : 0), 0)
-        + processingStages.reduce((s, st) => s + coinsPerDayOf(st.plan) * st.days, 0);
     const avgIncomePerDay = finiteDays > 0 ? totalCoinsOutput / finiteDays : 0;
     if (processingStages.length > 0 || jointSolved) {
         const baselineTotalCoins = baselineRushCoins + finalCoinsPerDay * (Number.isFinite(procDays) ? procDays : 0);
-        c6NetGain = Math.max(0, totalCoinsOutput - baselineTotalCoins);
+        c6NetGain = Math.max(0, microBaseCoins - baselineTotalCoins);
     }
 
     const totalPrimaryOutput = rushStages.reduce((s, st) => s + primaryRatePerDay(st.plan, primaryNonLevel) * (Number.isFinite(st.days) ? st.days : 0), 0)
@@ -3482,6 +4068,10 @@ export async function planMultiStage({
             totalCostsCoins: totalRvCoins + totalUpgradeCoins,
             avgIncomePerDay,
             c6NetGain,
+            microNetGain,
+            microBaseCoins,
+            micromanagement: !!micromanagement,
+            micromanagementIncludeFields: !!micromanagementIncludeFields,
             finalDailyRate: finalCoinsPerDay,
             optimality,
             workshopSwitches,

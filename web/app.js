@@ -8796,7 +8796,7 @@ async function runFindPlan() {
         if (multiStageUi.isMultiStageActive(input, selectedHomeLevel())) {
             const msJson = await callWorker('multi_stage_plan', JSON.stringify({
                 baseInput: { ...input, aniimo: bestSetup },
-                ...multiStageUi.getSolverOptions(),
+                ...multiStageUi.getSolverOptions(input),
             }), (count) => {
                 if (count?.multiStage) {
                     if (progress) {

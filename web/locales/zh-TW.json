@@ -1320,5 +1320,15 @@
   "Click any Aniimo marked ? to set its personalities ({n} not set).": "點擊標有 ? 的伊莫以設定性格（尚有 {n} 隻未設定）。",
   "Remove one": "減少一隻",
   "{n} off": "{n} 停用",
-  "These take a rare currency to unlock. Enabled by default — untick any you don't have yet.": "需使用稀有貨幣解鎖。預設全部啟用——請取消勾選尚未擁有的配方。"
+  "These take a rare currency to unlock. Enabled by default — untick any you don't have yet.": "需使用稀有貨幣解鎖。預設全部啟用——請取消勾選尚未擁有的配方。",
+  "Micromanagement": "微調",
+  "Switch recipes mid-stage for extra coins": "階段中切換配方以賺取更多金幣",
+  "Including fields & woodlands": "包含農田與林地",
+  "Also replant crops and trees mid-stage": "階段中也重新種植作物與樹木",
+  "Micromanagement bonus": "微調加成",
+  "Horizon": "規劃週期",
+  "30-day plan": "30天規劃",
+  "Base RV {rv} income": "基礎 RV {rv} 收益",
+  "Start {item}": "開始 {item}",
+  "Stop {item}": "停止 {item}"
 }

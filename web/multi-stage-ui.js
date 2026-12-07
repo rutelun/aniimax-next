@@ -80,6 +80,8 @@ function loadState() {
             return {
                 targetRv: Number(parsed.targetRv) || 0,
                 includeProcessing: !!parsed.includeProcessing,
+                micromanagement: !!parsed.micromanagement,
+                micromanagementIncludeFields: !!parsed.micromanagementIncludeFields,
                 dailyCoinExpense: Math.max(0, Number(parsed.dailyCoinExpense) || 0),
                 coinsHave: Math.max(0, Number(parsed.coinsHave) || 0),
                 sandHave: 0,
@@ -88,7 +90,7 @@ function loadState() {
             };
         }
     } catch (_) { /* ignore storage errors */ }
-    return { targetRv: 0, includeProcessing: false, dailyCoinExpense: 0, coinsHave: 0, sandHave: 0, woodHave: 0, stock: {} };
+    return { targetRv: 0, includeProcessing: false, micromanagement: false, micromanagementIncludeFields: false, dailyCoinExpense: 0, coinsHave: 0, sandHave: 0, woodHave: 0, stock: {} };
 }
 
 function saveState(state) {
@@ -659,6 +661,46 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         const toggleEl = document.getElementById('ms-c6-toggle');
         const titleEl = document.getElementById('ms-c6-title');
         const subEl = document.getElementById('ms-c6-sub');
+        const microToggleEl = document.getElementById('ms-micro-toggle');
+        const microTitleEl = document.getElementById('ms-micro-title');
+        const microSubEl = document.getElementById('ms-micro-sub');
+        const microFieldsRow = document.getElementById('ms-micro-fields-row');
+        const microFieldsToggleEl = document.getElementById('ms-micro-fields-toggle');
+        const microFieldsTitleEl = document.getElementById('ms-micro-fields-title');
+        const microFieldsSubEl = document.getElementById('ms-micro-fields-sub');
+
+        if (microToggleEl) {
+            microToggleEl.disabled = false;
+            microToggleEl.checked = !!state.micromanagement;
+            microToggleEl.closest('.ux-switch-row')?.classList.remove('disabled');
+            if (!microToggleEl.dataset.msWired) {
+                microToggleEl.dataset.msWired = '1';
+                microToggleEl.addEventListener('change', (e) => {
+                    state.micromanagement = !!e.target.checked;
+                    saveState(state);
+                    enhancePriorityList(null, getHomeLevel());
+                    onChange?.();
+                });
+            }
+        }
+        if (microTitleEl) microTitleEl.textContent = translate('Micromanagement');
+        if (microSubEl) microSubEl.textContent = translate('Switch recipes mid-stage for extra coins');
+        if (microFieldsRow) microFieldsRow.hidden = !state.micromanagement;
+        if (microFieldsToggleEl) {
+            microFieldsToggleEl.disabled = !state.micromanagement;
+            microFieldsToggleEl.checked = !!state.micromanagementIncludeFields;
+            if (!microFieldsToggleEl.dataset.msWired) {
+                microFieldsToggleEl.dataset.msWired = '1';
+                microFieldsToggleEl.addEventListener('change', (e) => {
+                    state.micromanagementIncludeFields = !!e.target.checked;
+                    saveState(state);
+                    onChange?.();
+                });
+            }
+        }
+        if (microFieldsTitleEl) microFieldsTitleEl.textContent = translate('Including fields & woodlands');
+        if (microFieldsSubEl) microFieldsSubEl.textContent = translate('Also replant crops and trees mid-stage');
+
         if (!tabsEl) return;
 
         const isMax = curRv >= 22;
@@ -1314,7 +1356,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             });
         });
 
-        if (!cards.length) {
+        if (!cards.length && !stageSwitches.length) {
             card.hidden = true;
             return;
         }
@@ -1333,14 +1375,18 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         };
 
         stageSwitches.forEach((sw) => {
-            const fromName = formatName(sw.fromItem);
-            const toName = formatName(sw.toItem);
+            const fromName = sw.fromItem ? formatName(sw.fromItem) : null;
+            const toName = sw.toItem ? formatName(sw.toItem) : null;
             const countTxt = (sw.count || 1) > 1 ? ` ×${sw.count}` : '';
             const slotLabel = sw.buildingNum ? `#${sw.buildingNum}` : '';
-            const swKey = `sw:${sw.recurringDaily ? 'd' : 'f'}:${sw.afterHours}:${sw.facility}:${sw.buildingNum || 0}:${sw.fromItem}:${sw.toItem}`;
+            const swKey = `sw:${sw.recurringDaily ? 'd' : 'f'}:${sw.afterHours}:${sw.facility}:${sw.buildingNum || 0}:${sw.fromItem || ''}:${sw.toItem || ''}`;
             const swGroupId = `sw:${sw.recurringDaily ? 'daily:' : ''}${String(sw.afterHours).padStart(6, '0')}`;
             const timeLabel = formatSwitchAfter(sw.afterHours, sw.recurringDaily);
-            const swMeta = stageRecipeMeta[`${sw.facility}|${sw.toItem}`] || stageRecipeMeta[sw.toItem] || null;
+            const targetItem = sw.toItem || sw.fromItem;
+            const swMeta = stageRecipeMeta[`${sw.facility}|${targetItem}`] || stageRecipeMeta[targetItem] || null;
+            const primaryTitle = fromName && toName
+                ? `${fromName} → ${toName}`
+                : (toName ? translate('Start {item}').replace('{item}', toName) : translate('Stop {item}').replace('{item}', fromName));
             cards.push({
                 cat: 'Switches',
                 group: swGroupId,
@@ -1348,13 +1394,13 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 switchAfterHours: sw.afterHours,
                 tagCls: 'rec',
                 facIconName: sw.facility,
-                fromSpriteId: sw.fromItem,
-                spriteId: sw.toItem,
+                fromSpriteId: sw.fromItem || undefined,
+                spriteId: sw.toItem || sw.fromItem,
                 count: sw.count || 1,
                 slotLabel,
                 meta: swMeta,
-                itemName: toName,
-                primaryTitle: `${fromName} → ${toName}`,
+                itemName: toName || fromName,
+                primaryTitle,
                 subtitle: `${translate(sw.facility)}${slotLabel ? ` ${slotLabel}` : ''}${countTxt} · ${timeLabel}`,
                 done: !!doneSet?.has(swKey),
                 onToggle: () => {
@@ -1948,21 +1994,66 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         const unitLbl = translate(rateUnit === 'hour' ? 'hour' : 'day');
         const altDiv = rateUnit === 'hour' ? 1 : 24;
         const altLbl = translate(rateUnit === 'hour' ? 'day' : 'hour');
+        const fromRv = result.route.fromRv;
         const toRv = result.route.toRv;
+        const isHorizonOnly = fromRv === toRv;
         const hasProc = s.processingDays > 0;
         const totalDaysValid = Number.isFinite(s.totalDays) && s.totalDays > 0;
         const bonusPerDay = (s.c6NetGain > 0 && totalDaysValid) ? s.c6NetGain / s.totalDays : 0;
-        const baselineTotal = totalDaysValid ? ((s.avgIncomePerDay || 0) * s.totalDays - (s.c6NetGain || 0)) : 0;
+        const baselineTotal = totalDaysValid ? ((s.avgIncomePerDay || 0) * s.totalDays - (s.c6NetGain || 0) - (s.microNetGain || 0)) : 0;
         const bonusPct = (s.c6NetGain > 0 && baselineTotal > 1e-6) ? (s.c6NetGain / baselineTotal) * 100 : 0;
         const bonusBadge = bonusPct >= 0.05 ? `+${bonusPct.toFixed(1).replace(/\.0$/, '')}%` : '';
         const bonusMain = bonusPerDay > 0 ? `+${formatCompact(bonusPerDay / unitDiv)}` : '0';
         const bonusSub = bonusPerDay > 0 ? `+${formatCompact(bonusPerDay / altDiv)} / ${altLbl} · +${formatCompact(s.c6NetGain)}` : '';
 
+        const microNetGain = s.microNetGain || 0;
+        const microPerDay = (microNetGain > 0 && totalDaysValid) ? microNetGain / s.totalDays : 0;
+        const microBase = (s.microBaseCoins > 0) ? s.microBaseCoins : baselineTotal;
+        const microPct = (microNetGain > 0 && microBase > 1e-6) ? (microNetGain / microBase) * 100 : 0;
+        const microBadge = microPct >= 0.05 ? `+${microPct.toFixed(1).replace(/\.0$/, '')}%` : '';
+        const microMain = microPerDay > 0 ? `+${formatCompact(microPerDay / unitDiv)}` : '0';
+        const microSub = microPerDay > 0 ? `+${formatCompact(microPerDay / altDiv)} / ${altLbl} · +${formatCompact(microNetGain)}` : '';
+        const microKpi = {
+            lbl: translate('Micromanagement bonus'),
+            val: microMain,
+            unit: microPerDay > 0 ? `/ ${unitLbl}` : '',
+            badge: microBadge,
+            sub: microSub,
+            tone: microPerDay > 0 ? 'accent' : 'neutral',
+            tip: microPerDay > 0
+                ? `+${formatCompact(microNetGain)} (+${formatCompact(microPerDay / 24)} / ${translate('hour')} · +${formatCompact(microPerDay)} / ${translate('day')}${microBadge ? ` · ${microBadge}` : ''})`
+                : translate('Micromanagement bonus'),
+        };
+
         const ICO_RV = '<svg class="kpi-sub-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5l4.2 4.5H9.5v6.5h-3V7H3.8L8 2.5z" fill="currentColor"/></svg>';
         const ICO_PROC = '<svg class="kpi-sub-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 6A5 5 0 0 0 4.2 4.2L2.8 2.8v4h4L5.3 5.3A3.5 3.5 0 0 1 11.5 6H13zm-10 4a5 5 0 0 0 8.8 1.8l1.4 1.4v-4h-4l1.5 1.5A3.5 3.5 0 0 1 4.5 10H3z" fill="currentColor"/></svg>';
         const ICO_UPG = '<svg class="kpi-sub-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.7 4.3a3.5 3.5 0 0 1-4.6 4.6L4.4 13.6a1.1 1.1 0 0 1-1.6-1.6l4.7-4.7a3.5 3.5 0 0 1 4.6-4.6L10.3 4.5l1.2 1.2 1.8-1.4h.4z" fill="currentColor"/></svg>';
 
-        const kpis = [
+        const kpis = isHorizonOnly ? [
+            {
+                lbl: translate('Horizon'),
+                val: formatDurationDays(s.totalDays),
+                tone: 'neutral',
+                tip: `${translate('Horizon')}: ${formatDurationDays(s.totalDays)}`,
+            },
+            {
+                lbl: translate('Avg income'),
+                val: formatCompact((s.avgIncomePerDay || 0) / unitDiv),
+                unit: `/ ${unitLbl}`,
+                sub: `${formatCompact((s.avgIncomePerDay || 0) / altDiv)} / ${altLbl}`,
+                tone: 'accent',
+                tip: `${translate('Avg income')}: ${formatCompact((s.avgIncomePerDay || 0) / 24)} / ${translate('hour')} · ${formatCompact(s.avgIncomePerDay || 0)} / ${translate('day')}`,
+            },
+            microKpi,
+            {
+                lbl: translate('Base RV {rv} income').replace('{rv}', String(toRv)),
+                val: formatCompact((s.finalDailyRate || 0) / unitDiv),
+                unit: `/ ${unitLbl}`,
+                sub: `${formatCompact((s.finalDailyRate || 0) / altDiv)} / ${altLbl}`,
+                tone: 'neutral',
+                tip: `${translate('Base RV {rv} income').replace('{rv}', String(toRv))}: ${formatCompact((s.finalDailyRate || 0) / 24)} / ${translate('hour')} · ${formatCompact(s.finalDailyRate || 0)} / ${translate('day')}`,
+            },
+        ] : [
             {
                 lbl: hasProc ? translate('Total time') : translate('Time to RV {rv}').replace('{rv}', String(toRv)),
                 val: formatDurationDays(s.totalDays),
@@ -2003,6 +2094,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                     ? `+${formatCompact(s.c6NetGain)} (+${formatCompact(bonusPerDay / 24)} / ${translate('hour')} · +${formatCompact(bonusPerDay)} / ${translate('day')}${bonusBadge ? ` · ${bonusBadge}` : ''})`
                     : translate('Stockpile bonus'),
             },
+            ...(s.micromanagement || microNetGain > 0 ? [microKpi] : []),
             {
                 lbl: translate('RV {rv} income').replace('{rv}', String(toRv)),
                 val: formatCompact((s.finalDailyRate || 0) / unitDiv),
@@ -2033,7 +2125,11 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         card.hidden = false;
 
         const routeEl = document.getElementById('ms-route-label');
-        if (routeEl) routeEl.textContent = `RV ${result.route.fromRv} → ${result.route.toRv}`;
+        if (routeEl) {
+            routeEl.textContent = result.route.fromRv === result.route.toRv
+                ? `RV ${result.route.fromRv} · ${formatDurationDays(result.summary?.totalDays ?? 30)}`
+                : `RV ${result.route.fromRv} → ${result.route.toRv}`;
+        }
 
         renderKpis(result);
 
@@ -2041,6 +2137,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             const sub = st.subStageCount > 1 ? ` (${st.subStageIndex}/${st.subStageCount})` : '';
             if (st.kind === 'level_up') return [`RV ${st.fromRv} → ${st.toRv}${sub}`, formatDurationDays(st.days)];
             if (st.kind === 'processing') return [`RV ${st.rv} · ${translate('Spend stock')}${sub}`, `${formatDurationDays(st.days)} · +${formatCompact(st.netGain)}`];
+            if (st.kind === 'horizon') return [`RV ${st.rv} · ${translate('30-day plan')}`, `${formatDurationDays(st.days)}${st.microGain > 0 ? ` · +${formatCompact(st.microGain)}` : ''}`];
             return [`RV ${st.rv} · ${translate('Ongoing')}`, `∞ · ${translate('by priorities')}`];
         };
 
@@ -2285,20 +2382,30 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             try { localStorage.removeItem(STORAGE_KEY); } catch (_) { /* ignore */ }
         },
         isMultiStageActive: (input, curRv) => {
-            if (!input?.priorities?.includes('level_up') || curRv >= 22) return false;
-            const { target } = normalizeTargetRv(curRv);
-            return target > curRv;
+            const hasLevelUp = !!input?.priorities?.includes('level_up') && curRv < 22;
+            if (hasLevelUp) {
+                const { target } = normalizeTargetRv(curRv);
+                return target > curRv;
+            }
+            if (state.micromanagement && (!input?.currency || input.currency === 'coins')) {
+                return true;
+            }
+            return false;
         },
-        getSolverOptions: () => {
+        getSolverOptions: (input = null) => {
             const curRv = getHomeLevel();
             const { target } = normalizeTargetRv(curRv);
             const combinedStock = { ...state.stock };
             if (state.coinsHave > 0) combinedStock.coins = state.coinsHave;
             if (state.sandHave > 0) combinedStock.mineral_sand = state.sandHave;
             if (state.woodHave > 0) combinedStock.wood_block = state.woodHave;
+            const hasLevelUp = input ? !!input.priorities?.includes('level_up') : true;
+            const isHorizonOnly = curRv >= 22 || !hasLevelUp;
             return {
-                targetRv: target,
-                includeProcessing: state.includeProcessing,
+                targetRv: isHorizonOnly ? curRv : target,
+                includeProcessing: isHorizonOnly ? false : state.includeProcessing,
+                micromanagement: !!state.micromanagement,
+                micromanagementIncludeFields: !!state.micromanagementIncludeFields,
                 stock: combinedStock,
                 dailyCoinExpense: state.dailyCoinExpense,
             };

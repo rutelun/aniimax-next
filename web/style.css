@@ -5927,6 +5927,7 @@ dialog.backpack-modal::backdrop { background: rgba(0,0,0,0.6); }
 .tabs.compact.locked { opacity: 0.45; pointer-events: none; }
 
 .ux-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; cursor: pointer; }
+.ux-switch-subrow { margin-top: 0.55rem; padding-top: 0.55rem; padding-left: 0.75rem; border-top: 1px dashed color-mix(in srgb, var(--border) 60%, transparent); }
 .ux-switch-row.disabled { opacity: 0.45; cursor: not-allowed; }
 .ux-switch-text { display: flex; flex-direction: column; gap: 0.12rem; }
 .ux-switch-title { font-size: 0.84rem; font-weight: 600; color: var(--text); line-height: 1.3; }

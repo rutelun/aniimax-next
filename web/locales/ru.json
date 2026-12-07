@@ -1463,5 +1463,15 @@
   "Click any Aniimo marked ? to set its personalities ({n} not set).": "Нажмите на Aniimo со значком ?, чтобы указать характеры (не указаны у {n}).",
   "Remove one": "Убрать один",
   "{n} off": "{n} выкл.",
-  "These take a rare currency to unlock. Enabled by default — untick any you don't have yet.": "Открываются за редкую валюту. Включены по умолчанию — снимите галочку с тех, которых у вас ещё нет."
+  "These take a rare currency to unlock. Enabled by default — untick any you don't have yet.": "Открываются за редкую валюту. Включены по умолчанию — снимите галочку с тех, которых у вас ещё нет.",
+  "Micromanagement": "Микроменеджмент",
+  "Switch recipes mid-stage for extra coins": "Переключение рецептов в процессе для доп. профита",
+  "Including fields & woodlands": "Включая поля и леса",
+  "Also replant crops and trees mid-stage": "Также пересаживать культуры и деревья в процессе",
+  "Micromanagement bonus": "Бонус микроменеджмента",
+  "Horizon": "Горизонт",
+  "30-day plan": "План на 30д",
+  "Base RV {rv} income": "Базовый доход RV {rv}",
+  "Start {item}": "Запустить {item}",
+  "Stop {item}": "Остановить {item}"
 }
