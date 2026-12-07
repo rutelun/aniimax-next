@@ -4580,7 +4580,11 @@ async function refineStageWithMicromanagement({
             }
             return {
                 ...st,
-                input: recs.size > 0 ? { ...st.input, include_recipes: [...recs] } : st.input,
+                input: {
+                    ...st.input,
+                    relax_pair_coverage: false,
+                    ...(recs.size > 0 ? { include_recipes: [...recs] } : {}),
+                },
             };
         });
         const exactPayload = JSON.stringify({ stages: activeStages, initial_stock: initStock, relax_work_posts: false });
@@ -4615,6 +4619,8 @@ async function refineStageWithMicromanagement({
             mip_rel_gap: 0.001,
             mip_max_nodes: 256,
             mip_heuristic_effort: 0.3,
+            mip_pscost_minreliable: 2,
+            mip_heuristic_run_feasibility_jump: false,
             mipIterations: 60000,
         });
         if (!exactSol) {
@@ -4623,8 +4629,20 @@ async function refineStageWithMicromanagement({
                 mip_rel_gap: 0.002,
                 mip_max_nodes: 256,
                 mip_heuristic_effort: 0.35,
+                mip_pscost_minreliable: 2,
+                mip_heuristic_run_feasibility_jump: false,
                 mipIterations: 100000,
             }, warmVec);
+        }
+        if (!exactSol && !isRoster) {
+            exactSol = await runMip(exactProb, baseExactLp, {
+                mip_rel_gap: 0.002,
+                mip_max_nodes: 128,
+                mip_heuristic_effort: 0.35,
+                mip_pscost_minreliable: 2,
+                mip_heuristic_run_feasibility_jump: false,
+                mipIterations: 80000,
+            });
         }
         if (!exactSol) return null;
         const upperBound = Number.isFinite(relaxedSol.upper)
@@ -4648,7 +4666,7 @@ async function refineStageWithMicromanagement({
             ...stageSpec,
             floors: relaxedFloors,
             rv_cost: mergedCost,
-            input: { ...cleanStageInput, always_running: false, always_running_recipes: [] },
+            input: { ...cleanStageInput, always_running: false, always_running_recipes: [], relax_pair_coverage: true },
         }],
         initial_stock: initStock,
         relax_work_posts: isRoster,
@@ -4723,6 +4741,7 @@ async function refineStageWithMicromanagement({
                     always_running: alwaysRunning,
                     always_running_recipes: alwaysRunning ? checked : [],
                     restrict_to_checked_recipes: false,
+                    relax_pair_coverage: isRoster,
                     ...pruneOpts,
                 },
             }];
@@ -4735,11 +4754,11 @@ async function refineStageWithMicromanagement({
             if (!prob?.lp) break;
             const sol = await runMip(prob, prob.lp, seedOnlyBase1
                 ? {
-                    mip_rel_gap: 0.004,
-                    mip_max_nodes: 96,
+                    mip_rel_gap: 0.01,
+                    mip_max_nodes: 24,
                     mip_pscost_minreliable: 2,
                     mip_heuristic_run_feasibility_jump: false,
-                    mipIterations: 50000,
+                    mipIterations: 20000,
                 }
                 : {
                     mip_rel_gap: isRoster ? 0.004 : 0.001,
@@ -4798,13 +4817,16 @@ async function refineStageWithMicromanagement({
     //    is not artificially penalized or inflating optimality gaps.
     const switchPenalty = Math.max(0.005, (baseNet / 86400) * 1e-5);
     const screenOpts = (K) => ({
-        mip_rel_gap: isRoster ? 0.004 : (K <= 2 ? 0.0015 : 0.002),
-        mip_max_nodes: isRoster ? (K <= 2 ? 96 : 64) : (K <= 2 ? 128 : 96),
+        mip_rel_gap: isRoster ? 0.004 : (K <= 2 ? 0.0025 : 0.003),
+        mip_max_nodes: isRoster ? (K <= 2 ? 96 : 64) : (K <= 2 ? 72 : 56),
         mip_heuristic_effort: 0.25,
         mip_pscost_minreliable: 2,
         mip_heuristic_run_feasibility_jump: false,
-        mipIterations: isRoster ? (K <= 2 ? 70000 : 50000) : (K <= 2 ? 80000 : 70000),
+        mipIterations: isRoster ? (K <= 2 ? 70000 : 50000) : (K <= 2 ? 45000 : 35000),
     });
+    const usesPairRelax = (prob, vals) => Boolean(
+        prob?.variable_keys?.some((k, i) => k && k.includes(':pair_relax:') && (vals?.[i] ?? 0) > 0.5)
+    );
 
     const fixOtherPhaseInts = (lpStr, prob, vals, freePhaseIdx, noReplantMode = false) => {
         const genIdx = lpStr.indexOf('\nGeneral\n');
@@ -4847,6 +4869,7 @@ async function refineStageWithMicromanagement({
         pruneOverride = pruneOpts,
         warmByKey = null,
         minCoinsNeeded = 0,
+        screenedObj = 0,
     } = {}) => {
         const K = fracs.length;
         const tag = fracs.map(f => String(Math.round(f * 100))).join('/');
@@ -4872,6 +4895,7 @@ async function refineStageWithMicromanagement({
                     always_running: enforceP0AlwaysRunning && idx === 0,
                     always_running_recipes: (enforceP0AlwaysRunning && idx === 0) ? checkedP0 : [],
                     restrict_to_checked_recipes: false,
+                    relax_pair_coverage: true,
                     ...pruneOverride,
                 },
             }));
@@ -4905,16 +4929,26 @@ async function refineStageWithMicromanagement({
                         const m = k && /^s\d+:(.+)$/.exec(k);
                         return m ? (base1S0Map.get(m[1]) ?? 0) : 0;
                     });
-                const sweepOpts = {
-                    mip_rel_gap: K <= 2 ? 0.003 : 0.004,
-                    mip_max_nodes: K <= 2 ? 72 : 48,
-                    mip_heuristic_effort: 0.3,
-                    mip_pscost_minreliable: 2,
-                    mip_heuristic_run_feasibility_jump: false,
-                    mipIterations: K <= 2 ? 50000 : 30000,
-                };
+                const sweepOpts = enforceP0AlwaysRunning
+                    ? {
+                        mip_rel_gap: K <= 2 ? 0.003 : 0.004,
+                        mip_max_nodes: K <= 2 ? 72 : 48,
+                        mip_heuristic_effort: 0.3,
+                        mip_pscost_minreliable: 2,
+                        mip_heuristic_run_feasibility_jump: false,
+                        mipIterations: K <= 2 ? 50000 : 30000,
+                    }
+                    : {
+                        mip_rel_gap: K <= 2 ? 0.0035 : 0.005,
+                        mip_max_nodes: K <= 2 ? 56 : 36,
+                        mip_heuristic_effort: 0.25,
+                        mip_pscost_minreliable: 2,
+                        mip_heuristic_run_feasibility_jump: false,
+                        mipIterations: K <= 2 ? 40000 : 24000,
+                    };
                 let bestSweep = null;
                 let prevP0Obj = -Infinity;
+                let firstP1Obj = -Infinity;
                 if (enforceP0AlwaysRunning && warmByKey?.size) {
                     // During always_running verification, warmByKey already holds the winning phases;
                     // re-optimize Phase 0 under always_running first, then optionally polish Phase K-1.
@@ -4932,13 +4966,15 @@ async function refineStageWithMicromanagement({
                         if (subSol && (!bestSweep || subSol.objective > bestSweep.objective + 1e-6)) {
                             bestSweep = subSol;
                             curVals = subSol.values;
+                            if (fp === K - 1) firstP1Obj = subSol.objective;
                             if (fp === 0) prevP0Obj = subSol.objective;
                         }
                     }
                 }
                 const matchedPrevIter = enforceP0AlwaysRunning && it > 0 && bestSweep
                     && Number.isFinite(prevIterObj) && bestSweep.objective >= prevIterObj - Math.max(1e-4, Math.abs(prevIterObj) * 0.0005);
-                if (bestSweep && prevP0Obj > -Infinity && (K <= 2 || enforceP0AlwaysRunning) && !matchedPrevIter) {
+                const p0MovedEnough = enforceP0AlwaysRunning || firstP1Obj === -Infinity || prevP0Obj > firstP1Obj * 1.001;
+                if (bestSweep && prevP0Obj > -Infinity && (K <= 2 || enforceP0AlwaysRunning) && !matchedPrevIter && p0MovedEnough) {
                     const skipPol = enforceP0AlwaysRunning && it > 0 && bestSweep.proven;
                     if (!skipPol) {
                         const polLp = fixOtherPhaseInts(augMipLp, mipProb, curVals, K - 1, noReplantOverride);
@@ -4950,50 +4986,54 @@ async function refineStageWithMicromanagement({
                     }
                 }
                 // On iter 0 of always_running verification, check if bestSweep introduces new Phase-0
-                // coin_items before spending time on jointSol + exact repair; if so, expand checkedP0
-                // and jump straight to the final iteration with warm-start from bestSweep.
+                // recipes directly from stage_recipe_vars[0] (works even with relax_pair_coverage/work_posts)
+                // before spending time on jointSol + exact repair; if so, expand checkedP0 and jump to iter 1.
                 if (enforceP0AlwaysRunning && it + 1 < iters && bestSweep?.values?.length) {
-                    try {
-                        const quickDec = JSON.parse(pkg.exact_multi_stage_plans(mipPayload, JSON.stringify({
-                            values: bestSweep.values,
-                            proven: false,
-                            bound: lpCoins / 86400,
-                        })));
-                        const nextP0 = new Set(checkedP0);
-                        let addedP0 = false;
-                        for (const row of quickDec?.stages?.[0]?.coin_items || []) {
-                            if (row.status === 'producing' && !nextP0.has(row.item_name)) {
-                                nextP0.add(row.item_name);
+                    const nextP0 = new Set(checkedP0);
+                    let addedP0 = false;
+                    for (const [name, vIdx] of mipProb.stage_recipe_vars?.[0] || []) {
+                        if ((bestSweep.values[vIdx] ?? 0) > 1e-6) {
+                            const bn = cleanRecipeName(name);
+                            if (bn && !nextP0.has(bn)) {
+                                nextP0.add(bn);
                                 addedP0 = true;
                             }
                         }
-                        if (addedP0) {
-                            checkedP0 = [...nextP0];
-                            if (mipProb.variable_keys?.length) {
-                                warmByKey = new Map();
-                                for (let vi = 0; vi < mipProb.variable_keys.length; vi++) {
-                                    const vk = mipProb.variable_keys[vi];
-                                    if (vk) warmByKey.set(vk, bestSweep.values[vi] ?? 0);
-                                }
+                    }
+                    if (addedP0) {
+                        checkedP0 = [...nextP0];
+                        if (mipProb.variable_keys?.length) {
+                            warmByKey = new Map();
+                            for (let vi = 0; vi < mipProb.variable_keys.length; vi++) {
+                                const vk = mipProb.variable_keys[vi];
+                                if (vk) warmByKey.set(vk, bestSweep.values[vi] ?? 0);
                             }
-                            continue;
                         }
-                    } catch (_) { /* proceed normally */ }
+                        continue;
+                    }
                 }
                 const sweepGapToLp = bestSweep && lpCoins > 1e-6
                     ? Math.max(0, (lpCoins - bestSweep.objective * 86400) / lpCoins)
                     : 1;
                 const sweepMissedGain = !bestSweep || bestSweep.objective * 86400 <= baseNet + minGainPerMoment(baseNet);
+                const matchedScreened = enforceP0AlwaysRunning && screenedObj > 0 && bestSweep
+                    && bestSweep.objective >= screenedObj * 0.996;
                 // On iter > 0, if Phase-0 sweep already matched iter 0's jointSol objective, adding the
                 // extra checkedP0 constraints did not degrade the solution; reuse iter 0's valid upper bound
-                // instead of re-running the full joint MIP.
+                // instead of re-running the full joint MIP. Also skip joint polish on large roster models
+                // when sweep already matched >= 99.6% of the screened objective.
                 const runJointPolish = !bestSweep
-                    || (enforceP0AlwaysRunning && !matchedPrevIter && sweepGapToLp > 0.002)
-                    || (K === 2 && noReplantOverride && sweepMissedGain && (fracs[0] >= 0.7 || fracs[0] <= 0.3));
+                    || (enforceP0AlwaysRunning && !matchedPrevIter && !matchedScreened && sweepGapToLp > 0.002)
+                    || (K === 2 && noReplantOverride && sweepMissedGain && sweepGapToLp > 0.01 && (fracs[0] >= 0.7 || fracs[0] <= 0.3));
                 if (runJointPolish) {
+                    const largeRosterMip = isRoster && (mipProb.variables || 0) > 2200;
                     const jointOpts = enforceP0AlwaysRunning
-                        ? { ...opts, mip_max_nodes: K <= 2 ? 96 : 64, mipIterations: K <= 2 ? 65000 : 50000 }
-                        : { ...opts, mip_max_nodes: 48, mipIterations: 35000 };
+                        ? {
+                            ...opts,
+                            mip_max_nodes: largeRosterMip ? 48 : (K <= 2 ? 96 : 64),
+                            mipIterations: largeRosterMip ? 35000 : (K <= 2 ? 65000 : 50000),
+                        }
+                        : { ...opts, mip_max_nodes: 32, mipIterations: 20000 };
                     const jointSol = await runMip(mipProb, augMipLp, jointOpts, curVals);
                     if (jointSol && (!bestSweep || jointSol.objective >= bestSweep.objective - 1e-6)) {
                         mipSol = { ...jointSol, upperIsPenalized: Number.isFinite(jointSol.upper) };
@@ -5032,8 +5072,8 @@ async function refineStageWithMicromanagement({
             let effUpperIsPenalized = Boolean(mipSol.upperIsPenalized ?? Number.isFinite(mipSol.upper));
             let effObj = mipSol.objective;
             let effProven = Boolean(mipSol.proven);
-            if (isRoster) {
-                // Skip exact work-post repair if even the relaxed solution cannot beat baseNet.
+            if (isRoster || usesPairRelax(mipProb, mipSol.values)) {
+                // Skip exact work-post / pair-coverage repair if even the relaxed solution cannot beat baseNet.
                 if (Number.isFinite(mipSol.objective) && mipSol.objective * 86400 <= baseNet * 0.995) {
                     break;
                 }
@@ -5169,9 +5209,11 @@ async function refineStageWithMicromanagement({
 
     let currentBest = pickOptimalWithReduction(bestByMoments);
 
-    // Build tighter focused recipe pruning from basePlan + significant LP primal + Level-1 winners.
+    // Build tighter focused recipe & variant pruning from basePlan + significant LP primal + Level-1 winners.
     const buildFocusedPrune = (extraCands = []) => {
         const focused = new Set();
+        const activeVars = new Set();
+        const electricRecipes = new Set();
         const q = [];
         const addR = (raw) => {
             const bn = cleanRecipeName(raw);
@@ -5183,17 +5225,33 @@ async function refineStageWithMicromanagement({
                 if (b && !focused.has(b)) { focused.add(b); q.push(b); }
             }
         };
+        const collectPlanVariants = (pl) => {
+            for (const row of pl?.coin_items || []) {
+                if (row.status !== 'producing' || !row.item_name) continue;
+                addR(row.item_name);
+                if (row.electric_level != null) electricRecipes.add(cleanRecipeName(row.item_name));
+            }
+            if (isRoster) {
+                for (const rt of pl?.roster_routes || []) {
+                    if (rt?.item && rt.member != null) activeVars.add(`${rt.item}__by${rt.member}`);
+                }
+            }
+        };
         for (const s of extraSeeds) addR(s);
         for (const n of Object.keys(stageSpec.input?.season_crop_minimums || {})) addR(n);
-        for (const row of basePlan?.coin_items || []) if (row.status === 'producing') addR(row.item_name);
+        collectPlanVariants(basePlan);
         for (const [name, vIdx] of lpProbeProb.stage_recipe_vars?.[0] || []) {
             const primal = lpProbeSol?.colPrimal ? (lpProbeSol.colPrimal[vIdx] ?? 0) : (lpProbeSol?.Columns?.['x' + vIdx]?.Primal ?? 0);
-            if (primal > 1e-4) addR(name);
+            if (primal > 1e-4) {
+                addR(name);
+                if (isRoster) {
+                    activeVars.add(name);
+                    if (name.includes('__electric')) electricRecipes.add(cleanRecipeName(name));
+                }
+            }
         }
         for (const r of [...level1Res, ...extraCands]) {
-            for (const ph of r?.phases || []) {
-                for (const row of ph?.coin_items || []) if (row.status === 'producing') addR(row.item_name);
-            }
+            for (const ph of r?.phases || []) collectPlanVariants(ph);
         }
         while (q.length && itemsByName) {
             const cur = q.shift();
@@ -5201,10 +5259,30 @@ async function refineStageWithMicromanagement({
             const list = Array.isArray(mats) ? mats : (mats ? Object.keys(mats) : []);
             for (const m of list) if (itemsByName.has(m)) addR(m);
         }
-        if (focused.size === 0 || focused.size >= keepRecipes.length) return pruneOpts;
-        const fVars = keepVariants?.length
-            ? keepVariants.filter(v => focused.has(cleanRecipeName(v)))
-            : null;
+        if (focused.size === 0) return pruneOpts;
+        let fVars = null;
+        if (isRoster && keepVariants?.length) {
+            const keepSet = new Set(activeVars);
+            const bestDualByBase = new Map();
+            for (const [name, vIdx] of lpProbeProb.stage_recipe_vars?.[0] || []) {
+                const bn = cleanRecipeName(name);
+                if (!focused.has(bn)) continue;
+                if (name.includes('__electric')) {
+                    if (electricRecipes.has(bn)) keepSet.add(name);
+                    continue;
+                }
+                const dual = lpProbeSol?.colDual ? (lpProbeSol.colDual[vIdx] ?? -1e9) : (lpProbeSol?.Columns?.['x' + vIdx]?.Dual ?? -1e9);
+                const prev = bestDualByBase.get(bn);
+                if (!prev || dual > prev[1]) bestDualByBase.set(bn, [name, dual]);
+            }
+            for (const [name] of bestDualByBase.values()) keepSet.add(name);
+            fVars = keepVariants.filter(v => focused.has(cleanRecipeName(v)) && keepSet.has(v));
+        } else if (keepVariants?.length) {
+            fVars = keepVariants.filter(v => focused.has(cleanRecipeName(v)));
+        }
+        if (focused.size >= keepRecipes.length && (!fVars || !keepVariants || fVars.length >= keepVariants.length)) {
+            return pruneOpts;
+        }
         return {
             include_recipes: [...focused],
             ...(fVars?.length ? { include_variants: fVars } : {}),
@@ -5237,8 +5315,11 @@ async function refineStageWithMicromanagement({
     }
 
     // Level 4: 4 switch moments (K = 5, 20% x 5) — only if Level 3 won AND LP headroom > 0.3%
+    // (and on custom rosters, Level 3 showed strong marginal gain > 3x threshold over Level 2).
     const refCoinsFor4 = currentBest.relaxedCoins ?? currentBest.coins;
-    if (currentBest.moments >= 3 && lpCoins > refCoinsFor4 + minGainPerMoment(currentBest.coins)) {
+    const l3MarginalGain = currentBest.coins - (bestByMoments.get(2)?.coins ?? bestByMoments.get(1)?.coins ?? baseNet);
+    const rosterStrongL3 = !isRoster || l3MarginalGain > minGainPerMoment(currentBest.coins) * 3;
+    if (currentBest.moments >= 3 && rosterStrongL3 && lpCoins > refCoinsFor4 + minGainPerMoment(currentBest.coins)) {
         for (const r of await runBatch([[0.2, 0.2, 0.2, 0.2, 0.2]], { pruneOverride: pruneK3 })) recordCandidate(r);
         currentBest = pickOptimalWithReduction(bestByMoments);
     }
@@ -5252,10 +5333,10 @@ async function refineStageWithMicromanagement({
                     .filter(row => row.status === 'producing' && row.item_name)
                     .map(row => row.item_name)
             )];
-            // Keep full pruneOpts when recipe count is moderate so joint polish isn't trapped
-            // in a pruned subspace; focus-prune K>=3 on large models or very large rosters for speed.
+            // Keep full pruneOpts when recipe/variant count is moderate so joint polish isn't trapped
+            // in a pruned subspace; focus-prune K>=3 or large rosters for speed.
             const verifyPrune = ((isRoster || keepRecipes.length > 60) && cand.fracs.length >= 3)
-                || (isRoster && keepRecipes.length > 55)
+                || (isRoster && (keepRecipes.length > 50 || (keepVariants?.length || 0) > 160))
                 ? buildFocusedPrune([cand])
                 : (cand.pruneUsed || pruneOpts);
             const minNeeded = baseNet + minGainPerMoment(baseNet) * cand.moments;
@@ -5266,6 +5347,7 @@ async function refineStageWithMicromanagement({
                 pruneOverride: verifyPrune,
                 warmByKey: cand.warmByKey || null,
                 minCoinsNeeded: minNeeded,
+                screenedObj: (cand.relaxedCoins || cand.coins || 0) / 86400,
             });
         };
         if (solveJointMip) return Promise.all(cands.map(verifyOne));
