@@ -449,3 +449,29 @@ test('measuredDispatchOverload triggers refinement and ensurePlanFor allows re-r
         ensurePlanFor(s, true, cur);`);
     assert.equal(p.workers.length, 1, 'refining the current cached plan must start a refinement solve');
 });
+
+test('multi-stage roster phases get owned substitution and rosterWorkload falls back to lastStage1Templates', () => {
+    // 1. Multi-stage post-processing must run substituteOwnedInPlan on every phase in st.phases.
+    const msBlockStart = source.indexOf('for (const st of parsedMs.stages)');
+    const msBlockEnd = source.indexOf('multiStageUi.renderMultiStageResult(parsedMs', msBlockStart);
+    assert.ok(msBlockStart > 0 && msBlockEnd > msBlockStart, 'multi-stage stage loop exists');
+    const msBlock = source.slice(msBlockStart, msBlockEnd);
+    assert.match(msBlock, /Array\.isArray\(st\?\.phases\)/, 'multi-stage loop processes st.phases');
+    assert.match(msBlock, /st\.phases\s*=\s*st\.phases\.map\([\s\S]*substituteOwnedInPlan\(/, 'st.phases maps each phase through substituteOwnedInPlan');
+
+    // 2. rosterWorkload falls back to lastStage1Templates when a roster plan omits suggested_templates.
+    const rwStart = source.indexOf('function rosterWorkload(plan)');
+    const rwEnd = source.indexOf('function rosterCopyShifts(', rwStart);
+    const p = page();
+    p.run(`roster = [{ count: 1, abilities: { Fire: 4 }, personalities: [], family: null }];
+        const RESIDENT_FACILITIES = new Set(['Dewy House']);
+        const permanentWorkers = () => [0, 1];
+        lastStage1Templates = {
+            1: { count: 2, catalogId: 'fragrancier', name: 'Fragrancier', abilities: { Dark: 3, Leisure: 3 }, personalities: ['Instinctive'], family: '1035' },
+        };
+        ${source.slice(rwStart, rwEnd)}`);
+    const out = p.run(`rosterWorkload({ roster_workload: [1, 1], staffing: [], coin_items: [] })`);
+    assert.equal(out.members[1].catalogId, 'fragrancier');
+    assert.equal(out.members[1].abilities.Leisure, 3);
+    assert.equal(out.members[1].assumed, true);
+});

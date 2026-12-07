@@ -5853,7 +5853,10 @@ function attachRosterHandlers() {
 // facility keeps its Aniimo all day; environment buildings too (see `staffing`).
 function rosterWorkload(plan) {
     const members = [...roster];
-    for (const [idx, tpl] of Object.entries(plan.suggested_templates || {})) {
+    const templates = (plan.suggested_templates && Object.keys(plan.suggested_templates).length)
+        ? plan.suggested_templates
+        : ((plan.roster_workload?.length || 0) > roster.length && lastStage1Templates?.[roster.length] ? lastStage1Templates : null);
+    for (const [idx, tpl] of Object.entries(templates || {})) {
         members[Number(idx)] = { ...tpl, assumed: true, catalogTemplate: true };
     }
     (plan.assumed_aniimo || []).forEach(([index, ability, level, capacity = 1, family = null]) => {
@@ -9521,8 +9524,8 @@ async function runFindPlan() {
                     };
                     let prevTeamMap = new Map();
                     for (const st of parsedMs.stages) {
+                        const stageLimit = ANIIMO_MAX[(st.rv || input.home_level) - 1] ?? Infinity;
                         if (st?.plan?.success) {
-                            const stageLimit = ANIIMO_MAX[(st.rv || input.home_level) - 1] ?? Infinity;
                             st.plan = substituteOwnedInPlan(st.plan, userRosterPayload, stage1Templates, stageLimit);
                             if (st.plan.workshop_route_fallback) {
                                 st.plan.workshop_route_fallback = substituteOwnedInPlan(
@@ -9530,7 +9533,21 @@ async function runFindPlan() {
                                 );
                             }
                         }
-                        const currTeamMap = rosterTeamMapOf(st.plan);
+                        if (Array.isArray(st?.phases)) {
+                            st.phases = st.phases.map(ph => {
+                                if (!ph?.success) return ph;
+                                const sub = substituteOwnedInPlan(ph, userRosterPayload, stage1Templates, stageLimit);
+                                if (sub.workshop_route_fallback) {
+                                    sub.workshop_route_fallback = substituteOwnedInPlan(
+                                        sub.workshop_route_fallback, userRosterPayload, stage1Templates, stageLimit,
+                                    );
+                                }
+                                return sub;
+                            });
+                        }
+                        const firstPhase = st.phases?.length >= 2 ? st.phases[0] : null;
+                        const lastPhase = st.phases?.length >= 2 ? st.phases[st.phases.length - 1] : null;
+                        const currTeamMap = rosterTeamMapOf(firstPhase || st.plan);
                         const removedByFac = new Map();
                         const addedByFac = new Map();
                         for (const [k, entry] of [...prevTeamMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
@@ -9572,7 +9589,7 @@ async function runFindPlan() {
                             else grouped.set(gk, { ...item });
                         }
                         st.diff = { ...(st.diff || {}), team: [...grouped.values()] };
-                        prevTeamMap = currTeamMap;
+                        prevTeamMap = lastPhase ? rosterTeamMapOf(lastPhase) : currTeamMap;
                     }
                 }
                 if (!bestSetup.startsWith('roster') && Array.isArray(parsedMs.stages)) {
