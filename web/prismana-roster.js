@@ -2449,6 +2449,7 @@ export function substituteOwnedNonPrismanas(pkg, highs, {
         input: compactInput,
         limit,
         recommend: false,
+        skipReprice: Number.isFinite(plan.upper_bound) && plan.upper_bound >= curPlan.rate_per_second - 1e-7,
     });
     if (compacted) {
         curPlan = compacted;

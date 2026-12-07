@@ -10,6 +10,13 @@ const distance=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
 export const dispatchKey=(facility,item,ability)=>`${facility}|${item}|${ability}`;
 const productionTraits=new Map(FACILITIES.map(f=>[f.name,f.personality]));
 
+function identicalOwnedKey(m){
+    if(!m || m.assumed)return null;
+    const abilities=Object.entries(m.abilities||{}).filter(([,v])=>v>0).sort(([a],[b])=>a.localeCompare(b));
+    const traits=[...new Set(m.personalities||[])].sort();
+    return JSON.stringify([abilities,traits,m.family??null]);
+}
+
 // When a processor can start another batch, its previous batch has finished.
 // Other work (including hauling) still occupies the worker. Weight only copies
 // actually in the team; the rest of an owned or assumed pool is not on site.
@@ -19,17 +26,34 @@ function productionPickup(recipe,eligible,ownRoutes,members,busy,permanent){
         const load=r.jobs.reduce((sum,[,work])=>sum+work,0);
         ownWork.set(r.member,(ownWork.get(r.member)||0)+load);
     }
-    const available=[],onShift=[];
+    const active=[],onShift=[];
     for(const {member} of eligible){
         const m=members[member],load=busy[member]||0;
         const copies=Math.min(m.count,Math.ceil(load-1e-6));
         const fixed=permanent[member]||0;
         if(copies<=fixed)continue;
-        onShift.push({member,share:copies-fixed});
+        const mobile=copies-fixed;
+        onShift.push({member,share:mobile});
         const away=Math.max(fixed,load-(ownWork.get(member)||0));
-        const free=copies-away;
+        const free=Math.max(0,copies-away);
+        active.push({member,mobile,free,key:identicalOwnedKey(m)});
+    }
+    // Identical owned members on shift share one physical worker pool: pool
+    // their free time proportionally to active copies so arbitrary tie-breaking
+    // cannot bounce requests back and forth between clone entries.
+    const groups=new Map();
+    for(const row of active){
+        if(!row.key)continue;
+        let g=groups.get(row.key);
+        if(!g){g={mobile:0,free:0,count:0};groups.set(row.key,g);}
+        g.mobile+=row.mobile;g.free+=row.free;g.count++;
+    }
+    const available=[];
+    for(const row of active){
+        const g=row.key && groups.get(row.key);
+        const free=g && g.count>1 && g.mobile>0 ? g.free*(row.mobile/g.mobile) : row.free;
         if(free<=1e-3)continue;
-        available.push({member,share:free});
+        available.push({member:row.member,share:free});
     }
     return available.length ? available : onShift;
 }

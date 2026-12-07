@@ -962,12 +962,25 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
         const proofScope=new Set(scope);
         const exactBound=bound;
         const oldCounts=initialWitness.counts??initialWitness.continuous_site_counts;
+        const matProcessorRecipes=new Set((raw.recipe_options??[])
+            .filter(([,,facility])=>facility==='Woodworking Bench'||facility==='Chimney Kiln')
+            .map(([,name])=>name));
+        const triedFreeMaterialRefits=new Set();
+        const activeSiteCounts=(m,b)=>{
+            const counts=siteCounts(m,b.values);
+            const activeSet=new Set(b.activeRecipes??[]);
+            if(!activeSet.size)return counts;
+            return Object.fromEntries(Object.entries(counts).filter(([name,n])=>n>0 && activeSet.has(name)));
+        };
         let lastRefitPruned=false;
-        const prepareRefitCounts=(counts,minObj=0)=>{
+        const prepareRefitCounts=(counts,minObj=0,{freeMaterial=false}={})=>{
             if(!counts)return null;
-            const occupied=new Map(Object.entries(counts).filter(([,n])=>n>0));
+            const freeSet=freeMaterial && matProcessorRecipes.size ? matProcessorRecipes : null;
+            const occupied=new Map(Object.entries(counts).filter(([name,n])=>n>0 && !freeSet?.has(name)));
             if(!occupied.size)return null;
-            const compact=priority(payloadFor(occupied.keys(),true,occupied),currencyStage,currency);
+            const allowed=freeSet ? [...new Set([...occupied.keys(),...freeSet])] : [...occupied.keys()];
+            const compact=priority(payloadFor(allowed,true,occupied),currencyStage,currency);
+            if(freeSet)return {compact,local:compact};
             const local=economicCountNeighborhood(highs,compact,occupied);
             if(!local)return null;
             if(minObj>0 && Number.isFinite(local.localIncomeUpper) && local.localIncomeUpper<=minObj+1e-8){
@@ -975,18 +988,19 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
             }
             return {compact,local};
         };
-        const refitCounts=async(counts,minObj=0)=>{
+        const refitCounts=async(counts,minObj=0,{freeMaterial=false}={})=>{
             lastRefitPruned=false;
-            const prepared=prepareRefitCounts(counts,minObj);
+            const prepared=prepareRefitCounts(counts,minObj,{freeMaterial});
             if(!prepared)return null;
             if(prepared.pruned){lastRefitPruned=true;return null;}
             const {compact,local:rawLocal}=prepared;
             const rc=minObj>0?tightenReducedCostUnits(highs,rawLocal,minObj):null;
             if(rc?.infeasible){lastRefitPruned=true;return null;}
             const local=rc?.problem??rawLocal;
+            const freeOpts=freeMaterial?{mip_rel_gap:5e-4,mip_max_nodes:1024,mipIterations:64000}:{};
             let result;
             if(minObj>0 && highs?.createModel){
-                const opts=planSearchOptions({...options(2),minDual:minObj+1e-8});
+                const opts=planSearchOptions({...options(freeMaterial?4:2),minDual:minObj+1e-8,...freeOpts});
                 let rawRes=solveWithIncumbent(highs,local,opts,undefined,false);
                 if(rawRes.Status==='Infeasible'){
                     rawRes=solveWithIncumbent(highs,local,{...opts,presolve:'off',mipIterations:opts.incumbentIterations??6000},undefined,false);
@@ -996,7 +1010,7 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
                     result={values,proven:rawRes.Status==='Optimal',objective:rawRes.ObjectiveValue,upper:rawRes.UpperBound};
                 }else result=null;
             }else{
-                result=await solveModel(local,options(2));
+                result=await solveModel(local,{...options(freeMaterial?4:2),...freeOpts});
             }
             if(!result?.values){
                 if(minObj>0)lastRefitPruned=true;
@@ -1006,6 +1020,15 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
             if(!polished.polished)return null;
             if(minObj>0 && Number.isFinite(result.upper) && result.upper<=minObj+1e-8)lastRefitPruned=true;
             return restoreCatalogue(highs,solveModel,fullIncome,{keys:compact.variable_keys,values:polished.values});
+        };
+        const refitFreeMaterial=async(counts,minObj=0)=>{
+            if(!matProcessorRecipes.size || !counts)return null;
+            const key=JSON.stringify(Object.entries(counts)
+                .filter(([name,n])=>n>0 && !matProcessorRecipes.has(name))
+                .sort(([a],[b])=>a.localeCompare(b)));
+            if(key==='[]' || triedFreeMaterialRefits.has(key))return null;
+            triedFreeMaterialRefits.add(key);
+            return refitCounts(counts,minObj,{freeMaterial:true});
         };
         // Try the recipes from both shifts together. Reuse the fitted shift
         // across thresholds rather than re-solving the identical restricted model.
@@ -1207,7 +1230,10 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
             return {infeasible:false,changed,extraLimits:Object.keys(obbtLimits).length?obbtLimits:null};
         };
         const computeTransition=(curModel,curBound,curInitial,curRound,curRelaxed,curPrevObj,curFlat,curScope,curEarned,curTarget,curUpper)=>{
-            let next=(curBound.throttledRecipes??[]).filter(n=>!curScope.has(n));
+            const activeSet=new Set(curBound.activeRecipes??[]);
+            const allThrottled=(curBound.throttledRecipes??[]).filter(n=>!curScope.has(n));
+            const activeThrottled=activeSet.size ? allThrottled.filter(n=>activeSet.has(n)) : allThrottled;
+            let next=activeThrottled.length ? activeThrottled : allThrottled;
             let usedCompactSuggestion=false;
             if(curInitial && curScope.size<=4 && next.length){
                 const suggested=suggestEconomicScope(curModel,curBound.values,curScope).filter(n=>!curScope.has(n));
@@ -1237,6 +1263,10 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
             if(curRound>=2 || flatSwitch){
                 const extra=suggestEconomicScope(curModel,curBound.values,curScope).filter(n=>!curScope.has(n));
                 if(extra.length)next=[...new Set([...next,...extra])];
+                if(flatSwitch && matProcessorRecipes.size){
+                    for(const name of matProcessorRecipes)if(!curScope.has(name))next.push(name);
+                    next=[...new Set(next)];
+                }
             }
             if(!next.length && curInitial)next=suggestEconomicScope(curModel,curBound.values,curScope).filter(n=>!curScope.has(n));
             if(!next.length)next=[...new Set([...curBound.occupiedRecipes,...curBound.activeRecipes])].filter(n=>!curScope.has(n));
@@ -1286,7 +1316,7 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
                 promise:evaluateBound(curModel,{...raceOpts,signal:raceCtrl.signal})};
         };
         const launchPortfolio=(curModel,curProofOptions,curRelaxed,curExactGap,minWorkers=3,seed=2,extraOpts={})=>{
-            if(!canParallelRefining || parallelWorkers<minWorkers || curExactGap || curRelaxed || (curProofOptions.scope?.length ?? 0)<4)return null;
+            if(!canParallelRefining || parallelWorkers<minWorkers || curRelaxed || (curProofOptions.scope?.length ?? 0)<4)return null;
             const portCtrl=makeCtrl();
             const portOpts={...curProofOptions,floorCertify:false,relaxedTolerance:true,randomSeed:seed,pscostMinReliable:2,...extraOpts};
             return {kind:'portfolio',model:curModel,proofOptions:portOpts,ctrl:portCtrl,
@@ -1295,7 +1325,7 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
         const launchPortfolio2=(curModel,curProofOptions,curRelaxed,curExactGap)=>
             launchPortfolio(curModel,curProofOptions,curRelaxed,curExactGap,4,7,{mipAllowCutSeparationAtNodes:false});
         const launchPortfolio3=(curModel,curProofOptions,curRelaxed,curExactGap,curRaceJob)=>
-            curRaceJob ? null : launchPortfolio(curModel,curProofOptions,curRelaxed,curExactGap,4,13,{mipAllowCutSeparationAtNodes:false});
+            curRaceJob ? null : launchPortfolio(curModel,curProofOptions,curRelaxed,curExactGap,4,null,{mipAllowCutSeparationAtNodes:false,pscostMinReliable:1});
         let pendingBound=null, skipOldTarget=false;
         const startSpecFinish=(snapWitness,snapEarned,snapNames,snapUpper)=>{
             const initNames=new Set(snapNames);
@@ -1554,7 +1584,13 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
                     portfolio3Job=null;
                 }else{
                     if(winItem===portfolioJob || winItem===portfolio2Job || winItem===portfolio3Job){
-                        deferredPrimary={ctrl:primaryCtrl,promise:primaryPromise};
+                        const convergedPortfolio=Boolean(bound?.values && Number.isFinite(bound.objective)
+                            && Number.isFinite(bound.upper) && bound.upper<=bound.objective*(1+2*CURRENCY_RELATIVE_GAP));
+                        if(convergedPortfolio){
+                            abortCtrl(primaryCtrl);
+                        }else{
+                            deferredPrimary={ctrl:primaryCtrl,promise:primaryPromise};
+                        }
                         liveControllers.delete(winItem.ctrl);
                         if(portfolioJob && winItem!==portfolioJob)abortCtrl(portfolioJob.ctrl);
                         if(portfolio2Job && winItem!==portfolio2Job)abortCtrl(portfolio2Job.ctrl);
@@ -1704,17 +1740,29 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
                         abortCtrl(priorRefitJob.ctrl);
                     }
                     if(!jointCloses && willRunBoundRefit && (!witness || !close(earned,bound.upper))){
-                        const alt=await refitCounts(siteCounts(model,bound.values),Math.max(earned>0?earned:0,restoredObj));
-                        const altVal=alt && sum(fullIncome.primary_objective,alt.values);
+                        const bCounts=activeSiteCounts(model,bound);
+                        let alt=await refitCounts(bCounts,Math.max(earned>0?earned:0,restoredObj));
+                        let altVal=alt && sum(fullIncome.primary_objective,alt.values);
                         if(alt && altVal>earned){witness=alt;earned=altVal;syncBestBoundUpper();}
+                        if(!(witness && earned>0 && bestBoundUpper>=earned-1e-7 && bestBoundUpper<=earned*CURRENCY_GAP_FACTOR)){
+                            const matFit=await refitFreeMaterial(bCounts,Math.max(earned>0?earned:0,restoredObj));
+                            const matVal=matFit && sum(fullIncome.primary_objective,matFit.values);
+                            if(matFit && matVal>earned){witness=matFit;earned=matVal;syncBestBoundUpper();}
+                        }
                     }
                 }else{
                     if(willRunBoundRefit){
                         let fit=restoredFit;
-                        const alt=await refitCounts(siteCounts(model,bound.values),Math.max(earned>0?earned:0,restoredObj));
+                        const bCounts=activeSiteCounts(model,bound);
+                        const alt=await refitCounts(bCounts,Math.max(earned>0?earned:0,restoredObj));
                         if(alt && (!fit?.polished || sum(fullIncome.primary_objective,alt.values)>restoredObj))fit=alt;
+                        const curObj=fit?.polished ? sum(fullIncome.primary_objective,fit.values) : 0;
+                        if(!fit || !(Math.max(earned>0?earned:0,curObj)*CURRENCY_GAP_FACTOR>=bestBoundUpper)){
+                            const matFit=await refitFreeMaterial(bCounts,Math.max(earned>0?earned:0,curObj));
+                            if(matFit && (!fit?.polished || sum(fullIncome.primary_objective,matFit.values)>curObj))fit=matFit;
+                        }
                         if(!fit && !initialScope && bound.upper>0 && !lastRefitPruned){
-                            const counts=new Map(Object.entries(siteCounts(model,bound.values)).filter(([,n])=>n>0));
+                            const counts=new Map(Object.entries(bCounts).filter(([,n])=>n>0));
                             const fixed=economicCountNeighborhood(highs,fullIncome,counts,bound.upper-1e-8);
                             if(fixed){
                                 const shifted=await solveModel(fixed,options(2),undefined,align(fullIncome,bound));
@@ -1793,10 +1841,16 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
             }
             if(!jointCloses && (!witness || !close(earned,bound.upper))){
                 let fit=await restoreCatalogue(highs,solveModel,fullIncome,bound);
+                const bCounts=activeSiteCounts(model,bound);
                 if(!fit?.polished || !close(sum(fullIncome.primary_objective,fit.values),bound.upper)){
                     const fitObj=fit?.polished ? sum(fullIncome.primary_objective,fit.values) : 0;
-                    const alt=await refitCounts(siteCounts(model,bound.values),Math.max(earned>0?earned:0,fitObj));
+                    const alt=await refitCounts(bCounts,Math.max(earned>0?earned:0,fitObj));
                     if(alt && (!fit?.polished || sum(fullIncome.primary_objective,alt.values)>fitObj))fit=alt;
+                    const curObj=fit?.polished ? sum(fullIncome.primary_objective,fit.values) : 0;
+                    if(!fit || !(Math.max(earned>0?earned:0,curObj)*CURRENCY_GAP_FACTOR>=bestBoundUpper)){
+                        const matFit=await refitFreeMaterial(bCounts,Math.max(earned>0?earned:0,curObj));
+                        if(matFit && (!fit?.polished || sum(fullIncome.primary_objective,matFit.values)>curObj))fit=matFit;
+                    }
                 }
                 if(!fit?.polished && !highs?.createModel){
                     const warm=align(fullIncome,bound);
@@ -1807,7 +1861,7 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
                 if(!fit&&!initialScope&&bound.upper>0&&!lastRefitPruned){
                     // Try to attain the relaxed ceiling with those building
                     // counts while refitting all crew shares and power modes.
-                    const counts=new Map(Object.entries(siteCounts(model,bound.values)).filter(([,n])=>n>0));
+                    const counts=new Map(Object.entries(bCounts).filter(([,n])=>n>0));
                     const fixed=economicCountNeighborhood(highs,fullIncome,counts,bound.upper-1e-8);
                     if(fixed){
                         const shifted=await solveModel(fixed,options(2),undefined,align(fullIncome,bound));
@@ -1874,9 +1928,15 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
                         if(primFit && primObj>earned){witness=primFit;earned=primObj;syncBestBoundUpper();}
                         if(!(witness && earned>0 && bestBoundUpper>=earned-1e-7 && bestBoundUpper<=earned*CURRENCY_GAP_FACTOR)
                             && (!witness || !close(earned,prim.upper))){
-                            const alt=await refitCounts(siteCounts(model,prim.values),Math.max(earned>0?earned:0,primObj));
+                            const pCounts=activeSiteCounts(model,prim);
+                            const alt=await refitCounts(pCounts,Math.max(earned>0?earned:0,primObj));
                             const altVal=alt && sum(fullIncome.primary_objective,alt.values);
                             if(alt && altVal>earned){witness=alt;earned=altVal;syncBestBoundUpper();}
+                            if(!(witness && earned>0 && bestBoundUpper>=earned-1e-7 && bestBoundUpper<=earned*CURRENCY_GAP_FACTOR)){
+                                const matFit=await refitFreeMaterial(pCounts,Math.max(earned>0?earned:0,primObj));
+                                const matVal=matFit && sum(fullIncome.primary_objective,matFit.values);
+                                if(matFit && matVal>earned){witness=matFit;earned=matVal;syncBestBoundUpper();}
+                            }
                         }
                         if(witness && earned>0 && prim.upper>earned*CURRENCY_GAP_FACTOR && !prim.needsExactGap
                             && !(bestBoundUpper>=earned-1e-7 && bestBoundUpper<=earned*CURRENCY_GAP_FACTOR)){
@@ -1917,8 +1977,8 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
                     }
                 }else{
                     abortSpec();
+                    forceExactGap=true;
                     if(raceJob?.kind==='exactGap' && (raceJob.proofOptions.incomeTarget==null || target<=raceJob.proofOptions.incomeTarget+1e-7)){
-                        forceExactGap=true;
                         pendingBound={model:raceJob.model,proofOptions:raceJob.proofOptions,extraLimits,
                             ctrl:raceJob.ctrl,promise:raceJob.promise};
                         raceJob=null;

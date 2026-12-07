@@ -359,15 +359,20 @@ export function fixedProduction(pkg,highs,input,plan,dispatch,retired,capacities
             if(cm.getModelStatus()===statuses.infeasible){
                 loadMeta();
                 const lpCheckOpts={presolve:'off',primal_feasibility_tolerance:1e-7};
+                const isLpInteger=()=>{
+                    if(cm.getModelStatus()!==statuses.optimal)return false;
+                    const sol=cm.getSolution().colValue;
+                    return Boolean(sol && intCols.every(i=>Number.isFinite(sol[i]) && Math.abs(sol[i]-Math.round(sol[i]))<=1e-6));
+                };
                 if(intCols.length)cm.changeColsIntegrality({kind:'set',indices:intCols},intCols.map(()=>0));
                 cm.clearSolver();
                 cm.options.set(lpCheckOpts);
                 cm.run();
                 const strictLpFeasible=cm.getModelStatus()!==statuses.infeasible;
-                if(strictLpFeasible){
+                if(strictLpFeasible && !isLpInteger()){
                     if(intCols.length)cm.changeColsIntegrality({kind:'set',indices:intCols},intCols.map(()=>1));
                     cm.clearSolver();
-                    cm.options.set({...solveOpts,presolve:'off'});
+                    cm.options.set({...solveOpts,presolve:'off',mip_allow_restart:false});
                     cm.run();
                 }
                 if(cm.getModelStatus()!==statuses.optimal && relaxableRowNames.size>0){
@@ -384,14 +389,14 @@ export function fixedProduction(pkg,highs,input,plan,dispatch,retired,capacities
                         cm.clearSolver();
                         cm.options.set(lpCheckOpts);
                         cm.run();
-                        if(cm.getModelStatus()!==statuses.infeasible){
+                        if(cm.getModelStatus()!==statuses.infeasible && !isLpInteger()){
                             if(intCols.length)cm.changeColsIntegrality({kind:'set',indices:intCols},intCols.map(()=>1));
                             cm.clearSolver();
-                            cm.options.set({...solveOpts,presolve:'on'});
+                            cm.options.set({...solveOpts,presolve:'on',mip_allow_restart:false});
                             cm.run();
                             if(cm.getModelStatus()===statuses.infeasible){
                                 cm.clearSolver();
-                                cm.options.set({...solveOpts,presolve:'off'});
+                                cm.options.set({...solveOpts,presolve:'off',mip_allow_restart:false});
                                 cm.run();
                             }
                         }
@@ -575,7 +580,10 @@ export function tightenCompactedCurrencyBound(pkg, highs, baseInput, prefix, cur
             }
         }
         if (!bound.values) break;
-        let next = (bound.throttledRecipes ?? []).filter(n => !proofScope.has(n));
+        const activeSet = new Set(bound.activeRecipes ?? []);
+        const allThrottled = (bound.throttledRecipes ?? []).filter(n => !proofScope.has(n));
+        const activeThrottled = activeSet.size ? allThrottled.filter(n => activeSet.has(n)) : allThrottled;
+        let next = activeThrottled.length ? activeThrottled : allThrottled;
         let usedCompact = false;
         if (round === 0 && proofScope.size <= 4 && next.length) {
             const suggested = suggestEconomicScope(model, bound.values, proofScope).filter(n => !proofScope.has(n));
@@ -745,7 +753,7 @@ function compactOneStep(pkg, highs, { plan, context, input, limit, cycleTimes, b
     return null;
 }
 
-export function compactMeasuredTeam(pkg, highs, { plan, context, input, limit, recommend = true }) {
+export function compactMeasuredTeam(pkg, highs, { plan, context, input, limit, recommend = true, skipReprice = false }) {
     if (!plan.continuous_production_checked || !plan.comparison_seed || !plan.crop_peaks || plan.recipe_schedule) return null;
     const byRecipe = new Map(context.recipes.map(r => [r.facility + '|' + r.name, r]));
     const activeSet = new Set();
@@ -794,7 +802,7 @@ export function compactMeasuredTeam(pkg, highs, { plan, context, input, limit, r
         next = { ...next, crop_peaks: finalPeaks };
     }
     const prevUpperValid = Number.isFinite(plan.upper_bound) && plan.upper_bound >= next.rate_per_second - 1e-7;
-    if (prevUpperValid && plan.upper_bound <= next.rate_per_second * 1.001 + 1e-7) {
+    if (prevUpperValid && (skipReprice || plan.upper_bound <= next.rate_per_second * 1.001 + 1e-7)) {
         return {
             ...next,
             upper_bound: Math.max(plan.upper_bound, next.rate_per_second),

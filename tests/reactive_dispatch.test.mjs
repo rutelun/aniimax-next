@@ -317,3 +317,18 @@ test('measureRosterDispatch prefers pure/non-family Hauling template over reside
     assert.ok(haul.some(e=>e.member===2 && e.share>0),'reserve courier uses pure non-family Hauling template');
     assert.ok(!haul.some(e=>e.member===1 && e.share>0),'resident Leisure template is not recruited as reserve courier');
 });
+
+test('identical owned members on shift pool open-processor pickup proportionally to active copies',()=>{
+    const kiln={name:'coarse_sifted_ore',facility:'Chimney Kiln',aniimo:['Fire',1],ingredients:[['silver_ore',1]]};
+    const team=[
+        {count:2,abilities:{Fire:3,Dark:4,Artisanship:4},personalities:['Practical','Nimble'],family:null,assumed:false},
+        {count:1,abilities:{Fire:3,Dark:4,Artisanship:4},personalities:['Nimble','Practical'],family:null,assumed:false},
+    ];
+    const layout={pieces:[{members:[{x:0,y:0,w:2,h:2,facility:kiln.facility,crop:kiln.name,weight:10}]}],storages:[{x:4,y:0,w:2,h:2}]};
+    const p=buildReactiveDispatch({layout,recipes:[kiln],members:team,routes:[],busy:[2.0,0.02],permanent:[0,0]});
+    const prod=p['Chimney Kiln|coarse_sifted_ore|Production']||[];
+    const s0=prod.find(e=>e.member===0)?.share||0;
+    const s1=prod.find(e=>e.member===1)?.share||0;
+    assert.ok(Math.abs(s0-2/3)<1e-6,`2-copy clone gets 2/3 share, got ${s0}`);
+    assert.ok(Math.abs(s1-1/3)<1e-6,`1-copy clone gets 1/3 share, got ${s1}`);
+});

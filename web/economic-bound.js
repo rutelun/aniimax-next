@@ -33,10 +33,12 @@ export function solveEconomicBound(highs, problem, {seed, scope = [], timeLimit 
                 mip_pscost_minreliable: 2,
             });
             const stopOnFeasible = {[highs.constants.callbackType.mipInterrupt]: event => {
-                // Only prove infeasibility here; stop as soon as any shift >= incomeTarget is found.
+                // Only prove infeasibility here; stop as soon as any shift >= incomeTarget is found
+                // or a deterministic LP-iteration budget is exhausted on a feasible model.
                 // HiGHS initializes mip_primal_bound to -1e200 (finite!) before an incumbent exists.
                 const lo = event.data.mip_primal_bound;
-                if (Number.isFinite(lo) && lo >= incomeTarget - 2 * floorEps) event.interrupt();
+                if ((Number.isFinite(lo) && lo >= incomeTarget - 2 * floorEps)
+                    || Number(event.data.mip_total_lp_iterations) >= 24000) event.interrupt();
             }};
             probe.run(stopOnFeasible);
             if (probe.getModelStatus() === highs.constants.modelStatus.infeasible) {
