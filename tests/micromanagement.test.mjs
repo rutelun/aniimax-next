@@ -318,3 +318,39 @@ test('planMultiStage: RV 21 -> 22 custom roster + Stockpile ON + micromanagement
     assert.ok(Math.abs(st.phaseDays.reduce((a, b) => a + b, 0) - st.days) < 0.05, 'phaseDays must sum to stage days');
     assert.ok(st.switches?.length > 0, 'expected switches on custom roster stage');
 });
+
+test('planMultiStage: Stockpile OFF keeps rare Woodworking Bench & Chimney Kiln switching (micro off & on)', { skip: !fs.existsSync(wasmPath) }, async () => {
+    const { pkg, highs } = await loadSolver();
+    const setup21 = simpleSetup(21);
+    const baseInput = {
+        home_level: 21,
+        e_mode_rv: 21,
+        currency: 'coins',
+        aniimo: 'best',
+        facilities: setup21.facilities,
+        modules: setup21.modules,
+        always_running: true,
+        compact_dispatch: true,
+        priorities: ['level_up', 'coins'],
+    };
+    for (const micro of [false, true]) {
+        const res = await planMultiStage({
+            pkg,
+            highs,
+            baseInput,
+            targetRv: 22,
+            includeProcessing: false,
+            micromanagement: micro,
+            micromanagementIncludeFields: false,
+        });
+        assert.equal(res.success, true, res.error);
+        const st = res.stages.find(s => s.kind === 'level_up');
+        assert.ok(st, 'expected level_up stage');
+        assert.ok(st.days < 23, `expected workshop-switched pace < 23d with Stockpile OFF (micro=${micro}), got ${st.days}`);
+        assert.ok(st.useWorkshopSwitching?.includes('Woodworking Bench'), 'expected Woodworking Bench switching');
+        assert.ok(st.useWorkshopSwitching?.includes('Chimney Kiln'), 'expected Chimney Kiln switching');
+        const wsSwitches = (st.switches || []).filter(sw => !sw.microPhase && (sw.facility === 'Woodworking Bench' || sw.facility === 'Chimney Kiln'));
+        assert.ok(wsSwitches.length >= 2, `expected rare Woodworking/Chimney switches (micro=${micro}), got ${wsSwitches.length}`);
+        assert.ok((st.plan?.rate_per_second || 0) * 86400 > 1e7, 'expected coin-optimized stage rate');
+    }
+});

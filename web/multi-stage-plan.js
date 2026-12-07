@@ -5679,8 +5679,15 @@ export async function planMultiStage({
 
     // For STK-OFF with empty starting stock, pre-launch unlocked (simpleSetup(k))
     // stage solves for k = fromRv+1..toRv-1 in parallel on stagePool while k=fromRv runs.
+    const coinsPosGlobal = nonLevelPriorities.indexOf('coins');
+    const hasPrioritiesAfterCoins = coinsPosGlobal >= 0 && coinsPosGlobal < nonLevelPriorities.length - 1;
+    const canFastStageSolve = !isRosterPlan
+        && typeof pkg?.exact_priority_problem === 'function'
+        && typeof pkg?.exact_problem === 'function'
+        && typeof pkg?.exact_plan === 'function'
+        && (useJointModel || !hasPrioritiesAfterCoins);
     const specStkOffByK = new Map();
-    if (!includeProcessing && solveParallel && Object.keys(currentStock).length === 0 && toRv - fromRv >= 2) {
+    if (!includeProcessing && !canFastStageSolve && solveParallel && Object.keys(currentStock).length === 0 && toRv - fromRv >= 2) {
         const stkOffPrios = ['level_up', ...nonLevelPriorities];
         const stkOffOpts = { skipStaffingRefine: true, skipRecipeSwitches: true };
         for (let sk = fromRv + 1; sk < toRv; sk++) {
@@ -5753,13 +5760,13 @@ export async function planMultiStage({
             };
             const plan = await solve(inp, useJointModel
                 ? { skipStaffingRefine: true, skipCoinProof: isRosterPlan, skipRecipeSwitches: true, evaluateCounts, onPrefixReady }
-                : { skipStaffingRefine: true, skipRecipeSwitches: true, evaluateCounts });
+                : { skipStaffingRefine: true, skipRecipeSwitches: true, evaluateCounts, onPrefixReady });
             const sec = plan?.level_up_preview?.seconds ?? plan?.level_up?.seconds;
             return { plan, days: sec != null ? sec / 86400 : Infinity, inp };
         };
 
         const runFastCandidate = (candFacilities, extraCoinCost) => {
-            if (isRosterPlan || !useJointModel || typeof pkg?.exact_priority_problem !== 'function' || typeof pkg?.exact_problem !== 'function' || typeof pkg?.exact_plan !== 'function') {
+            if (!canFastStageSolve) {
                 return null;
             }
             try {
@@ -5961,6 +5968,38 @@ export async function planMultiStage({
                         } catch (_) { /* keep E-mode switching plan */ }
                     }
                 }
+                // When Stockpile is OFF (!useJointModel), coinPlan is the final stage plan (no joint MILP
+                // follows), so enforce always_running on its active non-switching recipes.
+                if (!useJointModel && baseStageInput.always_running && coinPlan?.success) {
+                    const arChecked = new Set();
+                    for (let arIt = 0; arIt < 2; arIt++) {
+                        let added = false;
+                        for (const row of coinPlan.coin_items || []) {
+                            if (row.status === 'producing' && row.item_name && !arChecked.has(row.item_name)) {
+                                arChecked.add(row.item_name);
+                                added = true;
+                            }
+                        }
+                        if (!added) break;
+                        const arRes = lpPruneSolve(
+                            { ...chosenInp, relax_pair_coverage: false, always_running_recipes: [...arChecked] },
+                            { floors, pace: pace * 0.999 },
+                            null,
+                            { mip_rel_gap: 0.002, mip_max_nodes: 128, mipIterations: 60000 },
+                        );
+                        if (!arRes?.sol) break;
+                        const arDec = JSON.parse(pkg.exact_plan(arRes.inpJson, JSON.stringify({ floors, pace: pace * 0.999 }), JSON.stringify({
+                            values: arRes.sol.values,
+                            proven: arRes.sol.proven,
+                            bound: Number.isFinite(arRes.sol.upper) ? arRes.sol.upper : arRes.sol.objective,
+                        })));
+                        if (!arDec?.success) break;
+                        coinPlan = arDec;
+                        if (Number.isFinite(arRes.sol.objective) && arRes.sol.objective > 0) {
+                            baselineRatePerSec = arRes.sol.objective;
+                        }
+                    }
+                }
                 return {
                     plan: coinPlan,
                     days: swDays * 1.0001,
@@ -6026,7 +6065,7 @@ export async function planMultiStage({
 
         let swLpSpec = null;
         const makeSwOnPrefixReady = (candFacilities, extraCoinCost) => {
-            if (!useJointModel || !cleanBase.always_running || !evalSwLpParallel || typeof pkg?.exact_priority_problem !== 'function') {
+            if (!cleanBase.always_running || !evalSwLpParallel || typeof pkg?.exact_priority_problem !== 'function') {
                 return null;
             }
             const swFacs = switchingWorkshops({ ...baseStageInput, facilities: candFacilities });
@@ -6130,7 +6169,7 @@ export async function planMultiStage({
         let stageSwitchNormalRecipes = chosen.fastSwitched ? (chosen.swNormalRecipes || null) : null;
         let stageSwitchMaxElecOne = chosen.fastSwitched ? (chosen.swMaxElecOne || null) : null;
         let swDecodedPlan = chosen.fastSwitched ? chosen.plan : null;
-        if (!chosen.fastSwitched && useJointModel && cleanBase.always_running && typeof pkg?.exact_priority_problem === 'function') {
+        if (!chosen.fastSwitched && cleanBase.always_running && typeof pkg?.exact_priority_problem === 'function') {
             try {
                 const floorsMatch = (a, b) => {
                     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
@@ -6352,6 +6391,123 @@ export async function planMultiStage({
                                         }
                                     } catch (_) { /* keep E-mode switching plan */ }
                                 }
+                                // When Stockpile is OFF (!useJointModel), swDecodedPlan came from the
+                                // level_up-only MIP; optimize post-level_up priorities & coins at stageDays.
+                                if (!useJointModel && swDecodedPlan?.success && typeof pkg?.exact_problem === 'function') {
+                                    try {
+                                        const coinSwBase = {
+                                            ...swInp,
+                                            relax_pair_coverage: false,
+                                            ...(stageSwitchNormalRecipes ? { recipe_switching_normal_recipes: stageSwitchNormalRecipes } : {}),
+                                            ...(stageSwitchMaxElecOne ? { recipe_switching_max_electric_one: stageSwitchMaxElecOne } : {}),
+                                        };
+                                        const fixedPace = (1 / stageDays) * 0.9999;
+                                        const postFloors = floors.map(([n, v]) => [n, v]);
+                                        const lvIdxSw = priorities.indexOf('level_up');
+                                        const cIdxSw = priorities.indexOf('coins');
+                                        const afterLvSw = lvIdxSw >= 0
+                                            ? priorities.slice(lvIdxSw + 1, cIdxSw >= 0 ? cIdxSw : priorities.length)
+                                            : [];
+                                        const coinKeep = new Set(keepRecipes);
+                                        const coinKeepVars = new Set(keepVariants);
+                                        const addPlanKeep = (pl) => {
+                                            for (const it of pl?.coin_items || []) {
+                                                if (it.status === 'producing' && it.item_name) coinKeep.add(it.item_name);
+                                            }
+                                            if (isRosterPlan) {
+                                                for (const rt of pl?.roster_routes || []) {
+                                                    if (rt?.item && rt.member != null) coinKeepVars.add(`${rt.item}__by${rt.member}`);
+                                                }
+                                            }
+                                        };
+                                        addPlanKeep(swDecodedPlan);
+                                        const coinBaseJson = JSON.stringify(coinSwBase);
+                                        const coinProbeProb = JSON.parse(pkg.exact_problem(coinBaseJson, JSON.stringify({ floors: postFloors, pace: fixedPace })));
+                                        if (coinProbeProb?.lp) {
+                                            const lpSol = solveLpRelax(highs, coinProbeProb.lp, { mode: 'primalNonzero' });
+                                            if (lpSol?.Status === 'Optimal') {
+                                                for (const [colName, col] of Object.entries(lpSol.Columns || {})) {
+                                                    if ((col?.Primal || 0) <= 1e-7) continue;
+                                                    const kName = coinProbeProb.variable_keys?.[Number(colName.slice(1))];
+                                                    if (kName?.startsWith('rate:')) {
+                                                        const raw = kName.slice(5).replace(/#\d+$/, '');
+                                                        coinKeep.add(raw.split('__')[0]);
+                                                        if (isRosterPlan && raw.includes('__by')) coinKeepVars.add(raw);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        const expandDeps = (set) => {
+                                            const q = [...set];
+                                            while (q.length) {
+                                                const cur = itemsByName.get(q.pop());
+                                                const rawMats = cur?.raw_materials;
+                                                const matList = Array.isArray(rawMats) ? rawMats : (rawMats ? Object.keys(rawMats) : []);
+                                                for (const entry of matList) {
+                                                    const mat = Array.isArray(entry) ? entry[0] : entry;
+                                                    if (mat && !set.has(mat)) { set.add(mat); q.push(mat); }
+                                                }
+                                            }
+                                        };
+                                        expandDeps(coinKeep);
+                                        const arChecked = new Set();
+                                        let bestCoinDec = null;
+                                        for (let arIt = 0; arIt < 2; arIt++) {
+                                            const arInp = {
+                                                ...coinSwBase,
+                                                always_running_recipes: [...arChecked],
+                                                include_recipes: [...coinKeep],
+                                                ...(isRosterPlan && coinKeepVars.size > 0 ? { include_variants: [...coinKeepVars] } : {}),
+                                            };
+                                            const arInpJson = JSON.stringify(arInp);
+                                            const curFloors = postFloors.map(([n, v]) => [n, v]);
+                                            if (arIt === 0) {
+                                                for (const p of afterLvSw) {
+                                                    if (!p || p === 'level_up' || p === 'coins' || p === 'crop_variety') continue;
+                                                    const pProb = JSON.parse(pkg.exact_priority_problem(arInpJson, JSON.stringify({ floors: curFloors, pace: fixedPace }), p));
+                                                    if (!pProb?.lp) continue;
+                                                    const pSol = solveLp(highs, pProb, {
+                                                        mip_rel_gap: isRosterPlan ? 0.005 : 0.001,
+                                                        mip_max_nodes: 128,
+                                                        mipIterations: 60000,
+                                                    });
+                                                    if (pSol && pSol.objective > 1e-9) {
+                                                        curFloors.push([p, pSol.objective * 0.999]);
+                                                        postFloors.push([p, pSol.objective * 0.999]);
+                                                    }
+                                                }
+                                            }
+                                            const cStageJson = JSON.stringify({ floors: curFloors, pace: fixedPace });
+                                            const cProb = JSON.parse(pkg.exact_problem(arInpJson, cStageJson));
+                                            if (!cProb?.lp) break;
+                                            const cSol = solveLp(highs, cProb, {
+                                                mip_rel_gap: isRosterPlan ? 0.005 : 0.002,
+                                                mip_max_nodes: 160,
+                                                mip_heuristic_effort: 0.25,
+                                                mip_pscost_minreliable: 2,
+                                                mip_heuristic_run_feasibility_jump: false,
+                                                mipIterations: 80000,
+                                            });
+                                            if (!cSol) break;
+                                            const cDec = JSON.parse(pkg.exact_plan(arInpJson, cStageJson, JSON.stringify({
+                                                values: cSol.values,
+                                                proven: cSol.proven,
+                                                bound: Number.isFinite(cSol.upper) ? cSol.upper : cSol.objective,
+                                            })));
+                                            if (!cDec?.success) break;
+                                            bestCoinDec = cDec;
+                                            let added = false;
+                                            for (const row of cDec.coin_items || []) {
+                                                if (row.status === 'producing' && row.item_name && !arChecked.has(row.item_name)) {
+                                                    arChecked.add(row.item_name);
+                                                    added = true;
+                                                }
+                                            }
+                                            if (!added) break;
+                                        }
+                                        if (bestCoinDec?.success) swDecodedPlan = bestCoinDec;
+                                    } catch (_) { /* keep swDecodedPlan */ }
+                                }
                             }
                         }
                     }
@@ -6522,6 +6678,7 @@ export async function planMultiStage({
                     ownedFacilities: spec.stageInput?.facilities,
                     plan: stPlan,
                     _collapsedPlan: rawStPlan,
+                    _initialByFacility: initialByFacility,
                     carry,
                     diff,
                     switches,
@@ -6840,7 +6997,7 @@ export async function planMultiStage({
                 st.diff.team = recomputed.team;
                 st.diff.switches = st.switches;
             }
-            prevStageInit = null;
+            prevStageInit = initialByFacility;
             prevStagePlan = pLast;
         } else if (!st.switches) {
             const { switches, initialByFacility } = computeStageSwitchesAndInitial(st.plan, st.days, st.useWorkshopSwitching, itemsByName, stOwned);
@@ -6866,13 +7023,14 @@ export async function planMultiStage({
             prevStagePlan = st.plan;
         } else {
             if (anyMicroImproved && st.diff) {
-                const recomputed = computeStageDiff(prevStagePlan, st.plan, st.diff.upgrades || [], recipeLevelByName, baseInput.roster?.members || null, stOwned, null, prevStageInit);
+                const recomputed = computeStageDiff(prevStagePlan, st.plan, st.diff.upgrades || [], recipeLevelByName, baseInput.roster?.members || null, stOwned, st._initialByFacility || null, prevStageInit);
                 st.diff.recipes = recomputed.recipes;
                 st.diff.team = recomputed.team;
             }
-            prevStageInit = null;
+            prevStageInit = st._initialByFacility || null;
             prevStagePlan = st.plan;
         }
+        if ('_initialByFacility' in st) delete st._initialByFacility;
     }
     const workshopSwitches = { totalSwitches: 0, stagesWithSwitches: 0, byFacility: {} };
     for (const st of stages) {
