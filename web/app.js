@@ -6,7 +6,7 @@ import {scheduleProfiles} from './recipe-schedule-plan.js';
 import {splitPhaseTasks} from './phase-work.js';
 // Aniimax Web Application
 
-import { currentLocale, sourceAttribute, translate } from './i18n.js?v=ux-refresh-6';
+import { currentLocale, sourceAttribute, translate } from './i18n.js?v=ux-refresh-7';
 import './math-translation.js?v=ux-refresh-3';
 import { autoMaximizeSeasonPoints } from './season-planning.js?v=optional-season-points';
 import { normalizeMapStyle } from './map-style.js?v=production-groups';
@@ -19,7 +19,7 @@ import { questIncome } from './quest-income.js';
 import { splitProductionSites } from './physical-production.js';
 import { cropPeakInput, selectCropPeakTeam, criticalCropJob } from './crop-peaks.js?v=team-support-3';
 import { withCropSupport } from './crop-support.js?v=team-support';
-import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-64';
+import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-65';
 
 const multiStageUi = initMultiStageUi({
     getHomeLevel: () => selectedHomeLevel(),

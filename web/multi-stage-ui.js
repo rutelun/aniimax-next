@@ -1,4 +1,4 @@
-import { translate } from './i18n.js?v=ux-refresh-3';
+import { translate } from './i18n.js?v=ux-refresh-7';
 import { rosterCatalogId, aniimoPortrait } from './roster-picker.js';
 import { materialChains } from './material-flow-schedule.js';
 
@@ -686,8 +686,8 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 });
             }
         }
-        if (microTitleEl) microTitleEl.textContent = translate('Micromanagement');
-        if (microSubEl) microSubEl.textContent = translate('Switch recipes mid-stage for extra coins');
+        if (microTitleEl) microTitleEl.textContent = translate('Switch recipes mid-plan');
+        if (microSubEl) microSubEl.textContent = translate('Earns more coins by swapping building recipes a few times');
         if (microFieldsRow) microFieldsRow.hidden = !state.micromanagement;
         if (microFieldsToggleEl) {
             microFieldsToggleEl.disabled = !state.micromanagement;
@@ -701,8 +701,8 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 });
             }
         }
-        if (microFieldsTitleEl) microFieldsTitleEl.textContent = translate('Including fields & woodlands');
-        if (microFieldsSubEl) microFieldsSubEl.textContent = translate('Also replant crops and trees mid-stage');
+        if (microFieldsTitleEl) microFieldsTitleEl.textContent = translate('Replant fields & woodlands');
+        if (microFieldsSubEl) microFieldsSubEl.textContent = translate('Also swap crops and trees');
 
         if (!tabsEl) return;
 
@@ -2002,7 +2002,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 ...presentGroups.map(g => [g, translate(g)]),
                 ...switchGroups,
             ];
-            if (activeActionCat === 'All' && allGroups.length > 1) {
+            if ((activeActionCat === 'All' && allGroups.length > 1) || (activeActionCat === 'Switches' && switchGroups.length > 0)) {
                 allGroups.forEach(([g, gLabel]) => {
                     const gWrap = document.createElement('div');
                     gWrap.className = 'v4-group';
@@ -2057,7 +2057,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         const microMain = microPerDay > 0 ? `+${formatCompact(microPerDay / unitDiv)}` : '0';
         const microSub = microPerDay > 0 ? `+${formatCompact(microPerDay / altDiv)} / ${altLbl} · +${formatCompact(microNetGain)}` : '';
         const microKpi = {
-            lbl: translate('Micromanagement bonus'),
+            lbl: translate('Switching bonus'),
             val: microMain,
             unit: microPerDay > 0 ? `/ ${unitLbl}` : '',
             badge: microBadge,
@@ -2065,7 +2065,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             tone: microPerDay > 0 ? 'accent' : 'neutral',
             tip: microPerDay > 0
                 ? `+${formatCompact(microNetGain)} (+${formatCompact(microPerDay / 24)} / ${translate('hour')} · +${formatCompact(microPerDay)} / ${translate('day')}${microBadge ? ` · ${microBadge}` : ''})`
-                : translate('Micromanagement bonus'),
+                : translate('Switching bonus'),
         };
 
         const ICO_RV = '<svg class="kpi-sub-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5l4.2 4.5H9.5v6.5h-3V7H3.8L8 2.5z" fill="currentColor"/></svg>';
