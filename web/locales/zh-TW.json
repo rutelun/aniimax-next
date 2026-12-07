@@ -1339,5 +1339,8 @@
   "Stop {item}": "停止 {item}",
   "Phase 1": "階段 1",
   "Phase 2": "階段 2",
-  "Day {from}–{to}": "第 {from}–{to} 天"
+  "Phase {n}": "階段 {n}",
+  "Day {from}–{to}": "第 {from}–{to} 天",
+  "Up to +{gap}% more possible": "最多還可多賺 +{gap}%",
+  "Approximate plan: up to {gap}% more profit may be possible (the solver stopped before proving the exact optimum).": "近似規劃：理論上最多還可多賺 {gap}%（求解器在證明最優解前已停止）。"
 }

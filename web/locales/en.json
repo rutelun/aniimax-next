@@ -1482,5 +1482,8 @@
   "Stop {item}",
   "Phase 1",
   "Phase 2",
-  "Day {from}–{to}"
+  "Phase {n}",
+  "Day {from}–{to}",
+  "Up to +{gap}% more possible",
+  "Approximate plan: up to {gap}% more profit may be possible (the solver stopped before proving the exact optimum)."
 ]

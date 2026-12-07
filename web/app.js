@@ -19,7 +19,7 @@ import { questIncome } from './quest-income.js';
 import { splitProductionSites } from './physical-production.js';
 import { cropPeakInput, selectCropPeakTeam, criticalCropJob } from './crop-peaks.js?v=team-support-3';
 import { withCropSupport } from './crop-support.js?v=team-support';
-import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-63';
+import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-64';
 
 const multiStageUi = initMultiStageUi({
     getHomeLevel: () => selectedHomeLevel(),
@@ -926,7 +926,7 @@ let globalRateMode = 'day';
 
 function currentUpgradeHorizonSec(plan = lastPlan) {
     if (activeMultiStage) {
-        if (Array.isArray(activeMultiStage.phaseDays) && activeMultiStage.phaseDays.length === 2) {
+        if (Array.isArray(activeMultiStage.phaseDays) && activeMultiStage.phaseDays.length >= 2) {
             const pDays = activeMultiStage.phaseDays[activeMultiPhaseIdx];
             if (Number.isFinite(pDays) && pDays > 0) return pDays * 86400;
         }
@@ -7394,7 +7394,7 @@ function buildFlowCarryInfo(plan, stage = activeMultiStage, prevStage = activePr
         }
     }
     const planHorizon = currentUpgradeHorizonSec(plan);
-    const hasPhaseDays = Array.isArray(stage?.phaseDays) && stage.phaseDays.length === 2;
+    const hasPhaseDays = Array.isArray(stage?.phaseDays) && stage.phaseDays.length >= 2;
     const rawStageDays = hasPhaseDays ? stage.phaseDays[activeMultiPhaseIdx] : stage?.days;
     const stageDaysSec = Number.isFinite(rawStageDays) && rawStageDays > 0 ? rawStageDays * 86400 : null;
     return {
@@ -7541,11 +7541,15 @@ function renderSeedTable(plan) {
     const planSec = plan?.level_up_preview?.seconds ?? plan?.level_up?.seconds;
     const day0Plan = activeMultiStage?.phases?.[0] || plan;
     const phase1Plan = activeMultiStage?.phases?.[1] || null;
+    const switchRecipeMetaByPhase = Array.isArray(activeMultiStage?.phases) && activeMultiStage.phases.length >= 2
+        ? activeMultiStage.phases.map(p => (p ? buildStageRecipeMeta(p) : null))
+        : null;
     multiStageUi.setStageSeeds({
         seeds,
         horizonLabel,
         recipeMeta: buildStageRecipeMeta(day0Plan),
         switchRecipeMeta: phase1Plan ? buildStageRecipeMeta(phase1Plan) : null,
+        switchRecipeMetaByPhase,
         planRecipes,
         plan,
         planDays: Number.isFinite(planSec) && planSec > 0 ? planSec / 86400 : null,
@@ -9007,9 +9011,28 @@ function updateRateDisplay(pickUnit = false) {
     }
     const gapEl = document.getElementById('plan-rate-gap');
     if (gapEl) {
-        gapEl.textContent = '';
-        gapEl.title = '';
-        gapEl.hidden = true;
+        const hasSingleGap = !activeMultiStage
+            && lastPlan.proven_optimal !== true
+            && Number.isFinite(lastPlan.upper_bound)
+            && lastPlan.upper_bound > 0
+            && lastPlan.rate_per_second > 0;
+        const gapPct = hasSingleGap
+            ? Math.max(0, (lastPlan.upper_bound - lastPlan.rate_per_second) / lastPlan.upper_bound) * 100
+            : 0;
+        gapEl.classList.remove('gap-optimal', 'gap-tight', 'gap-warn');
+        if (hasSingleGap && gapPct > 0.3) {
+            const gapText = formatGapPercent(gapPct);
+            const diff = Math.max(0, lastPlan.upper_bound - lastPlan.rate_per_second) * multiplier;
+            gapEl.textContent = `⚠ ${translate('Up to +{gap}% more possible').replace('{gap}', gapText)}`;
+            gapEl.title = translate('Approximate plan: up to {gap}% more profit may be possible (the solver stopped before proving the exact optimum).').replace('{gap}', gapText)
+                + ` (+${formatRate(diff)} ${unitLabel})`;
+            gapEl.classList.add('gap-warn');
+            gapEl.hidden = false;
+        } else {
+            gapEl.textContent = '';
+            gapEl.title = '';
+            gapEl.hidden = true;
+        }
     }
     const topMetric = document.getElementById('top-earner-metric');
     if (topMetric) {
@@ -9252,9 +9275,22 @@ function displayPlan(plan, keepLayout = false, revealImmediately = false) {
     if (plan.proven_optimal == null && !plan.upper_bound) {
         const reason = plan.fallback_reason ? ` (${plan.fallback_reason})` : '';
         explored.textContent = `The exact planner couldn't run${reason}, so this plan comes from the backup planner and may not be the very best. Reloading the page usually fixes this.`;
+        explored.classList.remove('ms-gap-warning');
         explored.style.display = '';
+    } else if (!activeMultiStage && plan.proven_optimal !== true && plan.upper_bound > 0 && plan.rate_per_second > 0) {
+        const gapPct = Math.max(0, (plan.upper_bound - plan.rate_per_second) / plan.upper_bound) * 100;
+        if (gapPct > 0.3) {
+            explored.textContent = `⚠ ${translate('Approximate plan: up to {gap}% more profit may be possible (the solver stopped before proving the exact optimum).').replace('{gap}', formatGapPercent(gapPct))}`;
+            explored.classList.add('ms-gap-warning');
+            explored.style.display = '';
+        } else {
+            explored.textContent = '';
+            explored.classList.remove('ms-gap-warning');
+            explored.style.display = 'none';
+        }
     } else {
         explored.textContent = '';
+        explored.classList.remove('ms-gap-warning');
         explored.style.display = 'none';
     }
 
@@ -9611,14 +9647,16 @@ async function runFindPlan() {
                             else grouped.set(gk, { ...item });
                         }
                         st.diff = { ...(st.diff || {}), team: [...grouped.values()] };
-                        prevTeamMap = st.phases?.[1] ? teamMapOf(st.phases[1]) : currTeamMap;
+                        const lastPhase = st.phases?.length ? st.phases[st.phases.length - 1] : null;
+                        prevTeamMap = lastPhase ? teamMapOf(lastPhase) : currTeamMap;
                     }
                 }
                 multiStageUi.renderMultiStageResult(parsedMs, (stage, idx, phaseIdx = 0) => {
                     activeMultiStage = stage;
-                    activeMultiPhaseIdx = stage?.phases?.length === 2 ? Math.min(1, Math.max(0, phaseIdx)) : 0;
+                    const phaseCount = Array.isArray(stage?.phases) && stage.phases.length >= 2 ? stage.phases.length : 0;
+                    activeMultiPhaseIdx = phaseCount ? Math.min(phaseCount - 1, Math.max(0, phaseIdx)) : 0;
                     activePrevStage = idx > 0 ? (parsedMs.stages[idx - 1] || null) : null;
-                    plansBySetup[bestSetup] = (stage?.phases?.length === 2 ? stage.phases[activeMultiPhaseIdx] : stage.plan);
+                    plansBySetup[bestSetup] = (phaseCount ? stage.phases[activeMultiPhaseIdx] : stage.plan);
                     planContext.homeLevel = stage.fromRv ?? stage.rv ?? selectedHomeLevel();
                     showSelectedPlan(false, !planResultsDeferred);
                 });

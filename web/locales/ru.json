@@ -1482,5 +1482,8 @@
   "Stop {item}": "Остановить {item}",
   "Phase 1": "Фаза 1",
   "Phase 2": "Фаза 2",
-  "Day {from}–{to}": "День {from}–{to}"
+  "Phase {n}": "Фаза {n}",
+  "Day {from}–{to}": "День {from}–{to}",
+  "Up to +{gap}% more possible": "Возможно ещё до +{gap}%",
+  "Approximate plan: up to {gap}% more profit may be possible (the solver stopped before proving the exact optimum).": "Приближённый расчёт: теоретически возможен ещё до +{gap}% профита (солвер остановился раньше полного доказательства оптимума)."
 }

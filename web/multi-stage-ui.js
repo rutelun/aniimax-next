@@ -159,6 +159,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
     let stagePlanDays = null;
     let stageRecipeMeta = {};
     let stageSwitchRecipeMeta = {};
+    let stageSwitchRecipeMetaByPhase = null;
     let seedsHorizonLabel = '';
     let onGotoLayoutCb = null;
     let onOpenClimateGuideCb = null;
@@ -1409,9 +1410,14 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             const swGroupId = `sw:${sw.recurringDaily ? 'daily:' : ''}${String(swMins).padStart(6, '0')}`;
             const timeLabel = formatSwitchAfter(sw);
             const targetItem = sw.toItem || sw.fromItem;
-            const swMetaPool = (sw.microPhase && sw.toItem && stageSwitchRecipeMeta && Object.keys(stageSwitchRecipeMeta).length)
-                ? stageSwitchRecipeMeta
-                : stageRecipeMeta;
+            const phaseMeta = (sw.microPhase && Number.isInteger(sw.phaseIndex) && Array.isArray(stageSwitchRecipeMetaByPhase))
+                ? stageSwitchRecipeMetaByPhase[sw.phaseIndex]
+                : null;
+            const swMetaPool = (sw.microPhase && sw.toItem && phaseMeta && Object.keys(phaseMeta).length)
+                ? phaseMeta
+                : ((sw.microPhase && sw.toItem && stageSwitchRecipeMeta && Object.keys(stageSwitchRecipeMeta).length)
+                    ? stageSwitchRecipeMeta
+                    : stageRecipeMeta);
             const modeKey = sw.microPhase && sw.toItem && typeof sw.toElectric === 'boolean'
                 ? `${sw.facility}|${targetItem}|${sw.toElectric ? 'e' : 'w'}`
                 : null;
@@ -2310,31 +2316,56 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
 
             renderActionsCard();
 
+            const gapWarnEl = document.getElementById('ms-gap-warning');
+            if (gapWarnEl) {
+                const opt = result.summary?.optimality;
+                const routeGapPct = (opt && !opt.proven && Number.isFinite(opt.gap)) ? opt.gap * 100 : 0;
+                const stageMicroGapPct = (st && !st.microProven && Number.isFinite(st.microGap)) ? st.microGap * 100 : 0;
+                const sumMicroGapPct = Number.isFinite(result.summary?.microGap) ? result.summary.microGap * 100 : 0;
+                const maxGapPct = Math.max(routeGapPct, stageMicroGapPct, sumMicroGapPct);
+                if (maxGapPct > 0.3) {
+                    const fmtGap = maxGapPct < 1
+                        ? (Math.ceil(maxGapPct * 100) / 100).toFixed(2)
+                        : (Math.ceil(maxGapPct * 10) / 10).toFixed(1);
+                    gapWarnEl.textContent = `⚠ ${translate('Approximate plan: up to {gap}% more profit may be possible (the solver stopped before proving the exact optimum).').replace('{gap}', fmtGap)}`;
+                    gapWarnEl.hidden = false;
+                } else {
+                    gapWarnEl.textContent = '';
+                    gapWarnEl.hidden = true;
+                }
+            }
+
             const prodEl = document.getElementById('ms-stage-prod');
             if (prodEl) {
-                const hasPhases = Array.isArray(st.phases) && st.phases.length === 2;
-                const phaseIdx = hasPhases ? Math.min(1, Math.max(0, activePhaseIdx)) : 0;
+                const hasPhases = Array.isArray(st.phases) && st.phases.length >= 2;
+                const phaseIdx = hasPhases ? Math.min(st.phases.length - 1, Math.max(0, activePhaseIdx)) : 0;
                 const activePlan = hasPhases ? st.phases[phaseIdx] : st.plan;
                 const [, sub] = stageLabel(st, activeStageIdx);
                 prodEl.innerHTML = `<p class="m3-title">${esc(translate('Stage production'))} · ${esc(sub)}</p>`;
 
                 if (hasPhases) {
-                    const p0Days = st.phaseDays?.[0] ?? (st.days ? st.days * 0.5 : 15);
-                    const totalD = Number.isFinite(st.days) ? st.days : (p0Days + (st.phaseDays?.[1] ?? 0));
+                    const phaseCount = st.phases.length;
+                    const pDaysList = Array.isArray(st.phaseDays) && st.phaseDays.length === phaseCount
+                        ? st.phaseDays
+                        : st.phases.map(() => (Number.isFinite(st.days) ? st.days / phaseCount : 30 / phaseCount));
                     const fmtD = (v) => (Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1));
                     const switcher = document.createElement('div');
                     switcher.className = 'ms-phase-switcher';
                     switcher.setAttribute('role', 'group');
-                    const labels = [
-                        { title: translate('Phase 1'), range: translate('Day {from}–{to}').replace('{from}', '0').replace('{to}', fmtD(p0Days)) },
-                        { title: translate('Phase 2'), range: translate('Day {from}–{to}').replace('{from}', fmtD(p0Days)).replace('{to}', fmtD(totalD)) },
-                    ];
-                    labels.forEach((lbl, pIdx) => {
+                    let cumD = 0;
+                    pDaysList.forEach((durD, pIdx) => {
+                        const startD = cumD;
+                        cumD += durD || 0;
+                        const endD = pIdx === phaseCount - 1 && Number.isFinite(st.days) ? st.days : cumD;
+                        const title = translate('Phase {n}').replace('{n}', String(pIdx + 1));
+                        const range = translate('Day {from}–{to}')
+                            .replace('{from}', fmtD(startD))
+                            .replace('{to}', fmtD(endD));
                         const btn = document.createElement('button');
                         btn.type = 'button';
                         btn.className = 'ms-phase-btn';
                         btn.setAttribute('aria-pressed', String(phaseIdx === pIdx));
-                        btn.innerHTML = `${esc(lbl.title)}<small>${esc(lbl.range)}</small>`;
+                        btn.innerHTML = `${esc(title)}<small>${esc(range)}</small>`;
                         btn.onclick = () => {
                             if (activePhaseIdx === pIdx) return;
                             activePhaseIdx = pIdx;
@@ -2534,11 +2565,12 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         enhancePriorityList,
         renderMultiStageResult,
         hideMultiStageResult,
-        setStageSeeds: ({ seeds = [], horizonLabel = '', recipeMeta = null, switchRecipeMeta = null, planRecipes = null, plan = null, planDays = null, onGotoLayout = null, onOpenClimateGuide = null, getClimateDiagrams = null } = {}) => {
+        setStageSeeds: ({ seeds = [], horizonLabel = '', recipeMeta = null, switchRecipeMeta = null, switchRecipeMetaByPhase = null, planRecipes = null, plan = null, planDays = null, onGotoLayout = null, onOpenClimateGuide = null, getClimateDiagrams = null } = {}) => {
             stageSeeds = seeds;
             seedsHorizonLabel = horizonLabel;
             if (recipeMeta !== null) stageRecipeMeta = recipeMeta;
             stageSwitchRecipeMeta = switchRecipeMeta || {};
+            stageSwitchRecipeMetaByPhase = Array.isArray(switchRecipeMetaByPhase) ? switchRecipeMetaByPhase : null;
             if (planRecipes !== null) stagePlanRecipes = planRecipes;
             if (plan !== null) stagePlan = plan;
             stagePlanDays = planDays;

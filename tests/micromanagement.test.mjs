@@ -6,8 +6,12 @@ import highsModule from '../web/vendor/highs/highs.mjs';
 import { simpleSetup, SPECIAL_RECIPES, SEASONS } from '../web/facility-config.js';
 import {
     NO_REPLANT_SWITCHABLE,
+    MICRO_MIN_MOMENT_GAIN_RATIO,
     augmentLpWith2PhaseControl,
+    augmentLpWithMultiPhaseControl,
+    collapseRedundantPhases,
     computePhaseTransitionSwitches,
+    computeMultiPhaseSwitches,
     planMultiStage,
 } from '../web/multi-stage-plan.js';
 
@@ -114,6 +118,63 @@ test('computePhaseTransitionSwitches excludes lockFacilities and records toElect
     assert.equal(sw[0].microPhase, true);
 });
 
+test('augmentLpWithMultiPhaseControl links consecutive boundaries for K=3 phases', () => {
+    const prob = {
+        lp: 'Maximize\n obj: + 1 x0 + 1 x1 + 1 x2 + 1 x3 + 1 x4 + 1 x5\nSubject To\n c0: + 1 x0 <= 10\nBounds\n 0 <= x0 <= 10\n 0 <= x1 <= 10\n 0 <= x2 <= 10\n 0 <= x3 <= 10\n 0 <= x4 <= 10\n 0 <= x5 <= 10\nEnd',
+        variables: 6,
+        variable_keys: [
+            's0:units:wheat', 's1:units:wheat', 's2:units:wheat',
+            's0:units:cocoa_powder', 's1:units:cocoa_powder', 's2:units:cocoa_powder',
+        ],
+    };
+    const itemsByName = new Map([
+        ['wheat', { name: 'wheat', facility: 'Farmland' }],
+        ['cocoa_powder', { name: 'cocoa_powder', facility: 'Carousel Mill' }],
+    ]);
+    const lp = augmentLpWithMultiPhaseControl(prob, itemsByName, { numPhases: 3, noReplant: true });
+    assert.ok(lp.includes('sw_lock_0: + 1 x1 - 1 x0 = 0'));
+    assert.ok(lp.includes('sw_lock_1: + 1 x2 - 1 x1 = 0'));
+    assert.ok(lp.includes('sw_diff_2: + 1 x4 - 1 x3'));
+    assert.ok(lp.includes('sw_diff_3: + 1 x5 - 1 x4'));
+    assert.equal(MICRO_MIN_MOMENT_GAIN_RATIO, 0.003);
+});
+
+test('collapseRedundantPhases merges identical adjacent phases and computeMultiPhaseSwitches assigns phaseIndex', () => {
+    const pA = {
+        rate_per_second: 10,
+        coin_items: [{ status: 'producing', facility: 'Carousel Mill', item_name: 'cocoa_powder', facility_count: 1 }],
+    };
+    const pA2 = {
+        rate_per_second: 12,
+        coin_items: [{ status: 'producing', facility: 'Carousel Mill', item_name: 'cocoa_powder', facility_count: 1 }],
+    };
+    const pB = {
+        rate_per_second: 20,
+        coin_items: [{ status: 'producing', facility: 'Carousel Mill', item_name: 'gold_dust', facility_count: 1 }],
+    };
+    const pC = {
+        rate_per_second: 25,
+        coin_items: [{ status: 'producing', facility: 'Carousel Mill', item_name: 'pearl_powder', facility_count: 1 }],
+    };
+    const collapsed = collapseRedundantPhases([pA, pA2, pB, pC], [6, 6, 12, 6]);
+    assert.equal(collapsed.phases.length, 3);
+    assert.deepEqual(collapsed.phaseDays, [12, 12, 6]);
+    assert.equal(collapsed.phases[0].rate_per_second, 11);
+
+    const switches = computeMultiPhaseSwitches(collapsed.phases, collapsed.phaseDays, {
+        existingWorkshopSwitches: [{ afterHours: 240, facility: 'Chimney Kiln', fromItem: 'coarse_sifted_ore', toItem: 'sintered_ore_brick', count: 1 }],
+    });
+    const micro = switches.filter(sw => sw.microPhase);
+    assert.equal(micro.length, 2);
+    assert.equal(micro[0].afterHours, 288);
+    assert.equal(micro[0].phaseIndex, 1);
+    assert.equal(micro[0].toItem, 'gold_dust');
+    assert.equal(micro[1].afterHours, 576);
+    assert.equal(micro[1].phaseIndex, 2);
+    assert.equal(micro[1].toItem, 'pearl_powder');
+    assert.equal(switches.length, 3);
+});
+
 test('planMultiStage: RV 22 (30d) micromanagement without and with fields', { skip: !fs.existsSync(wasmPath) }, async () => {
     const { pkg, highs } = await loadSolver();
     const setup22 = simpleSetup(22);
@@ -146,9 +207,11 @@ test('planMultiStage: RV 22 (30d) micromanagement without and with fields', { sk
     assert.ok(resNoFields.summary.microNetGain > 0, `expected positive microNetGain, got ${resNoFields.summary.microNetGain}`);
     assert.ok(resNoFields.stages[0].switches.length > 0, 'expected switches');
     assert.ok(resNoFields.stages[0].diff.recipes.length > 0, 'expected Day-0 diff recipes on horizon stage');
-    assert.equal(resNoFields.stages[0].phases?.length, 2, 'expected 2 phases');
-    assert.equal(resNoFields.stages[0].phaseDays?.length, 2, 'expected phaseDays tuple');
-    assert.ok(Math.abs((resNoFields.stages[0].phaseDays[0] + resNoFields.stages[0].phaseDays[1]) - 30) < 1e-6);
+    assert.ok(resNoFields.stages[0].phases?.length >= 2 && resNoFields.stages[0].phases.length <= 5, 'expected 2..5 phases');
+    assert.equal(resNoFields.stages[0].phaseDays?.length, resNoFields.stages[0].phases.length, 'expected phaseDays matching phases');
+    assert.equal(resNoFields.stages[0].microMoments, resNoFields.stages[0].phases.length - 1);
+    assert.ok(resNoFields.stages[0].phaseDays.every(d => d >= 30 * 0.2 - 1e-6), 'every phase must be >= 20% of stage time');
+    assert.ok(Math.abs(resNoFields.stages[0].phaseDays.reduce((a, b) => a + b, 0) - 30) < 1e-3);
     assert.ok(
         resNoFields.stages[0].switches.every(sw => NO_REPLANT_SWITCHABLE.has(sw.facility)),
         'noReplant must not switch Farmland/Woodland',
@@ -199,8 +262,10 @@ test('planMultiStage: RV 20 -> 22 + Stockpile ON + micromanagement', { skip: !fs
     assert.ok(res.stages.some(st => st.kind === 'level_up' && st.switches?.length > 0));
     const microStage = res.stages.find(st => st.microGain > 0);
     assert.ok(microStage, 'expected at least one micromanaged level_up stage');
-    assert.equal(microStage.phases?.length, 2, 'expected 2 phases on micromanaged stage');
-    assert.equal(microStage.phaseDays?.length, 2, 'expected phaseDays on micromanaged stage');
+    assert.ok(microStage.phases?.length >= 2 && microStage.phases.length <= 5, 'expected 2..5 phases on micromanaged stage');
+    assert.equal(microStage.phaseDays?.length, microStage.phases.length, 'expected phaseDays matching phases');
+    assert.ok(microStage.phaseDays.every(d => d >= microStage.days * 0.2 - 0.05), 'every phase must be >= 20% of stage time');
+    assert.ok(Math.abs(microStage.phaseDays.reduce((a, b) => a + b, 0) - microStage.days) < 0.05, 'phaseDays must sum to stage days');
 });
 
 test('planMultiStage: RV 21 -> 22 custom roster + Stockpile ON + micromanagement', { skip: !fs.existsSync(wasmPath) }, async () => {
@@ -247,6 +312,9 @@ test('planMultiStage: RV 21 -> 22 custom roster + Stockpile ON + micromanagement
     assert.equal(res.success, true, res.error);
     assert.ok(res.summary.microNetGain > 0, `expected positive microNetGain on custom roster, got ${res.summary.microNetGain}`);
     const st = res.stages.find(s => s.microGain > 0);
-    assert.ok(st?.phases?.length === 2, 'expected expanded 2-phase custom roster stage');
+    assert.ok(st?.phases?.length >= 2 && st.phases.length <= 5, 'expected expanded multi-phase custom roster stage');
+    assert.equal(st.phaseDays?.length, st.phases.length, 'expected phaseDays matching phases');
+    assert.ok(st.phaseDays.every(d => d >= st.days * 0.2 - 0.05), 'every phase must be >= 20% of stage time');
+    assert.ok(Math.abs(st.phaseDays.reduce((a, b) => a + b, 0) - st.days) < 0.05, 'phaseDays must sum to stage days');
     assert.ok(st.switches?.length > 0, 'expected switches on custom roster stage');
 });
