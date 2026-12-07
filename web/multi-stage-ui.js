@@ -2441,6 +2441,52 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
 
     return {
         getState: () => ({ ...state, stock: { ...state.stock } }),
+        getShareState: () => {
+            const out = {};
+            if (state.targetRv > 0) out.targetRv = state.targetRv;
+            if (state.includeProcessing) out.includeProcessing = true;
+            if (state.micromanagement) out.micromanagement = true;
+            if (state.micromanagement && state.micromanagementIncludeFields) out.micromanagementIncludeFields = true;
+            if (state.dailyCoinExpense > 0) out.dailyCoinExpense = state.dailyCoinExpense;
+            if (state.coinsHave > 0) out.coinsHave = state.coinsHave;
+            if (state.sandHave > 0) out.sandHave = state.sandHave;
+            if (state.woodHave > 0) out.woodHave = state.woodHave;
+            const cleanStock = Object.fromEntries(
+                Object.entries(state.stock || {}).filter(([k, v]) => typeof k === 'string' && Number.isFinite(Number(v)) && Number(v) > 0)
+                    .map(([k, v]) => [k, Number(v)])
+            );
+            if (Object.keys(cleanStock).length) out.stock = cleanStock;
+            return out;
+        },
+        applyShareState: (shared, { persist = false } = {}) => {
+            const src = (shared && typeof shared === 'object' && !Array.isArray(shared)) ? shared : {};
+            state.targetRv = Number.isFinite(Number(src.targetRv)) && Number(src.targetRv) > 0
+                ? clamp(Math.round(Number(src.targetRv)), 1, 22)
+                : 0;
+            state.includeProcessing = Boolean(src.includeProcessing);
+            state.micromanagement = Boolean(src.micromanagement);
+            state.micromanagementIncludeFields = Boolean(src.micromanagement && src.micromanagementIncludeFields);
+            state.dailyCoinExpense = Math.max(0, Number(src.dailyCoinExpense) || 0);
+            state.coinsHave = Math.max(0, Number(src.coinsHave) || 0);
+            state.sandHave = Math.max(0, Number(src.sandHave) || 0);
+            state.woodHave = Math.max(0, Number(src.woodHave) || 0);
+            const cleanStock = {};
+            if (src.stock && typeof src.stock === 'object' && !Array.isArray(src.stock)) {
+                for (const [k, v] of Object.entries(src.stock)) {
+                    const num = Number(v);
+                    if (typeof k === 'string' && Number.isFinite(num) && num > 0) cleanStock[k] = num;
+                }
+            }
+            state.stock = cleanStock;
+            if (expInput) expInput.value = String(state.dailyCoinExpense || 0);
+            if (coinsInput) coinsInput.value = String(state.coinsHave || 0);
+            if (sandInput) sandInput.value = String(state.sandHave || 0);
+            if (woodInput) woodInput.value = String(state.woodHave || 0);
+            if (persist) saveState(state);
+            updateSummary();
+            renderGrid();
+            enhancePriorityList(null, getHomeLevel());
+        },
         setItemsData: (allItems) => {
             itemEnvMap.clear();
             for (const it of allItems || []) {

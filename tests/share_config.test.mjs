@@ -55,3 +55,20 @@ test('a roster-only link keeps empty cells and does not require facility setting
     const invalid = new URL(await createShareUrl('https://example.com/', { ...roster, rosterSlots: [] }));
     await assert.rejects(readShareHash(invalid.hash), /Invalid shared config/);
 });
+
+test('share link round-trips multi-stage and micromanagement settings', async () => {
+    const withMicro = {
+        ...setup,
+        multiStage: {
+            targetRv: 22,
+            includeProcessing: true,
+            micromanagement: true,
+            micromanagementIncludeFields: true,
+            dailyCoinExpense: 150000,
+            coinsHave: 2000000,
+            stock: { mineral_sand: 5000, wood_block: 120 },
+        },
+    };
+    const url = new URL(await createShareUrl('https://example.com/', withMicro));
+    assert.deepEqual(await readShareHash(url.hash), withMicro);
+});

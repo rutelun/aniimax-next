@@ -19,11 +19,11 @@ import { questIncome } from './quest-income.js';
 import { splitProductionSites } from './physical-production.js';
 import { cropPeakInput, selectCropPeakTeam, criticalCropJob } from './crop-peaks.js?v=team-support-3';
 import { withCropSupport } from './crop-support.js?v=team-support';
-import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-62';
+import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-63';
 
 const multiStageUi = initMultiStageUi({
     getHomeLevel: () => selectedHomeLevel(),
-    onChange: () => { markResultsStale(); renderPriorities(); },
+    onChange: () => { saveInputsToStorage(); renderPriorities(); },
 });
 
 import {
@@ -686,6 +686,10 @@ function currentConfig() {
     if (!customBuildings && !String(data['home-level'] ?? '').trim()) {
         data['home-level'] = String(selectedHomeLevel());
     }
+    if (typeof multiStageUi !== 'undefined' && typeof multiStageUi.getShareState === 'function') {
+        const msState = multiStageUi.getShareState();
+        if (msState && Object.keys(msState).length) data.multiStage = msState;
+    }
     return data;
 }
 
@@ -827,6 +831,11 @@ function loadInputsFromStorage(data) {
         storageEl.max = storageLim;
         storageEl.placeholder = String(storageLim);
         if (!storageCountCustom) storageEl.value = String(storageLim);
+    }
+    if (typeof multiStageUi !== 'undefined' && typeof multiStageUi.applyShareState === 'function') {
+        if (data.multiStage && typeof data.multiStage === 'object') {
+            multiStageUi.applyShareState(data.multiStage, { persist: false });
+        }
     }
 }
 
@@ -10058,6 +10067,9 @@ async function initApp() {
     populateHomeLevels();
     initSeasonSelect();
     loadInputsFromStorage(savedData);
+    if (sharedData && !sharedRoster && !savedData?.multiStage) {
+        multiStageUi.applyShareState({}, { persist: false });
+    }
     attachAutoSave();
     attachFacilityTierHandlers();
     attachFacilitySearch();
