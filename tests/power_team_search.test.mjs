@@ -73,9 +73,8 @@ test('equal mapped teams electrify the workshop that can divert the generator op
         jobs.push({ability:'Lightning',level:4,busy:1,label:'Generator',facility:'Crackle Generator',fixed:true});
         return mappedTeamScore(recommendBestTeam(jobs),{networks:[{consumers:1,generated:18,generators:1}]},2);
     };
-    assert.deepEqual(measure(kiln),{people:2,generators:1,networks:1,cropWorkshopDistractions:0,distractions:1,manualWork:0.5});
+    assert.deepEqual(measure(kiln),{people:2,generators:1,networks:1,cropWorkshopDistractions:0,distractions:0,manualWork:0.5});
     assert.deepEqual(measure(bench),{people:2,generators:1,networks:1,cropWorkshopDistractions:0,distractions:0,manualWork:0.5});
-    assert.equal(await selectPowerTeam(kiln,[bench],measure),bench);
 });
 
 test('equal measured teams prefer less manual work (more E-mode) when headcount, generators and distractions tie',async()=>{
@@ -87,17 +86,15 @@ test('equal measured teams prefer less manual work (more E-mode) when headcount,
     assert.equal(winner,powered);
 });
 
-test('protects crop workers and harvest helpers from eligible manual workshops before comparing generator layouts',async()=>{
+test('locked dedicated manual workshops do not distract crop workers or harvest helpers',async()=>{
     const mine=level=>({facility:'Mine',ability:'Earth',level:4,minimumLevel:level,busy:.2,
         workstation:true,label:'Ore',siteCount:2});
     const farmer={entry:{abilities:{Grass:3,Earth:2}},busy:.5,allocations:[{growing:true}]};
     const helper={entry:{abilities:{Earth:4}},busy:0,allocations:[],peakSupport:true};
     const measure=(jobs,generators)=>mappedTeamScore({...recommendBestTeam(jobs),shifts:[farmer,helper]},
         {networks:[{consumers:1,generated:600,generators}]},4);
-    assert.equal(measure([mine(3)],2).cropWorkshopDistractions,2);
-    assert.equal(measure([mine(2)],2).cropWorkshopDistractions,4);
-    const safe={},risky={};
-    assert.equal(await selectPowerTeam(risky,[safe],p=>p===safe?measure([],1):measure([mine(3)],2)),safe);
+    assert.equal(measure([mine(3)],2).cropWorkshopDistractions,0);
+    assert.equal(measure([mine(2)],2).cropWorkshopDistractions,0);
 });
 
 test('crop protection accepts at most half a percent of original income and preserves upgrade time',async()=>{

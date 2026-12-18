@@ -4,6 +4,7 @@ import { workerTravelSeconds } from './worker-travel.js?v=logic-audit';
 import { dispatchLocations, estimateJobSwitching, TASK_SWITCHING } from './task-switching.js?v=base-travel';
 import {canElectrify} from './physical-power.js';
 import {splitPhaseTasks} from './phase-work.js';
+import {dedicatedFacilityOfShift, computeBestTeamLocks} from './facility-locks.js';
 
 const EPSILON = 1e-6;
 const roleKey = ({ ability, level, family }) => `${ability}|${level}|${family || ''}`;
@@ -65,13 +66,13 @@ export function cropWorkshopDistractions(team) {
     return count;
 }
 
-const LEGENDARY_IDS = new Set(['irisalis', 'somniwing']);
+const LEGENDARY_IDS = new Set(['irisalis', 'somniwing', 'tempestra']);
 export const isPrismanaEntry = entry => Boolean(entry?.id?.includes('prismana') || /prismana/i.test(entry?.form || ''));
 export const isLegendaryEntry = entry => Boolean(
     entry?.legendary
     || LEGENDARY_IDS.has(entry?.id)
     || LEGENDARY_IDS.has(entry?.catalogId)
-    || /^(irisalis|somniwing)\b/i.test(entry?.name ?? '')
+    || /^(irisalis|somniwing|tempestra)\b/i.test(entry?.name ?? '')
 );
 const rareRank = entry => isPrismanaEntry(entry) ? 2 : isLegendaryEntry(entry) ? 1 : 0;
 
@@ -193,9 +194,31 @@ export function recommendBestTeam(jobs, haulingBusy = 0, dispatch = [], options 
         const spareFor=(shift,job)=>Math.max(0,Math.min(1-shift.busy,...profile(job).map((factor,i)=>factor>0?(1-(shift.phaseBusy?.[i]||0))/factor:Infinity)));
         const shifts = [];
         const available = [];
-        const competing = shift => open.filter(job => !(job.growing && shift.growing) &&
-            !shift.allocations.some(own => own.ability === job.ability && own.label === job.label &&
-                own.siteKey === job.siteKey && own.point === job.point));
+        const lockedFacSet = () => {
+            // A lockable facility is protected whenever every shift assigned to it works ONLY at that facility
+            // (so each of its operators can be locked to it in-game).
+            const byFac = new Map();
+            for (const s of shifts) {
+                const ded = dedicatedFacilityOfShift(s);
+                for (const a of s.allocations || []) {
+                    if (!a?.facility || !(a.busy > EPSILON)) continue;
+                    const prev = byFac.get(a.facility) ?? true;
+                    byFac.set(a.facility, prev && ded === a.facility);
+                }
+            }
+            const out = new Set();
+            for (const [fac, allDedicated] of byFac) if (allDedicated) out.add(fac);
+            return out;
+        };
+        const competing = shift => {
+            // A dedicated single-facility shift can be locked in-game, so its other skills never distract it.
+            if (dedicatedFacilityOfShift(shift)) return [];
+            const lockedFacs = lockedFacSet();
+            return open.filter(job => !(job.growing && shift.growing)
+                && !lockedFacs.has(job.facility)
+                && !shift.allocations.some(own => own.ability === job.ability && own.label === job.label
+                    && own.siteKey === job.siteKey && own.point === job.point));
+        };
         const candidateFor = shift => bestForm(shift.candidates,[...shift.roles.values()],shift.growing,competing(shift),options);
         const compatible = (shift, job, candidates) => {
             if (job.personality && shift.personalities.has(opposedPersonality(job.personality))) return null;
@@ -554,22 +577,43 @@ export function recommendBestTeam(jobs, haulingBusy = 0, dispatch = [], options 
             }
         }
 
+        const finalShifts = shifts.flatMap(pool => {
+            const { candidates, roles, growing, fixed, homes, ...shift } = pool;
+            const requirements = [...roles.values()];
+            const {entry,distractions} = candidateFor(pool);
+            const abilities = entry?.abilities ?? Object.fromEntries(requirements.map(role => [role.ability, role.level]));
+            const result={ ...shift, entry, abilities, distractions, family: entry?.family ?? requirements.find(role => role.family)?.family ?? null };
+            if(!phases||Math.max(...(shift.phaseBusy||[]))<=1+EPSILON)return [result];
+            const durations=options.phaseDurations||Array(phases).fill(1);
+            const profiles=new Map(shift.allocations.map(a=>[a.label,a.profile]));
+            const split=splitPhaseTasks([...shift.tasks].map(([label,busy])=>({label,busy,profile:profiles.get(label)})),durations);
+            return split.map(copy=>({...result,...copy,allocations:shift.allocations.filter(a=>copy.tasks.has(a.label)).map(a=>({...a,
+                busy:a.busy*copy.tasks.get(a.label)/(shift.tasks.get(a.label)||1),profile:copy.profiles.get(a.label)}))}));
+        });
+        const teamLocks = computeBestTeamLocks(finalShifts, { hasHauling: haulingBusy > EPSILON });
+        const fullyLockedFacs = new Set();
+        {
+            const facStatus = new Map();
+            for (const s of finalShifts) {
+                const lock = teamLocks.get(s);
+                if (lock) {
+                    s.lockedFacility = lock.facility;
+                    s.lockReason = lock.reason;
+                }
+                const ded = dedicatedFacilityOfShift(s);
+                for (const a of s.allocations || []) {
+                    if (!a?.facility || !(a.busy > EPSILON)) continue;
+                    const prev = facStatus.get(a.facility) ?? true;
+                    facStatus.set(a.facility, prev && ded === a.facility);
+                }
+            }
+            for (const [fac, allDed] of facStatus) if (allDed) fullyLockedFacs.add(fac);
+        }
         return {
             haulingSpare,
-            manualWorkshops:open.filter(j=>j.workstation && canElectrify(j.facility)),
-            shifts: shifts.flatMap(pool => {
-                const { candidates, roles, growing, fixed, homes, ...shift } = pool;
-                const requirements = [...roles.values()];
-                const {entry,distractions} = candidateFor(pool);
-                const abilities = entry?.abilities ?? Object.fromEntries(requirements.map(role => [role.ability, role.level]));
-                const result={ ...shift, entry, abilities, distractions, family: entry?.family ?? requirements.find(role => role.family)?.family ?? null };
-                if(!phases||Math.max(...(shift.phaseBusy||[]))<=1+EPSILON)return [result];
-                const durations=options.phaseDurations||Array(phases).fill(1);
-                const profiles=new Map(shift.allocations.map(a=>[a.label,a.profile]));
-                const split=splitPhaseTasks([...shift.tasks].map(([label,busy])=>({label,busy,profile:profiles.get(label)})),durations);
-                return split.map(copy=>({...result,...copy,allocations:shift.allocations.filter(a=>copy.tasks.has(a.label)).map(a=>({...a,
-                    busy:a.busy*copy.tasks.get(a.label)/(shift.tasks.get(a.label)||1),profile:copy.profiles.get(a.label)}))}));
-            }),
+            // Manual workshops whose operators are all lockable to that facility cannot be stolen by crop workers.
+            manualWorkshops:open.filter(j=>j.workstation && canElectrify(j.facility) && !fullyLockedFacs.has(j.facility)),
+            shifts: finalShifts,
         };
     };
 

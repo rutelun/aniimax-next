@@ -1,6 +1,7 @@
 import { FACILITIES, PERSONALITY_PAIRS } from './facility-config.js';
 import { isRareEntry } from './roster-swaps.js';
 import { buildReactiveDispatch, measuredDispatchWork, permanentWorkers } from './reactive-dispatch.js';
+import { computeRouteFacilityLocks, isLockableFacility, isPlotFacility } from './facility-locks.js';
 import { cropPeakInput, keepsGrowerAvailability, selectCropPeakTeam } from './crop-peaks.js';
 import {
     compactMeasuredTeam,
@@ -176,6 +177,7 @@ export function buildPrismanaSearchRoster({
             ? bestPersonalitiesForCard(card, { facilities, recipes, exclude, season })
             : (card.personalities || []).filter(Boolean),
         family: card.family || null,
+        ...(card.locked_facilities?.length ? { locked_facilities: [...card.locked_facilities] } : {}),
     }));
 
     if (!nonPrismana.length) return { members, templates: {} };
@@ -371,19 +373,47 @@ function keepsCropPeaks(peaks, basePeaks, { sameSpeed = false } = {}) {
     return true;
 }
 
-// Active non-electric ingredient-fed processors (e.g. Jukebox Dryer / Dark 3,
-// Chimney Kiln / Fire 3, Bouncy Brew Keg / Water 1). Any active mobile worker
-// with the required ability/level and free time can pick up batches here.
-function activeOpenProcessors(plan, byRecipe) {
+// Active non-electric ingredient-fed processors whose operators are NOT locked to that facility
+// (unlocked multi-task stations can still be picked up by free mobile workers; dedicated
+// single-facility specialists are locked in-game and cannot be stolen by Dark/crop workers).
+function activeOpenProcessors(plan, byRecipe, members = null, perm = null) {
     const list = [];
     const keys = new Set();
+    let lockedKeys = new Map();
+    if (members?.length) {
+        lockedKeys = computeRouteFacilityLocks(members, plan?.roster_routes || [], perm || []).lockedKeys;
+    } else if (plan?.roster_routes?.length) {
+        // Fallback when member capacities aren't passed: a key is locked if every active operator
+        // works exclusively at that single lockable facility (no plots, hauling, or other facility).
+        const memberFacs = new Map();
+        const memberDirty = new Set();
+        const keyOps = new Map();
+        for (const r of plan.roster_routes) {
+            if (!(r.job_rate > 1e-8) || r.member == null) continue;
+            if (isPlotFacility(r.facility) || r.jobs?.some(([n]) => n) || (r.hauling || 0) > 1e-6) {
+                memberDirty.add(r.member);
+                continue;
+            }
+            if (!isLockableFacility(r.facility)) { memberDirty.add(r.member); continue; }
+            if (!memberFacs.has(r.member)) memberFacs.set(r.member, new Set());
+            memberFacs.get(r.member).add(r.facility);
+            const k = `${r.facility}|${r.item}|Production`;
+            if (!keyOps.has(k)) keyOps.set(k, new Set());
+            keyOps.get(k).add(r.member);
+        }
+        for (const [k, ops] of keyOps) {
+            if (ops.size > 0 && [...ops].every(m => !memberDirty.has(m) && (memberFacs.get(m)?.size === 1))) {
+                lockedKeys.set(k, ops);
+            }
+        }
+    }
     for (const step of plan?.coin_items || []) {
         if (step.status !== 'producing' || !((step.busy_units ?? step.facility_count) > 0)) continue;
         if (step.electric_level != null) continue;
         const r = byRecipe.get(`${step.facility}|${step.item_name}`);
         if (!r?.ingredients?.length || !r.aniimo) continue;
         const key = `${step.facility}|${step.item_name}|Production`;
-        if (keys.has(key)) continue;
+        if (keys.has(key) || lockedKeys.has(key)) continue;
         keys.add(key);
         list.push({
             key,
@@ -2813,6 +2843,7 @@ export function substituteOwnedInPlan(plan, userRoster = [], templates = {}, tea
     };
 
     const postKindRank = (b) => (ENVIRONMENT_BUILDING_ABILITY[b] ? 0 : b === 'Crackle Generator' ? 1 : 2);
+    const memberAllows = (m, target) => !m?.locked_facilities?.length || m.locked_facilities.includes(target);
     let changed = false;
 
     // Pass 1: Permanent Climate (Heat Furnace, Cooling Unit, Sunlamp) & Generator posts.
@@ -2835,6 +2866,7 @@ export function substituteOwnedInPlan(plan, userRoster = [], templates = {}, tea
         for (let u = 0; u < ownedLen; u++) {
             if (!canFitPermanent(u)) continue;
             const m = userRoster[u];
+            if (!memberAllows(m, building)) continue;
             if (!((m.abilities?.[neededAb] || 0) >= neededLv)) continue;
             cands.push({ u, isPris: isRareEntry(m) ? 1 : 0, skill: skillSum(m) });
         }
@@ -2875,6 +2907,7 @@ export function substituteOwnedInPlan(plan, userRoster = [], templates = {}, tea
         for (let u = 0; u < ownedLen; u++) {
             if (!canFitPermanent(u)) continue;
             const m = userRoster[u];
+            if (!memberAllows(m, facility)) continue;
             if (m.family !== tpl.family) continue;
             if (!((m.abilities?.Leisure || 0) >= neededLv)) continue;
             const hasTrait = Boolean(facTrait && (m.personalities || []).includes(facTrait));
@@ -3048,6 +3081,7 @@ export function substituteOwnedInPlan(plan, userRoster = [], templates = {}, tea
                     if (scheduledMembers.has(h)) continue;
                     const hm = userRoster[h];
                     if (!((hm.count || 0) > 0)) continue;
+                    if (!memberAllows(hm, 'Hauling')) continue;
                     const hLv = hm.abilities?.Hauling || 0;
                     if (hLv < tplHaulLv) continue;
                     if (!canFitMobile(h, mHaul)) continue;
@@ -3096,10 +3130,30 @@ export function substituteOwnedInPlan(plan, userRoster = [], templates = {}, tea
             const oldPair = deployedOf(t) + 0;
             const curTotalDep = haulExtraDep > 0 ? totalDeployed() : 0;
             const cands = [];
+            const neededFacs = new Set([
+                ...tRoutes.map(r => r.facility),
+                ...tSteps.map(s => s.facility),
+                ...tMobWork.map(w => w[1]),
+            ]);
+            const keepsHaul = mHaul > 1e-6 && haulTarget == null && !keepHaulOnTemplate;
             for (let u = 0; u < ownedLen; u++) {
                 if (scheduledMembers.has(u)) continue;
                 const m = userRoster[u];
                 if (!((m.count || 0) > 0)) continue;
+                if (m.locked_facilities?.length) {
+                    if (keepsHaul && !memberAllows(m, 'Hauling')) continue;
+                    let lockOk = true;
+                    for (const fac of neededFacs) {
+                        if (!memberAllows(m, fac)) { lockOk = false; break; }
+                    }
+                    if (!lockOk) continue;
+                    if (tCrops.length > 0 && neededFacs.size === 0) {
+                        const allCropOk = tCrops.every(([ab]) => ab === 'Water'
+                            ? (memberAllows(m, 'Watering') || (memberAllows(m, 'Farmland') && memberAllows(m, 'Woodland')))
+                            : (memberAllows(m, 'Farmland') && memberAllows(m, 'Woodland')));
+                        if (!allCropOk) continue;
+                    }
+                }
                 let abOk = true;
                 let minCropLv = Infinity;
                 for (const [ab, lv] of reqAbilities) {

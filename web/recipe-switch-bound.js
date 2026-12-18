@@ -14,7 +14,7 @@ export function suggestsMaterialFlow(problem, values, input) {
     for(const [v,name,facility,,electric,cycle] of problem.recipe_options){
         const tier=materialChains[facility]?.indexOf(name)??-1,rate=values[v];
         if(tier<0 || !(rate>1e-9))continue;
-        if(!chains.has(facility))chains.set(facility,Array(4).fill(0));
+        if(!chains.has(facility))chains.set(facility,[]);
         const chain=chains.get(facility);
         if(electric || chain[tier]>0)return false;
         chain[tier]=rate*cycle;
@@ -24,7 +24,8 @@ export function suggestsMaterialFlow(problem, values, input) {
             if(crew && input.roster.members?.[Number(crew[1])]?.count<2)return false;
         }
     }
-    return switchable.size===chains.size && chains.size>0 && [...chains.values()].every(chain=>chain.every(load=>load>0)
+    return switchable.size===chains.size && chains.size>0 && [...chains.values()].every(chain=>chain.length>=4
+        && Array.from({length:chain.length},(_,i)=>chain[i]>0).every(Boolean)
         && chain[0]>1+1e-8 && chain[0]<2-1e-8);
 }
 
@@ -331,8 +332,8 @@ function fitsMaterialFlow(pkg, highs, problem, trial) {
     // until it exhausts the buffer. At least one downstream operator must
     // therefore cover a whole site, walking included.
     for(const chain of Object.values(materialChains)){
-        const active=activeChains.get(chain[0]), choices=chain.slice(1).map(recipe=>switchable.get(recipe));
-        if(!active || choices.some(group=>!group))continue;
+        const active=activeChains.get(chain[0]), choices=chain.slice(1).map(recipe=>switchable.get(recipe)).filter(Boolean);
+        if(!active || choices.length < 3)continue;
         const operators=choices.flat();
         rows.push(' switch_crew_'+chain[0]+': '+active+operators.map(v=>' - '+v).join('')+' <= 0');
     }

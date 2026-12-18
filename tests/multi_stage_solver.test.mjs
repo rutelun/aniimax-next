@@ -264,3 +264,34 @@ test('dedicated-head + tail-merge eliminates bench switches and cuts Fire-4 kiln
     const expectedPlates = (1.045 * ratesHr[0] * 24 * 26.5) / 256;
     assert.ok(inv[4] >= expectedPlates - 1, `expected >= ${expectedPlates.toFixed(1)} plates, got ${inv[4].toFixed(1)}`);
 });
+
+test('planMultiStage: Stockpile ON with rare workshop switching yields positive c6NetGain on RV 20->22 and RV 23->25',
+    { skip: !fs.existsSync(wasmPath) }, async () => {
+    const { pkg, highs } = await loadSolver();
+    for (const [fromRv, targetRv] of [[20, 22], [23, 25]]) {
+        const setup = simpleSetup(fromRv);
+        const res = await planMultiStage({
+            pkg,
+            highs,
+            baseInput: {
+                home_level: fromRv,
+                e_mode_rv: fromRv,
+                currency: 'coins',
+                aniimo: 'best',
+                facilities: setup.facilities,
+                modules: setup.modules,
+                always_running: true,
+                compact_dispatch: true,
+                priorities: ['level_up', 'coins'],
+            },
+            targetRv,
+            includeProcessing: true,
+        });
+        assert.equal(res.success, true, `RV ${fromRv}->${targetRv} failed: ${res.error}`);
+        assert.ok(res.summary.optimality, `RV ${fromRv}->${targetRv} must solve joint MILP (optimality != null)`);
+        assert.ok(res.summary.optimality.gap < 0.01, `RV ${fromRv}->${targetRv} gap ${res.summary.optimality.gap} >= 1%`);
+        assert.ok(res.summary.processingDays > 1, `RV ${fromRv}->${targetRv} expected processingDays > 1, got ${res.summary.processingDays}`);
+        assert.ok(res.summary.c6NetGain > 1e7, `RV ${fromRv}->${targetRv} expected c6NetGain > 10M, got ${res.summary.c6NetGain}`);
+        assert.ok(res.stages.some(st => st.kind === 'processing'), `RV ${fromRv}->${targetRv} expected processing stage`);
+    }
+});

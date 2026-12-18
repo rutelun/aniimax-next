@@ -328,7 +328,7 @@ enum VarKind<'a> {
     /// How much of a roster member's day goes to staffing environment buildings of one kind
     /// (see [`crate::models::Crew`]).
     Staff { building: String, member: usize },
-    CropStaff { ability: String, level: u32, member: usize },
+    CropStaff { facility: Option<String>, ability: String, level: u32, member: usize },
     WorkPost { station: String, member: usize },
     WorkRoute { recipe: &'a ProductionItem, member: usize, crop: Option<(String, u32)>, mobile: bool, seconds: f64, travel: f64 },
     ActiveAniimo { member: usize },
@@ -502,15 +502,39 @@ fn crop_work<'a, T: Copy>(
     steps: &'a crate::models::GrowerSteps,
     crew: &crate::models::Crew,
 ) -> BTreeMap<(&'a str, u32), Vec<(T, f64)>> {
-    let waters = crew.members.iter().any(|m| m.count > 0 && m.level("Water") > 0);
     let mut work = BTreeMap::<_, Vec<_>>::new();
     for &(recipe, rate) in rates {
+        let waters = (0..crew.members.len())
+            .any(|m| crew.can_work_crop_step(m, &recipe.facility, true, "Water", 1));
         for job in steps.get(&recipe.name) {
             if job.step == "Watering" && !waters {
                 continue;
             }
             let time = crate::models::Worker::new(job.min_level, false).seconds_for(job.workload, job.min_level, true);
             work.entry((job.ability.as_str(), job.min_level)).or_default().push((rate, time));
+        }
+    }
+    work
+}
+
+fn crop_work_locked<'a, T: Copy>(
+    rates: &[(&'a ProductionItem, T)],
+    steps: &'a crate::models::GrowerSteps,
+    crew: &crate::models::Crew,
+) -> BTreeMap<(&'a str, bool, &'a str, u32), Vec<(T, f64)>> {
+    let mut work = BTreeMap::<_, Vec<_>>::new();
+    for &(recipe, rate) in rates {
+        let waters = (0..crew.members.len())
+            .any(|m| crew.can_work_crop_step(m, &recipe.facility, true, "Water", 1));
+        for job in steps.get(&recipe.name) {
+            let is_watering = job.step == "Watering";
+            if is_watering && !waters {
+                continue;
+            }
+            let time = crate::models::Worker::new(job.min_level, false).seconds_for(job.workload, job.min_level, true);
+            work.entry((recipe.facility.as_str(), is_watering, job.ability.as_str(), job.min_level))
+                .or_default()
+                .push((rate, time));
         }
     }
     work
@@ -525,10 +549,13 @@ fn work_spec(recipe: &ProductionItem, crop: Option<&(String, u32)>, member: usiz
     let crew = counts.crew()?;
     match crop {
         None if recipe.crew == Some(member) && !crew.residents.contains(&recipe.facility) => Some((recipe.production_time, 1)),
-        Some((ability, level)) if crew.can_work(member, ability, *level) => {
+        Some((ability, level)) => {
             let jobs: Vec<_> = counts.grower_steps()?.get(&recipe.name).iter()
                 .filter(|j| j.ability == *ability && j.min_level == *level).collect();
             if jobs.is_empty() { return None; }
+            if !jobs.iter().all(|j| crew.can_work_crop_step(member, &recipe.facility, j.step == "Watering", ability, *level)) {
+                return None;
+            }
             let worker = crate::models::Worker::new(crew.members[member].level(ability), false);
             Some((jobs.iter().map(|j| worker.seconds_for(j.workload, *level, true)).sum(), jobs.len() as u32))
         }
@@ -542,8 +569,10 @@ fn work_groups(recipe: &ProductionItem, counts: &FacilityCounts) -> Vec<Option<(
         return if crew.residents.contains(&recipe.facility) { Vec::new() } else { vec![None] };
     }
     let Some(steps) = counts.grower_steps() else { return Vec::new() };
+    let waters = (0..crew.members.len())
+        .any(|m| crew.can_work_crop_step(m, &recipe.facility, true, "Water", 1));
     steps.get(&recipe.name).iter()
-        .filter(|j| j.step != "Watering" || crew.members.iter().any(|m| m.count > 0 && m.level("Water") > 0))
+        .filter(|j| j.step != "Watering" || waters)
         .map(|j| Some((j.ability.clone(), j.min_level))).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
 }
 
@@ -1587,7 +1616,7 @@ fn build_model_inner<'a>(
             let needs_strong = !strong_staffed.is_empty();
             let mut staffed: Vec<(usize, f64)> = used.into_iter().map(|(v, n)| (v, -n)).collect();
             let mut eligible = crew.members.iter().enumerate()
-                .filter(|(member, aniimo)| crew.can_work(*member, ability, 1) &&
+                .filter(|(member, aniimo)| crew.can_work_at(*member, &building, ability, 1) &&
                     (building != GENERATOR || facility_counts.power().is_some_and(|p| p.generator_output(aniimo.level(ability)) > 0.0)))
                 .peekable();
             while let Some((member, aniimo)) = eligible.next() {
@@ -1600,7 +1629,7 @@ fn build_model_inner<'a>(
                 let integer = building == GENERATOR || eligible.peek().is_some();
                 let staff = model.add(0.0, (0.0, maximum as f64), integer, VarKind::Staff { building: building.clone(), member });
                 staffed.push((staff, 1.0));
-                if needs_strong && crew.can_work(member, ability, 2) { strong_staffed.push((staff, 1.0)); }
+                if needs_strong && crew.can_work_at(member, &building, ability, 2) { strong_staffed.push((staff, 1.0)); }
                 busy[member].push((staff, 1.0));
                 anchored[member].push((staff, 1.0));
                 if building == GENERATOR {
@@ -1654,20 +1683,36 @@ fn build_model_inner<'a>(
         if facility_counts.uses_work_routes() {
             add_movement_work(&mut model, &rate_of, &units_of, facility_counts, &mut busy, &mut anchored);
         } else if let Some(steps) = facility_counts.grower_steps() {
-            for ((ability, level), mut needs) in crop_work(&rate_of, steps, crew) {
-                for (member, aniimo) in crew.members.iter().enumerate().filter(|(member, _)| crew.can_work(*member, ability, level)) {
-                    let staff = model.add(0.0, (0.0, aniimo.count as f64), false,
-                        VarKind::CropStaff { ability: ability.to_string(), level, member });
-                    let speed = crate::models::Worker::new(aniimo.level(ability), false).speed(level, true);
-                    needs.push((staff, -speed));
-                    busy[member].push((staff, 1.0));
+            let has_locks = crew.members.iter().any(|m| !m.locked_facilities.is_empty());
+            if has_locks {
+                for ((facility, is_watering, ability, level), mut needs) in crop_work_locked(&rate_of, steps, crew) {
+                    for (member, aniimo) in crew.members.iter().enumerate()
+                        .filter(|(member, _)| crew.can_work_crop_step(*member, facility, is_watering, ability, level))
+                    {
+                        let staff = model.add(0.0, (0.0, aniimo.count as f64), false,
+                            VarKind::CropStaff { facility: Some(facility.to_string()), ability: ability.to_string(), level, member });
+                        let speed = crate::models::Worker::new(aniimo.level(ability), false).speed(level, true);
+                        needs.push((staff, -speed));
+                        busy[member].push((staff, 1.0));
+                    }
+                    model.constrain(needs, ComparisonOp::Eq, 0.0);
                 }
-                model.constrain(needs, ComparisonOp::Eq, 0.0);
+            } else {
+                for ((ability, level), mut needs) in crop_work(&rate_of, steps, crew) {
+                    for (member, aniimo) in crew.members.iter().enumerate().filter(|(member, _)| crew.can_work(*member, ability, level)) {
+                        let staff = model.add(0.0, (0.0, aniimo.count as f64), false,
+                            VarKind::CropStaff { facility: None, ability: ability.to_string(), level, member });
+                        let speed = crate::models::Worker::new(aniimo.level(ability), false).speed(level, true);
+                        needs.push((staff, -speed));
+                        busy[member].push((staff, 1.0));
+                    }
+                    model.constrain(needs, ComparisonOp::Eq, 0.0);
+                }
             }
         }
         let mut haulers_by_level = BTreeMap::<u32, Vec<usize>>::new();
         for (member, m) in crew.members.iter().enumerate() {
-            if crew.can_work(member, "Hauling", 1) {
+            if crew.can_work_at(member, "Hauling", "Hauling", 1) {
                 let lv = m.level("Hauling").clamp(1, 4);
                 haulers_by_level.entry(lv).or_default().push(member);
             }
@@ -1684,7 +1729,7 @@ fn build_model_inner<'a>(
             if let Some(policy) = policy.filter(|_| facility_counts.compact_dispatch()) {
                 let mut assigned = Vec::new();
                 let mut total_share = 0.0;
-                for (member, _) in crew.members.iter().enumerate().filter(|(member, _)| crew.can_work(*member, "Hauling", 1)) {
+                for (member, _) in crew.members.iter().enumerate().filter(|(member, _)| crew.can_work_at(*member, "Hauling", "Hauling", 1)) {
                     let share = policy.iter().find(|e| e.member == member).map_or(0.0, |e| e.share);
                     if share <= 0.0 { continue; }
                     total_share += share;
@@ -1743,7 +1788,7 @@ fn build_model_inner<'a>(
                 continue;
             }
             let mut deliveries = vec![(rate, -1.0)];
-            for (member, _) in crew.members.iter().enumerate().filter(|(member, _)| crew.can_work(*member, "Hauling", 1)) {
+            for (member, _) in crew.members.iter().enumerate().filter(|(member, _)| crew.can_work_at(*member, "Hauling", "Hauling", 1)) {
                 let share = policy.map(|entries| entries.iter().find(|e| e.member == member).map_or(0.0, |e| e.share));
                 if share == Some(0.0) { continue; }
                 let seconds = facility_counts.hauling_seconds_for_member(recipe, member);
@@ -2392,7 +2437,13 @@ fn plan_from(model: &Model, upper_bound: f64, proven_optimal: bool, nodes: u32, 
             VarKind::ContinuousSite { key, .. } if v > 0.5 => { continuous_sites.insert(key.clone(), v.round() as u32); },
             VarKind::Pace => pace = Some(v),
             VarKind::Staff { building, member } if v > 1e-9 => staffing.push((building.clone(), *member, v)),
-            VarKind::CropStaff { ability, level, member } if v > 1e-9 => crop_staffing.push((ability.clone(), *level, *member, v)),
+            VarKind::CropStaff { ability, level, member, .. } if v > 1e-9 => {
+                if let Some(entry) = crop_staffing.iter_mut().find(|(a, l, m, _)| a == ability && *l == *level && *m == *member) {
+                    entry.3 += v;
+                } else {
+                    crop_staffing.push((ability.clone(), *level, *member, v));
+                }
+            }
             VarKind::HaulingStaff { recipe, member, seconds } if v > 1e-9 => {
                 *hauling_staffing.entry(*member).or_default() += v * seconds;
                 hauling_routes.push((recipe.name.clone(), *member, v));
@@ -2713,7 +2764,12 @@ fn reassign_crop_work(
         if *member != from { continue; }
         let old = crew.members[from].level(ability);
         let new = crew.members[to].level(ability);
-        if !crew.can_work(to, ability, *level) || new < old { return None; }
+        let is_watering = ability == "Water";
+        let covers_crop_facilities = ["Farmland", "Woodland"].into_iter().all(|fac| {
+            !crew.can_work_crop_step(from, fac, is_watering, ability, *level)
+                || crew.can_work_crop_step(to, fac, is_watering, ability, *level)
+        });
+        if !covers_crop_facilities || !crew.can_work_any_crop(to, ability, *level) || new < old { return None; }
         let speed = |value| crate::models::Worker::new(value, false).speed(*level, true);
         *share *= speed(old) / speed(new);
         *member = to;
@@ -2773,7 +2829,7 @@ pub fn improve_climate_staffing(
             let mut best = None;
             let mut best_score = score(plan, workload);
             for donor in 0..owned {
-                if donor == occupant || !crew.can_work(donor, ability, 1) { continue; }
+                if donor == occupant || !crew.can_work_at(donor, &building, ability, 1) { continue; }
                 let active: std::collections::HashSet<_> = plan.recipe_rates.iter()
                     .filter(|(name, rate)| **rate > 1e-9 && all[name.as_str()].crew == Some(donor))
                     .map(|(name, _)| format!("{}|{}|Production", all[name.as_str()].facility, crate::models::base_item_name(name))).collect();
@@ -2890,7 +2946,7 @@ pub fn free_better_couriers(
         let ability = &crew.environment[&building];
         for _ in 0..count.round() as usize {
             for &replacement in replacements.iter().take_while(|&&id| tier(id) < tier(courier)) {
-                if !crew.can_work(replacement, ability, 1)
+                if !crew.can_work_at(replacement, &building, ability, 1)
                     || workload[replacement] + 1.0 > crew.members[replacement].count as f64 + 1e-6
                 { continue; }
 
@@ -2913,6 +2969,7 @@ pub fn free_better_couriers(
                 let mut transferred = 0.0;
                 for (name, member, rate) in &mut candidate.hauling_routes {
                     if *member != replacement { continue; }
+                    if !crew.can_work_at(courier, "Hauling", "Hauling", 1) { transferred = f64::INFINITY; break; }
                     transferred += *rate * counts.hauling_seconds_for_member(items_by_name[name.as_str()], courier);
                     *member = courier;
                 }
@@ -2959,7 +3016,7 @@ fn reassign_crew_pool(
     for (building, id, _) in &plan.staffing {
         if *id != from { continue; }
         let ability = if building == GENERATOR { "Lightning" } else { crew.environment.get(building)?.as_str() };
-        if !crew.can_work(to, ability, 1) { return None; }
+        if !crew.can_work_at(to, building, ability, 1) { return None; }
         if building == GENERATOR {
             let power = counts.power()?;
             if power.generator_output(new.level(ability)) < power.generator_output(old.level(ability)) { return None; }
@@ -2972,7 +3029,7 @@ fn reassign_crew_pool(
     for (name, id, batches) in &mut candidate.hauling_routes {
         if let Some(&replacement) = names.get(name.as_str()) { *name = replacement.to_owned(); }
         if *id != from { continue; }
-        if !crew.can_work(to, "Hauling", 1) { return None; }
+        if !crew.can_work_at(to, "Hauling", "Hauling", 1) { return None; }
         let recipe = all[name.as_str()];
         let time = counts.hauling_seconds_for_member(recipe, to);
         if time > counts.hauling_seconds_for_member(recipe, from) { return None; }
@@ -2996,11 +3053,21 @@ fn reassign_crew_pool(
     }
     for route in &mut candidate.work_routes {
         if let Some(&replacement) = names.get(route.recipe.as_str()) { route.recipe = replacement.to_owned(); }
+        if route.member == from && route.crop.is_some() {
+            work_spec(all[route.recipe.as_str()], route.crop.as_ref(), to, counts)?;
+        }
         route.member = member(route.member);
     }
     for (ability, level, id, share) in &mut candidate.crop_staffing {
         if *id != from { continue; }
-        if !crew.can_work(to, ability, *level) || new.level(ability) < old.level(ability) { return None; }
+        let is_watering = ability == "Water";
+        let covers_crop_facilities = ["Farmland", "Woodland"].into_iter().all(|fac| {
+            !crew.can_work_crop_step(from, fac, is_watering, ability, *level)
+                || crew.can_work_crop_step(to, fac, is_watering, ability, *level)
+        });
+        if !covers_crop_facilities || !crew.can_work_any_crop(to, ability, *level) || new.level(ability) < old.level(ability) {
+            return None;
+        }
         let speed = |value| crate::models::Worker::new(value, false).speed(*level, true);
         *share *= speed(old.level(ability)) / speed(new.level(ability));
         *id = to;
@@ -3362,7 +3429,7 @@ pub fn check_plan_with_workload(
         for (building, member, share) in &plan.staffing {
             let ability = if building == GENERATOR { Some("Lightning") } else { crew.environment.get(building).map(String::as_str) };
             let ability = ability.ok_or(format!("{building} needs no Aniimo"))?;
-            if !crew.can_work(*member, ability, 1) {
+            if !crew.can_work_at(*member, building, ability, 1) {
                 return Err(format!("{building} staffed by roster member {member}, who can't do the {ability} job"));
             }
             if !share.is_finite() || *share < 0.0 || (share - share.round()).abs() > TOLERANCE {
@@ -3371,7 +3438,7 @@ pub fn check_plan_with_workload(
             busy[*member] += share;
             anchored[*member] += share;
             *staffed.entry(building.as_str()).or_default() += share;
-            if crew.can_work(*member, ability, 2) { *strong_staffed.entry(building.as_str()).or_default() += share; }
+            if crew.can_work_at(*member, building, ability, 2) { *strong_staffed.entry(building.as_str()).or_default() += share; }
             if building == GENERATOR {
                 let power = facility_counts.power().ok_or("Crackle Generator staffed without a power grid")?;
                 let output = power.generator_output(crew.members[*member].level("Lightning"));
@@ -3412,7 +3479,7 @@ pub fn check_plan_with_workload(
         if let Some(steps) = facility_counts.grower_steps() {
             let mut assigned: BTreeMap<(&str, u32), f64> = BTreeMap::new();
             for (ability, level, member, share) in &plan.crop_staffing {
-                if !crew.can_work(*member, ability, *level) {
+                if !crew.can_work_any_crop(*member, ability, *level) {
                     return Err(format!("crop work assigned to Aniimo without {ability} Lv.{level}"));
                 }
                 if !facility_counts.uses_work_routes() { busy[*member] += share; }
@@ -3452,7 +3519,7 @@ pub fn check_plan_with_workload(
         let mut dispatched_hauling = BTreeMap::<(&str, usize), f64>::new();
         for (name, member, rate) in &plan.hauling_routes {
             let recipe = all.get(name.as_str()).ok_or("unknown hauled recipe")?;
-            if !rate.is_finite() || *rate < 0.0 || !crew.can_work(*member, "Hauling", 1) {
+            if !rate.is_finite() || *rate < 0.0 || !crew.can_work_at(*member, "Hauling", "Hauling", 1) {
                 return Err(format!("invalid hauling route for roster member {member}"));
             }
             *delivered.entry(name).or_default() += rate;
@@ -3474,7 +3541,7 @@ pub fn check_plan_with_workload(
         }
         let mut assigned_hauling = BTreeMap::<usize, f64>::new();
         for &(member, share) in &plan.hauling_staffing {
-            if !share.is_finite() || share < 0.0 || !crew.can_work(member, "Hauling", 1) {
+            if !share.is_finite() || share < 0.0 || !crew.can_work_at(member, "Hauling", "Hauling", 1) {
                 return Err(format!("invalid hauling assignment for roster member {member}"));
             }
             busy[member] += share;
@@ -3668,7 +3735,10 @@ fn warm_start_keys(model: &Model<'_>, items: &[ProductionItem], counts: &Facilit
             VarKind::EnvironmentPairRelaxed { buildings, modes } =>
                 format!("pair_relax:{buildings:?}:{modes:?}"),
             VarKind::Staff { building, member } => format!("staff:{building}:{}", member_key(*member)),
-            VarKind::CropStaff { ability, level, member } => format!("crop:{ability}:{level}:{}", member_key(*member)),
+            VarKind::CropStaff { facility, ability, level, member } => match facility {
+                Some(fac) => format!("crop:{fac}:{ability}:{level}:{}", member_key(*member)),
+                None => format!("crop:{ability}:{level}:{}", member_key(*member)),
+            },
             VarKind::WorkPost { station, member } => {
                 let station = station.strip_prefix("recipe:").and_then(|n| names.get(n)).map_or(station.as_str(), String::as_str);
                 format!("post:{station}:{}", member_key(*member))

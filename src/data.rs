@@ -141,7 +141,8 @@ struct SeasonRow {
 
 /// Every limited-time season the data covers, as `(id, CSV file in data/)`, newest first. The id
 /// is what the web app sends as `JsPlanInput::season`; only one season runs at a time.
-pub const SEASON_FILES: [(&str, &str); 2] = [
+pub const SEASON_FILES: [(&str, &str); 3] = [
+    ("starfrost_ode", "starfrost_ode.csv"),
     ("magical_wonder_night", "magical_wonder_night.csv"),
     ("harvest_moon_festival", "harvest_moon_festival.csv"),
 ];

@@ -658,8 +658,8 @@ fn test_environment_gated_item_unavailable_with_zero_matching_buildings() {
 }
 
 // 14 Woodland plots but one Sunlamp: walnut (Adequate) caps at the Sunlamp's 12-plot Woodland
-// coverage and the other 2 plots grow chestnut (Warm) uncovered, at 80% speed: 3000s a harvest
-// rather than 2400s. 12 x (120 x 6 - 47)/2400 + 2 x (100 x 7 - 47)/3000.
+// coverage and the other 2 plots fall back to the best non-environment Woodland crop (bamboo:
+// 10 x 13 - 8 = 122 per 1800s watered).
 #[test]
 fn test_environment_gated_item_capped_by_single_building_coverage() {
     let data_dir = Path::new("data");
@@ -672,8 +672,8 @@ fn test_environment_gated_item_capped_by_single_building_coverage() {
         .expect("plan should be feasible");
 
     assert_eq!(count_of(&plan, "Woodland", "walnut"), 12, "got: {:?}", plan.coin_items);
-    assert_eq!(count_of(&plan, "Woodland", "chestnut"), 2, "got: {:?}", plan.coin_items);
-    assert_rate(&plan, 12.0 * 673.0 / 1800.0 + 2.0 * 653.0 / 2400.0);
+    assert_eq!(count_of(&plan, "Woodland", "bamboo"), 2, "got: {:?}", plan.coin_items);
+    assert_rate(&plan, 12.0 * 673.0 / 1800.0 + 2.0 * 122.0 / 1800.0);
 
     assert_eq!(plan.environment_assignments.len(), 1);
     let assignment = &plan.environment_assignments[0];
@@ -751,7 +751,7 @@ fn test_wood_blocks_target_picks_the_best_byproduct_item() {
 }
 
 // Same Sunlamp cap as above with Wood Blocks as the target: walnut (47 per batch) caps at 12
-// plots and the last 2 grow uncovered chestnut, also 47 a batch but over 3000s.
+// plots and the last 2 fall back to a non-environment Woodland crop (bamboo/lemon: 8 per 1800s).
 #[test]
 fn test_wood_blocks_target_respects_environment_coverage() {
     let data_dir = Path::new("data");
@@ -771,7 +771,7 @@ fn test_wood_blocks_target_respects_environment_coverage() {
         .sum();
     assert_eq!(total_woodland, 14, "the remaining 2 plots should still produce something");
     assert!(plan.byproduct_rates.is_empty());
-    assert_rate(&plan, 12.0 * 47.0 / 1800.0 + 2.0 * 47.0 / 2400.0);
+    assert_rate(&plan, 12.0 * 47.0 / 1800.0 + 2.0 * 8.0 / 1800.0);
 
     assert_eq!(plan.environment_assignments.len(), 1);
     assert_eq!(plan.environment_assignments[0].covered, vec![("Woodland".to_string(), 12)]);
@@ -1081,12 +1081,12 @@ fn test_prioritize_byproducts_remains_feasible_and_does_not_reduce_byproduct_out
         find_production_plan(&items, "coins", &counts, &modules, false).expect("plan should be feasible");
     // The one Mill turns out a lavender_powder every 68s, which is all 28 watered plots can keep
     // up with bar a little lavender that sells as it is; walnut takes the 4 Woodland plots the
-    // Sunlamp still reaches, and uncovered chestnut the other 10 at 80% speed.
+    // Sunlamp still reaches, and bamboo (no environment required) takes the remaining 10.
     let powder = 1.0 / 68.0;
     let lavender = 28.0 * 7.0 / 1800.0;
     let expected = powder * 650.0 + (lavender - 7.0 * powder) * 69.0 - 28.0 * 32.0 / 1800.0
         + 4.0 * (6.0 * 120.0 - 47.0) / 1800.0
-        + 10.0 * (7.0 * 100.0 - 47.0) / 2400.0;
+        + 10.0 * (10.0 * 13.0 - 8.0) / 1800.0;
     assert!(
         (unprioritized.rate_per_second - expected).abs() < 1e-4,
         "expected {expected}/sec, got {}",

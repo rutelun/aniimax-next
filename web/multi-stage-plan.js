@@ -1,6 +1,6 @@
-import { LEVEL_UP_COSTS, MODULE_MAX_LEVELS, simpleSetup } from './facility-config.js';
+import { LEVEL_UP_COSTS, MAX_HOME_LEVEL, MODULE_MAX_LEVELS, simpleSetup } from './facility-config.js';
 import { solveWithIncumbent, planSearchOptions } from './highs-solve.js';
-import { tryPriorityPlan } from './continuous-priority-plan.js?v=fast-5';
+import { tryPriorityPlan } from './continuous-priority-plan.js?v=fast-6';
 import { continuousProduction } from './continuous-production.js';
 import { economicRecipeCounts, economicRecipeCountsAsync } from './economic-recipe-counts.js';
 import { switchingWorkshops, materialChains } from './material-flow-schedule.js';
@@ -1971,13 +1971,18 @@ async function solveJointMilpContinuous({
             rLp0 = Math.max(rLp0, finalLpCeiling);
         } else {
             try {
-                const p0 = JSON.parse(pkg.exact_problem(JSON.stringify({
+                const p0InpJson = JSON.stringify({
                     ...finalInput,
                     always_running_recipes: cleanBase.always_running ? [] : undefined,
                     compact_dispatch: true,
-                }), JSON.stringify({ floors: finalFloors })));
-                if (p0?.lp) {
-                    const r0 = solveLpRelax(highs, p0.lp, { mode: 'obj' });
+                });
+                const p0StageJson = JSON.stringify({ floors: finalFloors });
+                const p0 = typeof pkg?.exact_problem_csr === 'function'
+                    ? decodeCsrProblem(pkg.exact_problem_csr(p0InpJson, p0StageJson))
+                    : JSON.parse(pkg.exact_problem(p0InpJson, p0StageJson));
+                const p0Target = p0?.csrLp || p0?.lp;
+                if (p0Target) {
+                    const r0 = solveLpRelax(highs, p0Target, { mode: 'obj' });
                     if (r0?.Status === 'Optimal' && Number.isFinite(r0.ObjectiveValue)) {
                         rLp0 = Math.max(rLp0, r0.ObjectiveValue);
                     }
@@ -3946,7 +3951,7 @@ async function solveJointMilpContinuous({
 }
 
 export function finalizeSteadyStatePlan(pkg, highs, finalInput, fp, {
-    toRv = finalInput?.home_level || finalInput?.e_mode_rv || 22,
+    toRv = finalInput?.home_level || finalInput?.e_mode_rv || MAX_HOME_LEVEL,
     beforeCoinsList = [],
     isRosterPlan = false,
     computeLpCeiling = false,
@@ -3958,7 +3963,7 @@ export function finalizeSteadyStatePlan(pkg, highs, finalInput, fp, {
         .filter(p => p.target && p.target !== 'level_up' && p.target !== 'coins' && (p.per_second || 0) > 1e-9
             && (beforeCoins.has(p.target) || p.target === 'Wood Blocks' || p.target === 'Mineral Sand'))
         .map(p => [p.target, beforeCoins.has(p.target) ? p.per_second : p.per_second * 0.999]);
-    const skipRosterFut = toRv < 22 && isRosterPlan && ((fpFloors.some(([n]) => n === 'Wood Blocks') && fpFloors.some(([n]) => n === 'Mineral Sand')) || !fpFloors.some(([n]) => n === 'Wood Blocks' || n === 'Mineral Sand'));
+    const skipRosterFut = toRv < MAX_HOME_LEVEL && isRosterPlan && ((fpFloors.some(([n]) => n === 'Wood Blocks') && fpFloors.some(([n]) => n === 'Mineral Sand')) || !fpFloors.some(([n]) => n === 'Wood Blocks' || n === 'Mineral Sand'));
     let outFp = fp;
     if (toRv >= 17 && !skipRosterFut) {
         const nextFp = applyFutureRvProcessing(pkg, highs, finalInput, fp, toRv, fpFloors);
@@ -3968,13 +3973,18 @@ export function finalizeSteadyStatePlan(pkg, highs, finalInput, fp, {
     if (computeLpCeiling && typeof pkg?.exact_problem === 'function') {
         rLp0 = outFp.rate_per_second || 0;
         try {
-            const p0 = JSON.parse(pkg.exact_problem(JSON.stringify({
+            const p0InpJson = JSON.stringify({
                 ...finalInput,
                 always_running_recipes: alwaysRunning ? [] : undefined,
                 compact_dispatch: true,
-            }), JSON.stringify({ floors: fpFloors })));
-            if (p0?.lp) {
-                const r0 = solveLpRelax(highs, p0.lp, { mode: 'obj' });
+            });
+            const p0StageJson = JSON.stringify({ floors: fpFloors });
+            const p0 = typeof pkg?.exact_problem_csr === 'function'
+                ? decodeCsrProblem(pkg.exact_problem_csr(p0InpJson, p0StageJson))
+                : JSON.parse(pkg.exact_problem(p0InpJson, p0StageJson));
+            const p0Target = p0?.csrLp || p0?.lp;
+            if (p0Target) {
+                const r0 = solveLpRelax(highs, p0Target, { mode: 'obj' });
                 if (r0?.Status === 'Optimal' && Number.isFinite(r0.ObjectiveValue)) {
                     rLp0 = Math.max(rLp0, r0.ObjectiveValue);
                 }
@@ -5502,11 +5512,14 @@ export function evalLevelUpLpDays(pkg, highs, inp) {
 }
 
 export function evalSwProbLp(pkg, highs, swInpJson, floorsJson, isRosterPlan) {
-    if (typeof pkg?.exact_priority_problem !== 'function') return null;
+    if (typeof pkg?.exact_priority_problem !== 'function' && typeof pkg?.exact_priority_problem_csr !== 'function') return null;
     try {
-        const swProb = JSON.parse(pkg.exact_priority_problem(swInpJson, floorsJson, 'level_up'));
-        if (!swProb?.lp) return null;
-        const lpSol = solveLpRelax(highs, swProb.lp, { mode: 'primalNonzero' });
+        const swProb = typeof pkg?.exact_priority_problem_csr === 'function'
+            ? decodeCsrProblem(pkg.exact_priority_problem_csr(swInpJson, floorsJson, 'level_up'))
+            : JSON.parse(pkg.exact_priority_problem(swInpJson, floorsJson, 'level_up'));
+        const lpTarget = swProb?.csrLp || swProb?.lp;
+        if (!lpTarget) return null;
+        const lpSol = solveLpRelax(highs, lpTarget, { mode: 'primalNonzero' });
         if (lpSol?.Status !== 'Optimal' || !(lpSol.ObjectiveValue > 1e-9)) return null;
         const keepRecipes = new Set();
         const keepVariants = new Set();
@@ -5531,9 +5544,13 @@ export function evalSwProbLp(pkg, highs, swInpJson, floorsJson, isRosterPlan) {
 
 export function evalMultiStageLpProbe(pkg, highs, lpProbeInput) {
     try {
-        const lpProbeProb = JSON.parse(pkg.exact_multi_stage_problem(JSON.stringify(lpProbeInput)));
-        if (!lpProbeProb?.lp) return null;
-        const lpProbeSol = solveLpRelax(highs, lpProbeProb.lp, { mode: 'full', numVars: lpProbeProb.variables || 0, options: { simplex_strategy: 1 } });
+        const lpProbeJson = JSON.stringify(lpProbeInput);
+        const lpProbeProb = typeof pkg?.exact_multi_stage_problem_csr === 'function'
+            ? decodeCsrProblem(pkg.exact_multi_stage_problem_csr(lpProbeJson))
+            : JSON.parse(pkg.exact_multi_stage_problem(lpProbeJson));
+        const lpTarget = lpProbeProb?.csrLp || lpProbeProb?.lp;
+        if (!lpTarget) return null;
+        const lpProbeSol = solveLpRelax(highs, lpTarget, { mode: 'full', numVars: lpProbeProb.variables || 0, options: { simplex_strategy: 1 } });
         return {
             prob: {
                 variables: lpProbeProb.variables,
@@ -5893,17 +5910,25 @@ export async function planMultiStage({
                 const lpPruneSolve = (inpObj, stageObj, targetKey, mipOpts) => {
                     const inpJson = JSON.stringify(inpObj);
                     const stageJson = JSON.stringify(stageObj);
-                    const prob = targetKey
-                        ? JSON.parse(pkg.exact_priority_problem(inpJson, stageJson, targetKey))
-                        : JSON.parse(pkg.exact_problem(inpJson, stageJson));
-                    if (!prob?.lp) return null;
+                    const useCsrProbe = targetKey
+                        ? typeof pkg?.exact_priority_problem_csr === 'function'
+                        : typeof pkg?.exact_problem_csr === 'function';
+                    const probeProb = useCsrProbe
+                        ? decodeCsrProblem(targetKey
+                            ? pkg.exact_priority_problem_csr(inpJson, stageJson, targetKey)
+                            : pkg.exact_problem_csr(inpJson, stageJson))
+                        : (targetKey
+                            ? JSON.parse(pkg.exact_priority_problem(inpJson, stageJson, targetKey))
+                            : JSON.parse(pkg.exact_problem(inpJson, stageJson)));
+                    const probeTarget = probeProb?.csrLp || probeProb?.lp;
+                    if (!probeTarget) return null;
                     let keep = null;
-                    const lpSol = solveLpRelax(highs, prob.lp, { mode: 'primalNonzero' });
+                    const lpSol = solveLpRelax(highs, probeTarget, { mode: 'primalNonzero' });
                     if (lpSol?.Status === 'Optimal') {
                         keep = new Set();
                         for (const [colName, col] of Object.entries(lpSol.Columns || {})) {
                             if ((col?.Primal || 0) <= 1e-7) continue;
-                            const kName = prob.variable_keys?.[Number(colName.slice(1))];
+                            const kName = probeProb.variable_keys?.[Number(colName.slice(1))];
                             if (kName?.startsWith('rate:')) keep.add(kName.slice(5).replace(/#\d+$/, '').split('__')[0]);
                         }
                         for (const [n] of rvCost.items) keep.add(n);
@@ -5937,7 +5962,13 @@ export async function planMultiStage({
                             }
                         } catch (_) { /* fall back to unpruned prob */ }
                     }
-                    const sol = solveLp(highs, prob, mipOpts);
+                    const fullProb = probeProb?.lp
+                        ? probeProb
+                        : (targetKey
+                            ? JSON.parse(pkg.exact_priority_problem(inpJson, stageJson, targetKey))
+                            : JSON.parse(pkg.exact_problem(inpJson, stageJson)));
+                    if (!fullProb?.lp) return null;
+                    const sol = solveLp(highs, fullProb, mipOpts);
                     return sol ? { sol, inpJson, keep } : null;
                 };
                 const floors = [];
@@ -6016,16 +6047,25 @@ export async function planMultiStage({
                                 ...(recipesList.length ? { recipe_switching_normal_recipes: recipesList } : {}),
                                 ...(maxElecOneList.length ? { recipe_switching_max_electric_one: maxElecOneList } : {}),
                             };
-                            const normalCoinRes = lpPruneSolve({ ...normalInp, relax_pair_coverage: false }, { floors, pace: pace * 0.999 }, null, {
+                            let normalPace = pace * 0.9999;
+                            let normalCoinRes = lpPruneSolve({ ...normalInp, relax_pair_coverage: false }, { floors, pace: normalPace }, null, {
                                 mip_rel_gap: isRosterPlan ? 0.01 : 0.002,
                                 mip_max_nodes: 128,
                                 mipIterations: 60000,
                             });
+                            if (!normalCoinRes?.sol) {
+                                normalPace = pace * 0.999;
+                                normalCoinRes = lpPruneSolve({ ...normalInp, relax_pair_coverage: false }, { floors, pace: normalPace }, null, {
+                                    mip_rel_gap: isRosterPlan ? 0.01 : 0.002,
+                                    mip_max_nodes: 128,
+                                    mipIterations: 60000,
+                                });
+                            }
                             if (!normalCoinRes?.sol || !Number.isFinite(normalCoinRes.sol.objective)
                                 || normalCoinRes.sol.objective < Math.max(baselineRatePerSec, coinPlan.rate_per_second || 0) * 0.995) {
                                 return null;
                             }
-                            const normalDec = JSON.parse(pkg.exact_plan(normalCoinRes.inpJson, JSON.stringify({ floors, pace: pace * 0.999 }), JSON.stringify({
+                            const normalDec = JSON.parse(pkg.exact_plan(normalCoinRes.inpJson, JSON.stringify({ floors, pace: normalPace }), JSON.stringify({
                                 values: normalCoinRes.sol.values,
                                 proven: normalCoinRes.sol.proven,
                                 bound: Number.isFinite(normalCoinRes.sol.upper) ? normalCoinRes.sol.upper : normalCoinRes.sol.objective,
@@ -6108,9 +6148,10 @@ export async function planMultiStage({
                         }
                     }
                 }
+                const actualPlanDays = (coinPlan?.level_up_preview?.seconds || coinPlan?.level_up?.seconds || 0) / 86400;
                 return {
                     plan: coinPlan,
-                    days: swDays * 1.0001,
+                    days: Math.max(swDays * 1.0001, actualPlanDays),
                     inp: chosenInp,
                     fastSwitched: useSw,
                     swFacs,
@@ -6124,13 +6165,23 @@ export async function planMultiStage({
             }
         };
 
-        const buildLpCandidateInput = (candFacilities, extraCoinCost) => ({
-            ...baseStageInput,
-            compact_dispatch: true,
-            always_running_recipes: baseStageInput.always_running ? [] : undefined,
-            facilities: candFacilities,
-            level_up: { cost: [['coins', rvCost.coins + extraCoinCost], ...rvCost.items], stock: stockToPairs(currentStock), no_sell_stock: true },
-        });
+        const buildLpCandidateInput = (candFacilities, extraCoinCost) => {
+            const swFacs = cleanBase.always_running
+                ? switchingWorkshops({ ...baseStageInput, facilities: candFacilities })
+                : [];
+            return {
+                ...baseStageInput,
+                compact_dispatch: true,
+                always_running_recipes: baseStageInput.always_running ? [] : undefined,
+                ...(swFacs.length ? {
+                    recipe_switching_relaxation: true,
+                    recipe_switching_facilities: swFacs,
+                    recipe_switching_normal_only: false,
+                } : {}),
+                facilities: candFacilities,
+                level_up: { cost: [['coins', rvCost.coins + extraCoinCost], ...rvCost.items], stock: stockToPairs(currentStock), no_sell_stock: true },
+            };
+        };
         const lpCandidateDays = (candFacilities, extraCoinCost) =>
             evalLevelUpLpDays(pkg, highs, buildLpCandidateInput(candFacilities, extraCoinCost));
 
@@ -6169,7 +6220,9 @@ export async function planMultiStage({
             }
         }
         const skipCand1 = Number.isFinite(lp1) && Number.isFinite(lp2) && lp2 < lp1 - 1e-2;
-        const skipCand2 = sameFacs || (Number.isFinite(lp1) && Number.isFinite(lp2) && lp1 <= lp2 + 1e-3);
+        // Don't skip Candidate 2 on a tie (lp1 ≈ lp2): upgrading facilities at RV k can earn
+        // significantly more coins during a long material-bottlenecked stage (e.g. RV 24 → 25).
+        const skipCand2 = sameFacs || (Number.isFinite(lp1) && Number.isFinite(lp2) && lp1 < lp2 - 1e-3);
 
         let swLpSpec = null;
         const makeSwOnPrefixReady = (candFacilities, extraCoinCost) => {
@@ -6252,10 +6305,15 @@ export async function planMultiStage({
             cand1 = runFastCandidate(ownedFacilities, modStep.moduleCoins) || await runCandidate(ownedFacilities, modStep.moduleCoins, makeSwOnPrefixReady(ownedFacilities, modStep.moduleCoins));
         }
 
+        const cand1Net = (cand1?.plan?.rate_per_second || 0) * 86400 * (cand1?.days || 0);
+        const cand2Net = (cand2?.plan?.rate_per_second || 0) * 86400 * (cand2?.days || 0) - cand2Cost.facilityCoins;
         const useCand2 = cand2?.plan?.success && (
             !cand1?.plan?.success ||
             cand2.days < cand1.days - 1e-4 ||
-            (Math.abs(cand2.days - cand1.days) <= 1e-4 && cand2Cost.facilityCoins < 1e-3)
+            (Math.abs(cand2.days - cand1.days) <= 1e-4 && (
+                cand2Cost.facilityCoins < 1e-3 ||
+                cand2Net > cand1Net + 1
+            ))
         );
         const chosen = useCand2 ? cand2 : cand1;
         if (!chosen?.plan?.success) {
@@ -6530,9 +6588,13 @@ export async function planMultiStage({
                                         };
                                         addPlanKeep(swDecodedPlan);
                                         const coinBaseJson = JSON.stringify(coinSwBase);
-                                        const coinProbeProb = JSON.parse(pkg.exact_problem(coinBaseJson, JSON.stringify({ floors: postFloors, pace: fixedPace })));
-                                        if (coinProbeProb?.lp) {
-                                            const lpSol = solveLpRelax(highs, coinProbeProb.lp, { mode: 'primalNonzero' });
+                                        const coinProbeStageJson = JSON.stringify({ floors: postFloors, pace: fixedPace });
+                                        const coinProbeProb = typeof pkg?.exact_problem_csr === 'function'
+                                            ? decodeCsrProblem(pkg.exact_problem_csr(coinBaseJson, coinProbeStageJson))
+                                            : JSON.parse(pkg.exact_problem(coinBaseJson, coinProbeStageJson));
+                                        const coinProbeTarget = coinProbeProb?.csrLp || coinProbeProb?.lp;
+                                        if (coinProbeTarget) {
+                                            const lpSol = solveLpRelax(highs, coinProbeTarget, { mode: 'primalNonzero' });
                                             if (lpSol?.Status === 'Optimal') {
                                                 for (const [colName, col] of Object.entries(lpSol.Columns || {})) {
                                                     if ((col?.Primal || 0) <= 1e-7) continue;
@@ -6628,6 +6690,8 @@ export async function planMultiStage({
                 pkg, highs, baseStageInput, ownedFacilities, stageCostList, currentStock, chosen.plan, stageDays,
                 computeFutureStockTargets(k, toRv, currentStock, includeProcessing, itemsByName, finalPlan, ownedFacilities)
             );
+        const finalPlanDays = (finalStagePlan?.level_up_preview?.seconds || finalStagePlan?.level_up?.seconds || 0) / 86400;
+        if (finalPlanDays > stageDays) stageDays = finalPlanDays;
 
         totalUpgradeCoins += stageUpCoins;
         totalRvCoins += rvCost.coins;
@@ -6721,6 +6785,7 @@ export async function planMultiStage({
         'wood_block', 'mineral_sand', 'rough_lumber', 'coarse_sifted_ore',
         'standard_planks', 'sintered_ore_brick', 'laminated_beams', 'refined_ore',
         'densified_timber_component', 'microcrystalline_ore_plate',
+        'faux_wood_frame', 'ceramoclast_component',
     ]);
 
     let jointSolved = false;

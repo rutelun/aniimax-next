@@ -7,6 +7,7 @@
 // response across production and layout workers without mixing deployed versions.
 // The message handler below is installed right away and waits on this, so no request can arrive
 // before there's a handler for it.
+import { MAX_HOME_LEVEL, LEVEL_UP_COSTS } from './facility-config.js';
 import { autoMaximizeSeasonPoints, hasSeasonCropMinimums } from './season-planning.js?v=optional-season-points';
 import {continuousProduction,withCompetingConsumers} from './continuous-production.js';
 import {continuousNeighborhood, incomeRepairNeighborhood, neighborhoodResult, keepProductionWitness} from './continuous-neighborhood.js';
@@ -16,7 +17,7 @@ import {searchRecipeSwitches,validateWorkshopCapacity} from './recipe-switch-sea
 import {refineStaffing, refineClimate} from './staffing-search.js';
 import {economicWorkers} from './economic-parallel.js';
 import {comparePlans} from './opportunity-comparison.js';
-import {planMultiStage, defaultSolveSingleStage, applyFutureRvProcessing, finalizeSteadyStatePlan, evalLevelUpLpDays, evalSwProbLp, evalMultiStageLpProbe, solveJointMipCandidate} from './multi-stage-plan.js?v=multi-stage-175';
+import {planMultiStage, defaultSolveSingleStage, applyFutureRvProcessing, finalizeSteadyStatePlan, evalLevelUpLpDays, evalSwProbLp, evalMultiStageLpProbe, solveJointMipCandidate} from './multi-stage-plan.js?v=multi-stage-178';
 import {economicRecipeCounts, pricePoolsOnLp} from './economic-recipe-counts.js';
 
 const plannerWorkerUrl = import.meta.url;
@@ -1546,13 +1547,14 @@ self.onmessage = async (event) => {
                 const selected=await withRecipeSwitches(pkg,switchingInput,ordinary,step,false,workshopProof);
                 result=JSON.stringify(selected);
             }
-            if (switchingInput.home_level >= 22 && !switchingInput.level_up && !switchingInput.level_up_preview && !switchingInput.prioritize_byproducts) {
+            if (switchingInput.home_level >= MAX_HOME_LEVEL && !switchingInput.level_up && !switchingInput.level_up_preview && !switchingInput.prioritize_byproducts) {
                 try {
                     const parsed = JSON.parse(result);
                     if (parsed?.success) {
                         const prodNames = new Set((parsed.coin_items || []).filter(s => s.status === 'producing').map(s => s.item_name));
-                        if (!prodNames.has('densified_timber_component') || !prodNames.has('microcrystalline_ore_plate')) {
-                            const upgraded = applyFutureRvProcessing(pkg, await newHighs(), switchingInput, parsed, 22);
+                        const topMats = (LEVEL_UP_COSTS[MAX_HOME_LEVEL]?.items || []).map(([name]) => name);
+                        if (topMats.some(name => !prodNames.has(name))) {
+                            const upgraded = applyFutureRvProcessing(pkg, await newHighs(), switchingInput, parsed, MAX_HOME_LEVEL);
                             if (upgraded !== parsed) result = JSON.stringify(upgraded);
                         }
                     }

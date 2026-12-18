@@ -33,10 +33,10 @@ pub struct GeneratorLimits {
     lightning: u32,
 }
 
-const GENERATOR_TIERS: [(u32, u32, u32); 5] = [
+const GENERATOR_TIERS: [(u32, u32, u32); 6] = [
     // RV unlock, minimum Lightning, watts from a qualified operator.
     (12, 1, 600), (14, 2, 800), (16, 3, 1000),
-    (18, 3, 1200), (20, 3, 1500),
+    (18, 3, 1200), (20, 3, 1500), (23, 3, 1800),
 ];
 
 impl GeneratorLimits {

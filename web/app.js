@@ -19,7 +19,7 @@ import { questIncome } from './quest-income.js';
 import { splitProductionSites } from './physical-production.js';
 import { cropPeakInput, selectCropPeakTeam, criticalCropJob } from './crop-peaks.js?v=team-support-3';
 import { withCropSupport } from './crop-support.js?v=team-support';
-import { initMultiStageUi } from './multi-stage-ui.js?v=multi-stage-65';
+import { initMultiStageUi } from './multi-stage-ui.js?v=s2-locks';
 
 const multiStageUi = initMultiStageUi({
     getHomeLevel: () => selectedHomeLevel(),
@@ -40,16 +40,17 @@ import { assignFacilityStock, bufferedBatches, haulingLevelFor, haulingWorkload,
 import { personalityInput, replacementCandidates, compareRecommendations, usefulUpgrade, keepBetterComparison, workerUsage } from './opportunity-comparison.js?v=logic-audit';
 import { comparisonConcurrency, startComparisonQueue } from './comparison-queue.js?v=parallel-comparisons';
 import { renderRosterSwaps, renderRosterSwapDialog, applyRosterSwapToList } from './roster-swap-cards.js?v=catalog-swaps-apply';
-import { buildPrismanaSearchRoster, substituteOwnedInPlan, bestPersonalitiesForCard } from './prismana-roster.js?v=multi-stage-team-8';
+import { buildPrismanaSearchRoster, substituteOwnedInPlan, bestPersonalitiesForCard } from './prismana-roster.js?v=s2-locks';
 import { isPrismanaEntry, isRareEntry } from './roster-swaps.js';
 import { prepareOpportunities } from './opportunity-effects.js?v=auto-e-mode';
 import aniimoCatalog from './aniimo-catalog.json' with { type: 'json' };
-import { aniimoPortrait, attachRosterPicker, PICKER_ELEMENTS, rosterCatalogId, rosterCatalogFamily, rosterFormName } from './roster-picker.js?v=rv22-families';
+import { aniimoPortrait, attachRosterPicker, PICKER_ELEMENTS, rosterCatalogId, rosterCatalogFamily, rosterFormName } from './roster-picker.js?v=s2-locks';
 import { placeRosterCopy, ROSTER_ROW_SIZE, rosterSlotsFor, swapRosterSlots } from './roster-slots.js';
 import { scheduleRosterCopies } from './roster-work.js?v=measured-walking';
 import { buildDispatch, rosterJobSwitching, TASK_SWITCHING } from './task-switching.js?v=base-travel';
-import { measureRosterDispatch, buildReactiveDispatch, permanentWorkers, measuredDispatchWork, routeDispatchKey, attachDeliveryFlows } from './reactive-dispatch.js';
-import { recommendBestTeam, cropWorkshopItems, pickCatalogEntry, shiftImportantTraits } from './best-team.js?v=team-support-2';
+import { measureRosterDispatch, buildReactiveDispatch, permanentWorkers, measuredDispatchWork, routeDispatchKey, attachDeliveryFlows } from './reactive-dispatch.js?v=s2-locks';
+import { recommendBestTeam, cropWorkshopItems, pickCatalogEntry, shiftImportantTraits } from './best-team.js?v=s2-locks';
+import { computeRosterCopyLocks, computeRouteFacilityLocks } from './facility-locks.js';
 import { groupAniimoAssignments, groupRosterAssignments } from './aniimo-assignment-groups.js?v=roster-assignments';
 import facilityIcons from './facility-icons.json' with { type: 'json' };
 import { abilityGlyph, gameAbilityIcon } from './ability-icons.js?v=game-heads';
@@ -6109,10 +6110,12 @@ function renderRosterSummary(plan) {
     }
     const rosterTraitsList = shiftImportantTraits(copyShiftEntries.map(e => e.shift), plan, { checkAllocPersonality: false });
     const rosterImportantTraits = new Map(copyShiftEntries.map((e, idx) => [e.key, rosterTraitsList[idx]]));
+    const rosterLocks = computeRosterCopyLocks(shifts, portraits, plan, recipeIndex);
     const openProcessors = [];
     const dispatchMap = plan.roster_dispatch || plan.reactive_dispatch || {};
     for (const step of plan.coin_items || []) {
         if (step.status !== 'producing' || step.electric_level != null || !((step.busy_units ?? step.facility_count) > 0)) continue;
+        if (rosterLocks.lockedFacilities.has(step.facility)) continue;
         const rec = recipeIndex.find(x => x.facility === step.facility && x.name === step.item_name);
         if (rec?.ingredients?.length && rec.aniimo) {
             const ability = rec.aniimo[0];
@@ -6237,7 +6240,8 @@ function renderRosterSummary(plan) {
         if(work.active&&copy>=(plan.crop_peaks?.baseCounts?.[i]??Infinity)&&copy<plan.crop_peaks.counts[i]){
             context += `${context?' · ':''}${translate('Crop support')}`;
         }
-        return assignmentTile(member, label, work.tasks, work.summary, work.active, context, i, suggested, suggested, overrideTraits, overrideNote);
+        const copyLock = rosterLocks.byCopy.get(`${i}|${copy}`) || null;
+        return assignmentTile(member, label, work.tasks, work.summary, work.active, context, i, suggested, suggested, overrideTraits, overrideNote, copyLock?.facility || null);
     };
     const summary = document.getElementById('roster-summary');
     const displayCropPeaks = plan.crop_peaks
@@ -6308,7 +6312,7 @@ function cropPeakNote(peak, members, generated = false) {
     return `<p class="hint small">${translate('Average time from ripening to resowing')} · <strong>${time}</strong>${p95Text} · ${target}.${additions}${!met&&(!additions||!peak.recommendedTargetMet)?' Target not met within the available team/RV limit.':''}${shortfall}<br>${translate('After the first hour. Each plot regrows from its own sowing time. Includes travel, deliveries and other ongoing jobs.')}</p>`;
 }
 
-function assignmentTile(member, label, detail, status, active = true, context = '', memberIndex = null, suggested = false, showTraitBadge = suggested, overrideTraits = null, overrideNote = '') {
+function assignmentTile(member, label, detail, status, active = true, context = '', memberIndex = null, suggested = false, showTraitBadge = suggested, overrideTraits = null, overrideNote = '', lockedFacility = null) {
     const tasks = Array.isArray(detail) ? detail : detail.split('\n').filter(Boolean).map(line => [line, '']);
     const traitList = showTraitBadge && member.personalities?.length
         ? member.personalities.filter(Boolean).map(t => {
@@ -6317,15 +6321,21 @@ function assignmentTile(member, label, detail, status, active = true, context = 
             return letter ? `${name} (${letter})` : name;
         }).join(', ')
         : '';
-    const fullContext = [overrideNote, traitList, context].filter(Boolean).join(' · ');
+    const lockNote = lockedFacility
+        ? `🔒 ${translate('Lock to: {facility}').replace('{facility}', translate(lockedFacility))}`
+        : '';
+    const fullContext = [lockNote, overrideNote, traitList, context].filter(Boolean).join(' · ');
     const tip = tipAttrs(label, {
         detail: tasks.map(([job, share]) => share ? `${job} · ${share}` : job).join('\n'),
         stats: status, work: fullContext,
     });
     const hasOverride = Boolean(overrideTraits?.length);
-    return `<button type="button" class="roster-tile${suggested ? ' is-suggested' : ''}${hasOverride ? ' has-trait-override' : ''}${active ? ' is-assigned' : ' is-idle'}" data-roster-work ${memberIndex == null ? '' : `data-work-member="${memberIndex}"`}
+    const lockBadge = lockedFacility
+        ? `<span class="roster-lock-badge" aria-hidden="true" title="${escapeText(lockNote)}">🔒</span>`
+        : '';
+    return `<button type="button" class="roster-tile${suggested ? ' is-suggested' : ''}${hasOverride ? ' has-trait-override' : ''}${lockedFacility ? ' is-locked' : ''}${active ? ' is-assigned' : ' is-idle'}" data-roster-work ${memberIndex == null ? '' : `data-work-member="${memberIndex}"`}
         data-roster-tasks="${escapeText(JSON.stringify(tasks))}" ${tip} aria-haspopup="dialog">
-        ${portraitTile(member, label, rosterCatalogId(member.catalogId, member.name), showTraitBadge, overrideTraits)}<small>${escapeText(status)}</small></button>`;
+        ${lockBadge}${portraitTile(member, label, rosterCatalogId(member.catalogId, member.name), showTraitBadge, overrideTraits)}<small>${escapeText(status)}</small></button>`;
 }
 
 function renderAssignmentDetails(container, tile, maxTasks = Infinity) {
@@ -7276,15 +7286,22 @@ function buildStageRecipeMeta(plan) {
                         : trait;
                     const label = persLetters ? `${baseName} (${persLetters})` : baseName;
                     const portrait = aniimoPortrait(shift.entry?.id || null);
+                    const locked = shift.lockedFacility === job.facility;
                     const arr = bestShiftsByKey.get(key);
-                    if (label && !arr.some(w => w.name === label)) {
-                        arr.push({ name: label, portrait, ability: job.ability || '', trait });
+                    const existing = label ? arr.find(w => w.name === label) : null;
+                    if (existing) {
+                        if (locked) existing.locked = true;
+                    } else if (label) {
+                        arr.push({ name: label, portrait, ability: job.ability || '', trait, locked });
                     }
                 }
             }
         } catch (_) { /* ignore */ }
     }
 
+    const customRouteLocks = setup === 'custom'
+        ? computeRouteFacilityLocks(roster, plan.roster_routes || [], []).lockedKeys
+        : null;
     for (const s of plan.coin_items) {
         if (s.status !== 'producing') continue;
         const recipe = recipeIndex.find(r => r.name === s.item_name && r.facility === s.facility) || recipesByName.get(s.item_name);
@@ -7297,6 +7314,7 @@ function buildStageRecipeMeta(plan) {
             if (setup === 'custom') {
                 const crew = productionCrew(s, recipe, plan);
                 const facPers = facilityByName.get(s.facility)?.personality || null;
+                const lockedOps = customRouteLocks?.get(`${s.facility}|${s.item_name}|Production`) || null;
                 const seen = new Set();
                 for (const w of crew) {
                     const m = roster[w.id];
@@ -7305,9 +7323,10 @@ function buildStageRecipeMeta(plan) {
                         : '';
                     const trait = (facPers && m?.personalities?.includes(facPers)) ? personalityLetter(facPers) : '';
                     const lbl = m ? (letters ? `${m.name} (${letters})` : m.name) : w.name;
+                    const locked = Boolean(lockedOps?.has(w.id));
                     if (lbl && !seen.has(lbl)) {
                         seen.add(lbl);
-                        workers.push({ name: lbl, portrait: aniimoPortrait(w.form), ability: w.ability || '', trait });
+                        workers.push({ name: lbl, portrait: aniimoPortrait(w.form), ability: w.ability || '', trait, locked });
                     }
                 }
             } else {
@@ -8318,7 +8337,7 @@ function renderBestTeam(plan, routeStatus = translate('Calculating…')) {
         if(shift.phaseBusy?.length)tasks.unshift(['Peak during recipe schedule',percent(Math.max(...shift.phaseBusy))]);
         const status = shift.peakSupport ? translate('Crop support') : translate('{load} busy').replace('{load}', percent(shift.busy));
         const context = shift.deliverySupport ? translate('Delivery support') : '';
-        return assignmentTile(member, label, tasks, status, true, context, null, false, importantTraits.length > 0);
+        return assignmentTile(member, label, tasks, status, true, context, null, false, importantTraits.length > 0, null, '', shift.lockedFacility || null);
     };
     const groups = assignmentGroupsHtml(container, groupAniimoAssignments(shifts), renderShift);
     container.innerHTML = total ? `${capNote}${groups}` : '';

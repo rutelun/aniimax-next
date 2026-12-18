@@ -8,5 +8,7 @@ rice_vinegar, rice_drink, 1, 2510, coins, 162, 3,
 salted_lemon, lemon;sea_salt, 16;13, 1110, coins, 162, 3,
 premium_salted_lemon, lemon;sea_salt, 16;13, 1440, coins, 162, 3, kitchen_module:5
 candied_strawberries, maple_syrup;strawberry, 18;8, 2090, coins, 162, 4,
-candied_orange_flower, agave_syrup;orange_flower, 1;8, 6950, coins, 243, 5,
+candied_orange_flower, agave_syrup;orange_flower, 1;8, 8070, coins, 243, 5,
 sorghum_fermented_mash, sorghum;snowmelt_cold_spring, 10;6, 6440, coins, 162, 6,
+salt_preserved_starfruit, starfruit;sea_salt, 6;13, 5310, coins, 162, 7,
+coffee_honey, coffee_beans;honey, 1;4, 9110, coins, 162, 7,

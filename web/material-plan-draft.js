@@ -27,7 +27,8 @@ export function materialUpgradeBound(plan,catalog){
     let seconds=0;
     for(const need of plan.level_up_preview?.requirements??[]){
         if(need.have>=need.need)continue;
-        const chain=Object.values(materialChains).find(chain=>chain.at(-1)===need.name);
+        const fullChain=Object.values(materialChains).find(c=>c.includes(need.name));
+        const chain=fullChain?fullChain.slice(0,fullChain.indexOf(need.name)+1):null;
         if(!chain){
             // A workshop-only draft retains every other requirement's rate.
             if(need.per_second>0)seconds=Math.max(seconds,(need.need-need.have)/need.per_second);
@@ -51,7 +52,12 @@ export function materialUpgradeBound(plan,catalog){
 }
 
 function draftChain(input,plan,catalog,cycles,facility,powered=false){
-    const chain=materialChains[facility], raw=catalog.get(chain[0])?.raw_materials?.[0];
+    const fullChain=materialChains[facility];
+    const reqNeed=(plan.level_up_preview?.requirements??[]).find(r=>fullChain.includes(r.name));
+    const maxLv=Math.max(0,...(input.facilities[facility]||[]).map(t=>t.count>0?t.level:0));
+    const targetIdx=reqNeed?fullChain.indexOf(reqNeed.name):Math.min(fullChain.length,maxLv)-1;
+    if(targetIdx<3)return null;
+    const chain=fullChain.slice(0,targetIdx+1), raw=catalog.get(chain[0])?.raw_materials?.[0];
     const supply=availableRawMaterial(plan,catalog,chain,raw);
     if(!(supply>0))return null;
     const buildings=input.facilities[facility].flatMap((t,tier)=>Array.from({length:t.count},(_,i)=>({
@@ -62,10 +68,11 @@ function draftChain(input,plan,catalog,cycles,facility,powered=false){
     const levels=new Set(downstream.map(s=>s.electric_level));
     const tier=downstream[0]?.electric_level;
     if(powered){
-        if(!tier||levels.size!==1||new Set(downstream.map(s=>s.item_name)).size!==3)return null;
+        const needDownstream=chain.length-1;
+        if(!tier||levels.size!==1||new Set(downstream.map(s=>s.item_name)).size!==needDownstream)return null;
         const compatible=buildings.filter(b=>b.level===tier);
-        if(compatible.length<3)return null;
-        for(const site of compatible.slice(0,3))site.electric_level=tier;
+        if(compatible.length<needDownstream)return null;
+        for(const site of compatible.slice(0,needDownstream))site.electric_level=tier;
     }
     let rate=supply;
     const jobs=[];

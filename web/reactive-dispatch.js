@@ -4,6 +4,7 @@ import { siteHaulingTrips } from './hauling.js';
 import { workerTravelSeconds } from './worker-travel.js';
 import { deliveryOrigins, deliveryApproach } from './delivery-routing.js';
 import { FACILITIES, FACILITY_CATEGORY_BY_NAME } from './facility-config.js';
+import { computeRouteFacilityLocks } from './facility-locks.js';
 
 const center=r=>[r.x+r.w/2,r.y+r.h/2];
 const distance=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
@@ -14,7 +15,16 @@ function identicalOwnedKey(m){
     if(!m || m.assumed)return null;
     const abilities=Object.entries(m.abilities||{}).filter(([,v])=>v>0).sort(([a],[b])=>a.localeCompare(b));
     const traits=[...new Set(m.personalities||[])].sort();
-    return JSON.stringify([abilities,traits,m.family??null]);
+    const locked=[...new Set(m.locked_facilities||[])].sort();
+    return JSON.stringify([abilities,traits,m.family??null,locked]);
+}
+
+function memberAllowsTask(member, facility, keyAbility) {
+    const locked = member?.locked_facilities;
+    if (!Array.isArray(locked) || !locked.length) return true;
+    if (keyAbility === 'Hauling') return locked.includes('Hauling');
+    if (isPlot(facility) && keyAbility === 'Water') return locked.includes('Watering') || locked.includes(facility);
+    return locked.includes(facility);
 }
 
 // When a processor can start another batch, its previous batch has finished.
@@ -258,6 +268,7 @@ function priceDispatch({layout,recipes,members,busy=[],permanent=[],routes=[],pr
             outside[r.member]+=(r.jobs??[]).reduce((sum,[,load])=>sum+load,0)+(r.walking||0);
     }
     const available=members.map((m,i)=>(m.assumed?Math.min(m.count??Infinity,Math.ceil((busy[i]||0)-1e-6)):m.count)-(busy[i]||0));
+    const { lockedKeys, lockedCopyCounts } = computeRouteFacilityLocks(members, routes, permanent, busy);
     for(const recipe of recipes){
         const physical=byFacility.get(recipe.facility);
         if(!physical?.length)continue;
@@ -266,6 +277,11 @@ function priceDispatch({layout,recipes,members,busy=[],permanent=[],routes=[],pr
         roles.push(['Hauling','Hauling',1]);
         for(const [keyAbility,ability,level] of roles){
             const key=dispatchKey(recipe.facility,recipe.name,keyAbility);
+            if(keyAbility==='Production' && lockedKeys.has(key)){
+                const lockedEntries=[...lockedKeys.get(key)].map(([member,share])=>({member,share,travel_seconds:0}));
+                policy[key]=lockedEntries;
+                continue;
+            }
             const eligible=members.flatMap((member,i)=>{
                 let capacity=member.count;
                 if(member.assumed){
@@ -275,9 +291,9 @@ function priceDispatch({layout,recipes,members,busy=[],permanent=[],routes=[],pr
                         capacity=Math.min(member.count??Infinity,Math.max(capacity,deliveryCopies[i]||0,Number(!!retained)));
                     }
                 }
-                const mobile=Math.max(0,capacity-(permanent[i]||0));
+                const mobile=Math.max(0,capacity-(permanent[i]||0)-(lockedCopyCounts[i]||0));
                 const minLevel=keyAbility==='Production'&&recipe.ingredients?.length?1:level;
-                if(!mobile||!(member.abilities?.[ability]>=minLevel)||ability==='Leisure'&&recipe.family&&member.family!==recipe.family)return [];
+                if(!mobile||!memberAllowsTask(member,recipe.facility,keyAbility)||!(member.abilities?.[ability]>=minLevel)||ability==='Leisure'&&recipe.family&&member.family!==recipe.family)return [];
                 const spare=Math.max(0,capacity-(busy[i]||0));
                 return [{member:i,weight:spare>1e-3?spare:0,mobile}];
             });

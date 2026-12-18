@@ -6,3 +6,6 @@ palm_rope, palm_bark, 6, 1150, coins, 81, 3,
 wool_fabric, woolen_yarn, 1, 1190, coins, 81, 3,
 dyed_cotton_fabric, cotton_fabric;dye, 1;1, 6920, coins, 243, 4,
 sisal_plush_mat, agave_fiber;woolen_yarn, 1;1, 4680, coins, 162, 5,
+shimmering_conch_shawl, shimmering_conch_shards;dyed_cotton_fabric, 2;1, 14820, coins, 324, 6,
+shimmering_conch_cushion, shimmering_conch_sand;sisal_plush_mat, 1;1, 12170, coins, 243, 6,
+premium_shimmering_conch_shawl, shimmering_conch_shards;dyed_cotton_fabric, 2;1, 17150, coins, 324, 6, crafting_module:9

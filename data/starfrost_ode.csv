@@ -1,0 +1,15 @@
+name, facility, raw_materials, required_amount, seed_cost, sell_value, points, production_time, workload, yield, facility_level, environment
+frostpine_needles, Woodland, , , 4, 82, 1, 2400, , 8, 1, Adequate
+baby_ginger, Farmland, , , 4, 98, 1, 2400, , 8, 1, Warm
+pine_needle_ginger_candy, Blazing Stove, frostpine_needles;baby_ginger;rock_candy, 8;8;1, , 3920, 20, , 324, 1, 1,
+gingerbread_man, Claw Game Cooker, gingerbread_base;rock_candy, 1;1, , 3800, 2, , 324, 1, 1,
+pine_needle_ginger_tea, Bouncy Brew Keg, frostpine_needles;baby_ginger;fresh_water, 8;8;17, , 3190, 20, , 243, 1, 1,
+pine_needle_coaster, Joy Wheel Loom, pine_needle_dye;cotton_thread, 1;1, , 3090, 2, , 203, 1, 1,
+ginger_yellow_scarf, Joy Wheel Loom, ginger_dye;woolen_yarn, 1;1, , 3550, 2, , 203, 1, 1,
+gingerbread_man_stocking, Joy Wheel Loom, pine_needle_dye;ginger_dye;cotton_fabric, 1;1;1, , 5900, 4, , 338, 1, 1,
+pine_needle_wreath, Crafting Table, frostpine_needles;baby_ginger;rose, 8;8;8, , 2590, 20, , 243, 1, 1,
+cedarwood_incense, Phonolfactory Table, frostpine_needles;aromathyst, 8;12, , 2080, 10, , 162, 1, 1,
+pine_needle_gingerbread_house, Crafting Table, gingerbread_base;frostpine_needles, 1;8, , 2990, 12, , 243, 1, 1,
+pine_needle_dye, Carousel Mill, frostpine_needles;fresh_water, 8;17, , 2090, 8, , 162, 1, 1,
+ginger_dye, Carousel Mill, baby_ginger;fresh_water, 8;17, , 2210, 8, , 162, 1, 1,
+gingerbread_base, Blazing Stove, baby_ginger;wheatmeal, 8;1, , 1500, 8, , 162, 1, 1,

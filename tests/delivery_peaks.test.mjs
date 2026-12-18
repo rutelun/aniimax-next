@@ -89,12 +89,12 @@ test('addDeliveryHelpers adds Delivery support and lowers grower hauling share w
         tripSites: [{ point: [13, 11], returnFrom: [11, 11], rate: 400 / 3600 }],
     };
     const jobs = [
-        { ability: 'Earth', level: 4, label: 'Reclaiming · Quick Agave', growing: true, busy: 0.35, siteKey: 'Farmland|quick_agave', visitsPerShare: 0.05 },
+        { ability: 'Earth', level: 3, label: 'Reclaiming · Quick Agave', growing: true, busy: 0.35, siteKey: 'Farmland|quick_agave', visitsPerShare: 0.05 },
     ];
-    const team = packMappedTeam({}, jobs, layout, hauling, hauling.busy, recipes, {});
+    const team = packMappedTeam({}, jobs, layout, hauling, hauling.busy, recipes, { preferMinimum: true });
     const growerBefore = team.shifts.find(s => s.tasks.has('Reclaiming · Quick Agave'));
     const haulBefore = growerBefore.tasks.get('Hauling to Storage Units') || 0;
-    addDeliveryHelpers(team, {}, layout, hauling, recipes, 47, {});
+    addDeliveryHelpers(team, {}, layout, hauling, recipes, 47, { preferMinimum: true });
     assert.equal(team.deliveryPeaks.additions, 1);
     assert.equal(team.shifts.filter(s => s.deliverySupport).length, 1);
     const growerAfter = team.shifts.find(s => s.tasks.has('Reclaiming · Quick Agave'));

@@ -1188,6 +1188,7 @@ fn crew_of(members: &[(u32, &[(&str, u32)])]) -> aniimax::models::Crew {
                 abilities: abilities.iter().map(|(a, l)| (a.to_string(), *l)).collect(),
                 personalities: Vec::new(),
                 family: abilities.iter().any(|(a, _)| *a == "Leisure").then(|| "1017".to_string()),
+                locked_facilities: Vec::new(),
             })
             .collect(),
         residents: ["Tidewhisper Sandcastle", "Dewy House", "Nimbus Bed", "Starfall Hammock", "Floral Windmill"]
@@ -2069,4 +2070,67 @@ fn mixed_tier_facilities_do_not_prune_base_recipe_when_quick_requires_higher_lev
     assert!(lp.variable_keys.iter().any(|k| k == "rate:wheat#0"), "lower-tier base recipe pruned: {:?}", lp.variable_keys);
     let plan = solve_exact(&items, "coins", &counts, &modules, Goal::Earn { floors: &[] }, None, None).unwrap();
     assert!((plan.rate_per_second - 0.3).abs() < 1e-9, "expected 0.3/s using both tiers, got {}", plan.rate_per_second);
+}
+
+#[test]
+fn locked_facilities_restrict_roster_member_to_selected_stations() {
+    let items = vec![
+        aniimax::models::ProductionItem {
+            name: "dish_a".into(),
+            facility: "Blazing Stove".into(),
+            raw_materials: None,
+            required_amount: None,
+            cost: None,
+            sell_currency: "coins".into(),
+            sell_value: 100.0,
+            production_time: 10.0,
+            yield_amount: 1,
+            energy: None,
+            facility_level: 1,
+            module_requirement: None,
+            workload: Some(10.0),
+            byproduct: None,
+            environment: None,
+            season: None,
+            crew: None,
+        },
+        aniimax::models::ProductionItem {
+            name: "dish_b".into(),
+            facility: "Simmering Pot".into(),
+            raw_materials: None,
+            required_amount: None,
+            cost: None,
+            sell_currency: "coins".into(),
+            sell_value: 500.0,
+            production_time: 10.0,
+            yield_amount: 1,
+            energy: None,
+            facility_level: 1,
+            module_requirement: None,
+            workload: Some(10.0),
+            byproduct: None,
+            environment: None,
+            season: None,
+            crew: None,
+        },
+    ];
+    let mut reqs = aniimax::models::AniimoRequirements::default();
+    reqs.insert("dish_a", "Fire", 1);
+    reqs.insert("dish_b", "Fire", 1);
+    let crew = aniimax::models::Crew {
+        members: vec![aniimax::models::RosterAniimo {
+            count: 1,
+            abilities: [("Fire".into(), 3)].into(),
+            personalities: Vec::new(),
+            family: None,
+            locked_facilities: vec!["Blazing Stove".into()],
+        }],
+        ..Default::default()
+    };
+    let variants = aniimax::models::crew_variants(items, &crew, &reqs, &Default::default());
+    let mut counts = FacilityCounts::only(&[("Blazing Stove", 1, 1), ("Simmering Pot", 1, 1)]);
+    counts.set_crew(crew);
+    let plan = solve_exact(&variants, "coins", &counts, &ModuleLevels::default(), Goal::Earn { floors: &[] }, None, None).unwrap();
+    assert!(plan.recipe_rates.keys().any(|k| k.starts_with("dish_a")), "locked worker should work Blazing Stove");
+    assert!(!plan.recipe_rates.keys().any(|k| k.starts_with("dish_b")), "locked worker must NOT work Simmering Pot: {:?}", plan.recipe_rates);
 }

@@ -186,6 +186,7 @@ fn format_time(seconds: f64) -> String {
 /// one. Every entry there needs a line here too, since `include_str!` takes only a literal.
 fn embedded_season_csv(id: &str) -> Option<&'static str> {
     match id {
+        "starfrost_ode" => Some(include_str!("../data/starfrost_ode.csv")),
         "magical_wonder_night" => Some(include_str!("../data/magical_wonder_night.csv")),
         "harvest_moon_festival" => Some(include_str!("../data/harvest_moon_festival.csv")),
         _ => None,
@@ -883,6 +884,8 @@ pub struct JsRosterAniimo {
     pub personalities: Vec<String>,
     #[serde(default)]
     pub family: Option<String>,
+    #[serde(default)]
+    pub locked_facilities: Vec<String>,
 }
 
 impl JsRoster {
@@ -896,6 +899,7 @@ impl JsRoster {
                     abilities: m.abilities.clone(),
                     personalities: m.personalities.clone(),
                     family: m.family.clone(),
+                    locked_facilities: m.locked_facilities.clone(),
                 })
                 .collect(),
             assumed_from: None,
@@ -1868,6 +1872,27 @@ pub fn exact_problem(input_json: &str, stage_json: &str) -> String {
     lp_json(&lp)
 }
 
+#[wasm_bindgen]
+pub fn exact_problem_csr(input_json: &str, stage_json: &str) -> Vec<u8> {
+    let stage: JsStage = serde_json::from_str(stage_json).unwrap_or_default();
+    let Ok(prepared) = prepare_exact_input(input_json) else {
+        return Vec::new();
+    };
+    if prepared.input.currency.is_empty() {
+        return Vec::new();
+    }
+    let base = stage.goal(&prepared.input);
+    let paced = stage.with_priority_pace(&base, &prepared.input);
+    let stock = stage.with_upgrade_materials(&paced, &prepared.input);
+    crate::exact::write_lp_csr(
+        &prepared.items,
+        &prepared.input.currency,
+        &prepared.facility_counts,
+        &prepared.module_levels,
+        stage.with_material_work(&stock),
+    )
+}
+
 /// `{"lp", "variables", "tiebreak"}` for a model (see [`crate::exact::LpProblem`]).
 fn lp_json(problem: &crate::exact::LpProblem) -> String {
     serde_json::to_string(problem).expect("an exact model has serializable fields")
@@ -2676,8 +2701,21 @@ impl PreparedInput {
         let mut items = get_embedded_items();
         if let Some(id) = input.season.as_deref() {
             let mut season = embedded_season_items(id);
-            for terms in season.iter_mut().filter_map(|item| item.season.as_mut()) {
-                terms.currency_per_day = input.season_currency_per_day.map(|budget| budget.max(0.0));
+            let max_woodland_lv = facility_counts.get_level("Woodland");
+            let woodland_wood = items
+                .iter()
+                .filter(|i| i.facility == "Woodland" && i.facility_level <= max_woodland_lv)
+                .filter_map(|i| i.byproduct.as_ref().filter(|(k, _)| k == "Wood Blocks").map(|(_, n)| *n))
+                .max();
+            for item in &mut season {
+                if let Some(terms) = item.season.as_mut() {
+                    terms.currency_per_day = input.season_currency_per_day.map(|budget| budget.max(0.0));
+                }
+                if item.facility == "Woodland" && item.byproduct.is_none() && item.raw_materials.is_none() {
+                    if let Some(amount) = woodland_wood {
+                        item.byproduct = Some(("Wood Blocks".to_string(), amount));
+                    }
+                }
             }
             items.extend(season);
         }
@@ -2783,6 +2821,7 @@ impl PreparedInput {
                     let mut pure_ability: std::collections::BTreeMap<String, u32> = Default::default();
                     let mut pure_family: std::collections::BTreeMap<String, u32> = Default::default();
                     for member in &crew.members {
+                        if !member.locked_facilities.is_empty() { continue; }
                         let active_abilities: Vec<(&str, u32)> = member.abilities.iter()
                             .filter(|(_, &lv)| lv > 0)
                             .map(|(a, &lv)| (a.as_str(), lv))
@@ -2823,6 +2862,7 @@ impl PreparedInput {
                         count: capacity.saturating_mul(100).max(1),
                         abilities: [("Hauling".to_string(), 3)].into(),
                         personalities: Vec::new(), family: None,
+                        locked_facilities: Vec::new(),
                     });
                 }
                 Some(crew)
