@@ -550,6 +550,8 @@ pub(crate) fn made_item<'a>(name: &'a str, all: &HashMap<&str, &ProductionItem>)
 enum VarKind<'a> {
     Rate(&'a ProductionItem),
     Units(&'a ProductionItem),
+    /// Shared whole-building reservation across crew variants under `relax_crew_units`.
+    PooledUnits(&'a ProductionItem),
     Sold(&'a str),
     Pace,
     MaterialPace,
@@ -1340,6 +1342,8 @@ fn build_model_inner<'a>(
         let recipe = variants[0].0;
         let kind = if dispatched && facility_counts.always_running() {
             VarKind::ContinuousSite { key: format!("{}|{}", recipe.facility, crate::models::base_item_name(&recipe.name)), recipe }
+        } else if !dispatched {
+            VarKind::PooledUnits(recipe)
         } else { VarKind::Extra };
         let reserved = model.add(0.0, (0.0, facility_counts.recipe_site_limit(recipe) as f64), true, kind);
         let mut terms: Vec<_> = variants.iter().map(|(_, unit)| (*unit, 1.0)).collect();
@@ -4029,7 +4033,7 @@ fn integer_groups(model: &Model<'_>, counts: &FacilityCounts) -> Vec<(String, Ve
     let mut groups=BTreeMap::<&str,(Vec<(usize,f64)>,u32)>::new();
     for (v,kind) in model.kinds.iter().enumerate() {
         if !model.integer[v] {continue;}
-        if let VarKind::Units(recipe)=kind {
+        if let VarKind::Units(recipe) | VarKind::PooledUnits(recipe) = kind {
             let entry=groups.entry(crate::models::base_item_name(&recipe.name)).or_default();
             entry.0.push((v,1.0));
             entry.1=entry.1.max(counts.get_count(&recipe.facility));
@@ -4105,6 +4109,7 @@ fn warm_start_keys(model: &Model<'_>, items: &[ProductionItem], counts: &Facilit
         let key = match kind {
             VarKind::Rate(r) => format!("rate:{}", names[r.name.as_str()]),
             VarKind::Units(r) => format!("units:{}", names[r.name.as_str()]),
+            VarKind::PooledUnits(r) => format!("pooled_units:{}:{}", r.facility, crate::models::base_item_name(&r.name)),
             VarKind::Sold(name) => format!("sold:{name}"),
             VarKind::Pace => "pace".into(),
             VarKind::MaterialPace => "material_pace".into(),
@@ -4311,7 +4316,7 @@ fn lp_problem_from_model(
             }).collect()
         }),
         recipe_variables: model.kinds.iter().enumerate().filter_map(|(v,k)|match k {
-            VarKind::Rate(r)|VarKind::Units(r)=>Some((v,crate::models::base_item_name(&r.name).to_owned())),
+            VarKind::Rate(r)|VarKind::Units(r)|VarKind::PooledUnits(r)=>Some((v,crate::models::base_item_name(&r.name).to_owned())),
             VarKind::ContinuousSite { recipe, .. }=>Some((v,crate::models::base_item_name(&recipe.name).to_owned())),
             _=>None,
         }).collect(),
@@ -5795,7 +5800,7 @@ fn multi_stage_problem_from_layout(
                     ));
                     recipe_variables.push((lo + v, format!("s{k}:{base}")));
                 }
-                VarKind::Units(r) => {
+                VarKind::Units(r) | VarKind::PooledUnits(r) => {
                     recipe_variables.push((lo + v, format!("s{k}:{}", crate::models::base_item_name(&r.name))));
                 }
                 VarKind::ContinuousSite { recipe, .. } => {

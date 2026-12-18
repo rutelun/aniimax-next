@@ -3788,19 +3788,23 @@ async function solveJointMilpContinuous({
                             if (res.improved) { anyEarlierImproved = true; if (!earlySolvedSet?.has(k)) anyLateImproved = true; }
                             if (res.done) { stoppedEarly = true; break; }
                         }
+                        let lastStageGain = 0;
                         if (!stoppedEarly && anyEarlierImproved && fullM >= 2) {
+                            const beforeLast = fullBestObj;
                             if (runFullStage(fullM - 1, true, true).done) stoppedEarly = true;
+                            lastStageGain = (fullBestObj - beforeLast) / Math.max(1, fullBestObj);
                         }
                         const postBwdGap = curUb > 1 ? (curUb - (fullBestObj * 86400 - penalty)) / curUb : 0;
-                        if (!stoppedEarly && anyEarlierImproved && postBwdGap > 0.003
+                        if (!stoppedEarly && anyEarlierImproved && lastStageGain > 0.0005 && postBwdGap > 0.003
                             && (fullBestObj - sweepStartObj) / Math.max(1, fullBestObj) > 0.002) {
                             let imp2 = false;
+                            const beforeImp2 = fullBestObj;
                             for (let k = fullM - 2; k >= 0; k--) {
                                 const res = runFullStage(k, true, true);
                                 if (res.improved) imp2 = true;
                                 if (res.done) { stoppedEarly = true; break; }
                             }
-                            if (!stoppedEarly && imp2 && fullM >= 2) {
+                            if (!stoppedEarly && imp2 && (fullBestObj - beforeImp2) / Math.max(1, fullBestObj) > 0.0002 && fullM >= 2) {
                                 runFullStage(fullM - 1, true, true);
                             }
                         }
@@ -3859,11 +3863,12 @@ async function solveJointMilpContinuous({
                 const lnsWindows = useBackwardRelax ? [[fullM - 2, fullM - 1], [0, 1]] : [[fullM - 2, fullM - 1], [0, 1], ...(fullM >= 4 ? [[fullM - 3, fullM - 2]] : [])];
                 const lnsIters = useBackwardRelax ? 40000 : 80000;
                 let lnsImproved = false;
+                const beforeLnsObj = fullBestObj;
                 for (const win of lnsWindows) {
                     if (curGapNow() < 0.0018) break;
                     if (runLnsWin(win, lnsIters)) lnsImproved = true;
                 }
-                if (lnsImproved && curGapNow() >= 0.0018) {
+                if (lnsImproved && (fullBestObj - beforeLnsObj) / Math.max(1, fullBestObj) > 0.0005 && curGapNow() >= 0.0018) {
                     const postOrder = [];
                     for (let s = fullM - 2; s >= 0; s--) postOrder.push(s);
                     postOrder.push(fullM - 1);
@@ -4050,7 +4055,7 @@ export function applyFutureRvProcessing(pkg, highs, baseInput, fp, toRv, fpFloor
                         mip_heuristic_effort: 0.15,
                         mip_pscost_minreliable: 2,
                         mip_heuristic_run_feasibility_jump: false,
-                        ...(isRosterPlan ? { mip_allow_cut_separation_at_nodes: false } : {}),
+                        ...(isRosterPlan ? { mip_allow_cut_separation_at_nodes: false, mipIterations: tightGap ? 60000 : 45000 } : {}),
                     });
                     if (!futSol) return { plan: null, usedRelax: false };
                     const usedRelax = Boolean(prob.variable_keys?.some((k, i) => k.startsWith('pair_relax:') && futSol.values[i] > 0.5));
@@ -4141,6 +4146,68 @@ export function applyFutureRvProcessing(pkg, highs, baseInput, fp, toRv, fpFloor
                 if (prunedProb?.lp) {
                     const prunedRes = solveFutCandidate(prunedInpJson, prunedProb, true);
                     if (prunedRes) return prunedRes;
+                }
+                // Screen infeasibility / upper bound with a strict relaxation (`relax_work_posts` + `relax_crew_units`)
+                // before spending time on the full unpruned exact-WorkPost roster MIP.
+                const relaxScreenInp = JSON.stringify({
+                    ...futInput,
+                    relax_work_posts: true,
+                    relax_crew_units: true,
+                });
+                const relaxScreenProb = JSON.parse(pkg.exact_problem(relaxScreenInp, futStageJson));
+                if (relaxScreenProb?.lp) {
+                    const rawRelax = solveWithIncumbent(highs, relaxScreenProb, planSearchOptions({
+                        mip_rel_gap: 0.01,
+                        mip_max_nodes: 1,
+                        mip_heuristic_effort: 0,
+                        mip_pscost_minreliable: 2,
+                        mip_heuristic_run_feasibility_jump: false,
+                        mip_allow_cut_separation_at_nodes: false,
+                        primal_feasibility_tolerance: 1e-7,
+                    }));
+                    if (rawRelax?.Status === 'Infeasible') continue;
+                    const relaxUb = Number.isFinite(rawRelax?.UpperBound)
+                        ? rawRelax.UpperBound
+                        : (rawRelax?.Status === 'Optimal' && Number.isFinite(rawRelax?.ObjectiveValue) ? rawRelax.ObjectiveValue : Infinity);
+                    if (relaxUb < minRate - 1e-6) continue;
+                    // If the relaxed MIP found a feasible rate >= minRate, seed a sharper pruned exact-WorkPost solve.
+                    if (Number.isFinite(rawRelax?.ObjectiveValue) && rawRelax?.Columns && rawRelax.ObjectiveValue >= minRate - 1e-6 && relaxScreenProb.variable_keys?.length) {
+                        const relaxVals = columnValues(relaxScreenProb, rawRelax);
+                        const rKeep = new Set(keepSet);
+                        const rVars = new Set(keepVariants);
+                        for (let vi = 0; vi < relaxScreenProb.variable_keys.length; vi++) {
+                            if ((relaxVals[vi] ?? 0) <= 1e-8) continue;
+                            const k = relaxScreenProb.variable_keys[vi];
+                            if (!k || (!k.startsWith('rate:') && !k.startsWith('units:'))) continue;
+                            const raw = k.slice(k.indexOf(':') + 1).replace(/#\d+$/, '');
+                            const base = raw.split('__')[0];
+                            const cleanVar = raw.replace(/__byowned:/g, '__by');
+                            if (base) rKeep.add(base);
+                            if (cleanVar && !cleanVar.includes('__byreserve:')) rVars.add(cleanVar);
+                        }
+                        const rq = [...rKeep];
+                        while (rq.length) {
+                            const cur = rq.shift();
+                            const mats = itemsByName.get(cur)?.raw_materials;
+                            const matList = Array.isArray(mats) ? mats : (mats ? Object.keys(mats) : []);
+                            for (const m of matList) {
+                                const b = m.split('#')[0];
+                                if (b && !rKeep.has(b)) { rKeep.add(b); rq.push(b); }
+                            }
+                        }
+                        if (rKeep.size > keepSet.size || rVars.size > keepVariants.size) {
+                            const rPrunedInpJson = JSON.stringify({
+                                ...futInput,
+                                include_recipes: [...rKeep],
+                                ...(rVars.size > 0 ? { include_variants: [...rVars] } : {}),
+                            });
+                            const rPrunedProb = JSON.parse(pkg.exact_problem(rPrunedInpJson, futStageJson));
+                            if (rPrunedProb?.lp) {
+                                const rPrunedRes = solveFutCandidate(rPrunedInpJson, rPrunedProb, true);
+                                if (rPrunedRes) return rPrunedRes;
+                            }
+                        }
+                    }
                 }
                 fullFallbacks.push({ futInpJson, futProb, solveFutCandidate });
                 continue;
@@ -4772,8 +4839,8 @@ async function refineStageWithMicromanagement({
                 rv_cost: mergedCost,
                 input: {
                     ...cleanStageInput,
-                    always_running: alwaysRunning,
-                    always_running_recipes: alwaysRunning ? checked : [],
+                    always_running: seedOnlyBase1 ? false : alwaysRunning,
+                    always_running_recipes: (!seedOnlyBase1 && alwaysRunning) ? checked : [],
                     restrict_to_checked_recipes: false,
                     relax_pair_coverage: isRoster,
                     ...pruneOpts,
@@ -4786,7 +4853,7 @@ async function refineStageWithMicromanagement({
             });
             const prob = JSON.parse(pkg.exact_multi_stage_problem(p1));
             if (!prob?.lp) break;
-            const sol = await runMip(prob, prob.lp, seedOnlyBase1
+            let sol = await runMip(prob, prob.lp, seedOnlyBase1
                 ? {
                     mip_rel_gap: 0.01,
                     mip_max_nodes: 24,
@@ -4801,6 +4868,16 @@ async function refineStageWithMicromanagement({
                     mip_heuristic_run_feasibility_jump: false,
                     mipIterations: 80000,
                 });
+            if (!sol && seedOnlyBase1) {
+                sol = await runMip(prob, prob.lp, {
+                    mip_rel_gap: 0.02,
+                    mip_max_nodes: 64,
+                    mip_heuristic_effort: 0.4,
+                    mip_pscost_minreliable: 2,
+                    mip_heuristic_run_feasibility_jump: true,
+                    mipIterations: 40000,
+                });
+            }
             if (!sol) break;
             if (isRoster && prob.variable_keys?.length) {
                 base1S0Map.clear();
@@ -5072,9 +5149,9 @@ async function refineStageWithMicromanagement({
                                 mip_rel_gap: 0.009,
                                 mip_max_nodes: 96,
                                 mip_heuristic_effort: 0,
-                                mip_pscost_minreliable: 8,
-                                primal_feasibility_tolerance: 1e-9,
-                                mip_feasibility_tolerance: 1e-9,
+                                mip_pscost_minreliable: 2,
+                                primal_feasibility_tolerance: 1e-7,
+                                mip_feasibility_tolerance: 1e-7,
                                 mipIterations: 120000,
                             }
                             : {
