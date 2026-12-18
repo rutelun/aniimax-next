@@ -1,4 +1,4 @@
-import { LEVEL_UP_COSTS, MODULE_MAX_LEVELS, simpleSetup } from './facility-config.js';
+import { LEVEL_UP_COSTS, MAX_HOME_LEVEL, MODULE_MAX_LEVELS, simpleSetup } from './facility-config.js';
 import { solveWithIncumbent, planSearchOptions } from './highs-solve.js';
 import { tryPriorityPlan } from './continuous-priority-plan.js?v=fast-5';
 import { continuousProduction } from './continuous-production.js';
@@ -3946,7 +3946,7 @@ async function solveJointMilpContinuous({
 }
 
 export function finalizeSteadyStatePlan(pkg, highs, finalInput, fp, {
-    toRv = finalInput?.home_level || finalInput?.e_mode_rv || 22,
+    toRv = finalInput?.home_level || finalInput?.e_mode_rv || MAX_HOME_LEVEL,
     beforeCoinsList = [],
     isRosterPlan = false,
     computeLpCeiling = false,
@@ -3958,7 +3958,7 @@ export function finalizeSteadyStatePlan(pkg, highs, finalInput, fp, {
         .filter(p => p.target && p.target !== 'level_up' && p.target !== 'coins' && (p.per_second || 0) > 1e-9
             && (beforeCoins.has(p.target) || p.target === 'Wood Blocks' || p.target === 'Mineral Sand'))
         .map(p => [p.target, beforeCoins.has(p.target) ? p.per_second : p.per_second * 0.999]);
-    const skipRosterFut = toRv < 22 && isRosterPlan && ((fpFloors.some(([n]) => n === 'Wood Blocks') && fpFloors.some(([n]) => n === 'Mineral Sand')) || !fpFloors.some(([n]) => n === 'Wood Blocks' || n === 'Mineral Sand'));
+    const skipRosterFut = toRv < MAX_HOME_LEVEL && isRosterPlan && ((fpFloors.some(([n]) => n === 'Wood Blocks') && fpFloors.some(([n]) => n === 'Mineral Sand')) || !fpFloors.some(([n]) => n === 'Wood Blocks' || n === 'Mineral Sand'));
     let outFp = fp;
     if (toRv >= 17 && !skipRosterFut) {
         const nextFp = applyFutureRvProcessing(pkg, highs, finalInput, fp, toRv, fpFloors);
@@ -6016,16 +6016,25 @@ export async function planMultiStage({
                                 ...(recipesList.length ? { recipe_switching_normal_recipes: recipesList } : {}),
                                 ...(maxElecOneList.length ? { recipe_switching_max_electric_one: maxElecOneList } : {}),
                             };
-                            const normalCoinRes = lpPruneSolve({ ...normalInp, relax_pair_coverage: false }, { floors, pace: pace * 0.999 }, null, {
+                            let normalPace = pace * 0.9999;
+                            let normalCoinRes = lpPruneSolve({ ...normalInp, relax_pair_coverage: false }, { floors, pace: normalPace }, null, {
                                 mip_rel_gap: isRosterPlan ? 0.01 : 0.002,
                                 mip_max_nodes: 128,
                                 mipIterations: 60000,
                             });
+                            if (!normalCoinRes?.sol) {
+                                normalPace = pace * 0.999;
+                                normalCoinRes = lpPruneSolve({ ...normalInp, relax_pair_coverage: false }, { floors, pace: normalPace }, null, {
+                                    mip_rel_gap: isRosterPlan ? 0.01 : 0.002,
+                                    mip_max_nodes: 128,
+                                    mipIterations: 60000,
+                                });
+                            }
                             if (!normalCoinRes?.sol || !Number.isFinite(normalCoinRes.sol.objective)
                                 || normalCoinRes.sol.objective < Math.max(baselineRatePerSec, coinPlan.rate_per_second || 0) * 0.995) {
                                 return null;
                             }
-                            const normalDec = JSON.parse(pkg.exact_plan(normalCoinRes.inpJson, JSON.stringify({ floors, pace: pace * 0.999 }), JSON.stringify({
+                            const normalDec = JSON.parse(pkg.exact_plan(normalCoinRes.inpJson, JSON.stringify({ floors, pace: normalPace }), JSON.stringify({
                                 values: normalCoinRes.sol.values,
                                 proven: normalCoinRes.sol.proven,
                                 bound: Number.isFinite(normalCoinRes.sol.upper) ? normalCoinRes.sol.upper : normalCoinRes.sol.objective,
@@ -6108,9 +6117,10 @@ export async function planMultiStage({
                         }
                     }
                 }
+                const actualPlanDays = (coinPlan?.level_up_preview?.seconds || coinPlan?.level_up?.seconds || 0) / 86400;
                 return {
                     plan: coinPlan,
-                    days: swDays * 1.0001,
+                    days: Math.max(swDays * 1.0001, actualPlanDays),
                     inp: chosenInp,
                     fastSwitched: useSw,
                     swFacs,
@@ -6124,13 +6134,23 @@ export async function planMultiStage({
             }
         };
 
-        const buildLpCandidateInput = (candFacilities, extraCoinCost) => ({
-            ...baseStageInput,
-            compact_dispatch: true,
-            always_running_recipes: baseStageInput.always_running ? [] : undefined,
-            facilities: candFacilities,
-            level_up: { cost: [['coins', rvCost.coins + extraCoinCost], ...rvCost.items], stock: stockToPairs(currentStock), no_sell_stock: true },
-        });
+        const buildLpCandidateInput = (candFacilities, extraCoinCost) => {
+            const swFacs = cleanBase.always_running
+                ? switchingWorkshops({ ...baseStageInput, facilities: candFacilities })
+                : [];
+            return {
+                ...baseStageInput,
+                compact_dispatch: true,
+                always_running_recipes: baseStageInput.always_running ? [] : undefined,
+                ...(swFacs.length ? {
+                    recipe_switching_relaxation: true,
+                    recipe_switching_facilities: swFacs,
+                    recipe_switching_normal_only: false,
+                } : {}),
+                facilities: candFacilities,
+                level_up: { cost: [['coins', rvCost.coins + extraCoinCost], ...rvCost.items], stock: stockToPairs(currentStock), no_sell_stock: true },
+            };
+        };
         const lpCandidateDays = (candFacilities, extraCoinCost) =>
             evalLevelUpLpDays(pkg, highs, buildLpCandidateInput(candFacilities, extraCoinCost));
 
@@ -6169,7 +6189,9 @@ export async function planMultiStage({
             }
         }
         const skipCand1 = Number.isFinite(lp1) && Number.isFinite(lp2) && lp2 < lp1 - 1e-2;
-        const skipCand2 = sameFacs || (Number.isFinite(lp1) && Number.isFinite(lp2) && lp1 <= lp2 + 1e-3);
+        // Don't skip Candidate 2 on a tie (lp1 ≈ lp2): upgrading facilities at RV k can earn
+        // significantly more coins during a long material-bottlenecked stage (e.g. RV 24 → 25).
+        const skipCand2 = sameFacs || (Number.isFinite(lp1) && Number.isFinite(lp2) && lp1 < lp2 - 1e-3);
 
         let swLpSpec = null;
         const makeSwOnPrefixReady = (candFacilities, extraCoinCost) => {
@@ -6252,10 +6274,15 @@ export async function planMultiStage({
             cand1 = runFastCandidate(ownedFacilities, modStep.moduleCoins) || await runCandidate(ownedFacilities, modStep.moduleCoins, makeSwOnPrefixReady(ownedFacilities, modStep.moduleCoins));
         }
 
+        const cand1Net = (cand1?.plan?.rate_per_second || 0) * 86400 * (cand1?.days || 0);
+        const cand2Net = (cand2?.plan?.rate_per_second || 0) * 86400 * (cand2?.days || 0) - cand2Cost.facilityCoins;
         const useCand2 = cand2?.plan?.success && (
             !cand1?.plan?.success ||
             cand2.days < cand1.days - 1e-4 ||
-            (Math.abs(cand2.days - cand1.days) <= 1e-4 && cand2Cost.facilityCoins < 1e-3)
+            (Math.abs(cand2.days - cand1.days) <= 1e-4 && (
+                cand2Cost.facilityCoins < 1e-3 ||
+                cand2Net > cand1Net + 1
+            ))
         );
         const chosen = useCand2 ? cand2 : cand1;
         if (!chosen?.plan?.success) {
@@ -6628,6 +6655,8 @@ export async function planMultiStage({
                 pkg, highs, baseStageInput, ownedFacilities, stageCostList, currentStock, chosen.plan, stageDays,
                 computeFutureStockTargets(k, toRv, currentStock, includeProcessing, itemsByName, finalPlan, ownedFacilities)
             );
+        const finalPlanDays = (finalStagePlan?.level_up_preview?.seconds || finalStagePlan?.level_up?.seconds || 0) / 86400;
+        if (finalPlanDays > stageDays) stageDays = finalPlanDays;
 
         totalUpgradeCoins += stageUpCoins;
         totalRvCoins += rvCost.coins;
@@ -6721,6 +6750,7 @@ export async function planMultiStage({
         'wood_block', 'mineral_sand', 'rough_lumber', 'coarse_sifted_ore',
         'standard_planks', 'sintered_ore_brick', 'laminated_beams', 'refined_ore',
         'densified_timber_component', 'microcrystalline_ore_plate',
+        'faux_wood_frame', 'ceramoclast_component',
     ]);
 
     let jointSolved = false;

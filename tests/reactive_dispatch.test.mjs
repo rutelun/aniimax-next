@@ -40,20 +40,24 @@ test('a fully occupied specialist retains its own work instead of becoming ineli
     assert.deepEqual(p['Chimney Kiln|ore|Production'].map(e=>[e.member,e.share]),[[0,1]]);
 });
 
-test('a processor uses the expected batch time of the workers available when the next batch can start',()=>{
+test('a dedicated processor operator locks to its station while an unlocked multi-task operator shares pickup',()=>{
     const recipe={name:'flour',facility:'Carousel Mill',ingredients:['wheat'],aniimo:['Wind',3]};
     const members=[{count:1,abilities:{Wind:3}},{count:3,abilities:{Wind:4}},
         {count:1,abilities:{Wind:4}},{count:1,abilities:{Wind:3}}];
     const routes=[{member:0,facility:recipe.facility,item:recipe.name,job_rate:.006,jobs:[['',.486]]}];
     const context={layout:{pieces:[{members:[{x:0,y:0,w:2,h:2,facility:recipe.facility,crop:recipe.name,weight:1}]}],storages:[]},
         recipes:[recipe],members,routes,busy:[.486,.5,1,0],permanent:[0,0,1,0]};
-    const key='Carousel Mill|flour|Production', entries=buildReactiveDispatch(context)[key];
-    // One deployed Wind 4 spends half its time elsewhere. Its other copies, a
-    // permanent operator, and an undeployed worker cannot claim this wheat.
-    assert.deepEqual(entries.map(e=>[e.member,e.share]),[[0,2/3],[1,1/3]]);
-    assert.equal(entries.reduce((total,e)=>total+e.share*[81,27][e.member],0),63);
-    context.busy[1]=1;
+    const key='Carousel Mill|flour|Production';
+    // Dedicated Wind 3 operator (no other work) locks to Carousel Mill: 100% share.
     assert.deepEqual(buildReactiveDispatch(context)[key].map(e=>[e.member,e.share]),[[0,1]]);
+    // When Wind 3 also does other work (unlocked, busy > route work), free deployed Wind 4 shares pickup.
+    const unlocked={...context,busy:[.686,.5,1,0]};
+    const entries=buildReactiveDispatch(unlocked)[key];
+    assert.equal(entries.length, 2);
+    assert.ok(Math.abs(entries[0].share - 0.8/1.3) < 1e-12 && entries[0].member === 0);
+    assert.ok(Math.abs(entries[1].share - 0.5/1.3) < 1e-12 && entries[1].member === 1);
+    unlocked.busy[1]=1;
+    assert.deepEqual(buildReactiveDispatch(unlocked)[key].map(e=>[e.member,e.share]),[[0,1]]);
 });
 
 test('only the fraction blocked by other work can be captured, conserving task demand',()=>{

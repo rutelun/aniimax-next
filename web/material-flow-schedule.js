@@ -3,8 +3,8 @@
 // processing as long as their input is available.
 const EPS=1e-8;
 export const materialChains={
-    'Woodworking Bench':['rough_lumber','standard_planks','laminated_beams','densified_timber_component'],
-    'Chimney Kiln':['coarse_sifted_ore','sintered_ore_brick','refined_ore','microcrystalline_ore_plate'],
+    'Woodworking Bench':['rough_lumber','standard_planks','laminated_beams','densified_timber_component','faux_wood_frame'],
+    'Chimney Kiln':['coarse_sifted_ore','sintered_ore_brick','refined_ore','microcrystalline_ore_plate','ceramoclast_component'],
 };
 // Each material chain unlocks its second recipe at workshop level two.
 export function switchingWorkshops(input) {
@@ -28,8 +28,9 @@ export function independentMaterialChains(input, allowMixed = false) {
         group[index]=job;
     }
     for(const [facility,jobs] of groups) {
+        if(jobs.length<4)return null;
         let previous=facility==='Woodworking Bench'?'wood_block':'mineral_sand';
-        for(let i=0;i<4;i++) {
+        for(let i=0;i<jobs.length;i++) {
             const j=jobs[i];
             if(!j||Object.keys(j.inputs).length!==1||!(j.inputs[previous]>0)
                 ||Object.keys(j.outputs).length!==1||j.outputs[j.recipe]!==1)return null;
@@ -69,7 +70,7 @@ function assignSites(input,facility,jobs,switchTier,extra) {
     const accepts=(b,j)=>(b.electric_level??null)===(j.electric_level??null)&&b.recipes.includes(j.recipe)&&(!b.jobs||b.jobs.includes(j.id));
     // Reserve the most restrictive (high-tier) jobs first.
     const assigned=[];
-    for(const tier of [3,2,1,0]) {
+    for(let tier=jobs.length-1;tier>=0;tier--) {
         const at=sites.findIndex(b=>accepts(b,jobs[tier])&&(tier!==switchTier||accepts(b,extra)));
         if(at<0)return null;
         assigned[tier]=sites.splice(at,1)[0];

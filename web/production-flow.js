@@ -351,7 +351,8 @@ function icon(item, name) {
     } else {
         element.setAttribute('aria-hidden', 'true');
     }
-    const index = sprites.indexOf(item);
+    let index = sprites.indexOf(item);
+    if (index < 0 && typeof item === 'string') index = sprites.indexOf(item.replace(/^quick_/, ''));
     if (index >= 0) element.style.backgroundPosition = `${-(index % 16) * 32}px ${-Math.floor(index / 16) * 32}px`;
     else element.style.backgroundImage = 'none';
     return element;

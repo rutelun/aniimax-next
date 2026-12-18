@@ -217,7 +217,7 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
                 Some((*recipe, "Hauling", member)),
             VarKind::WorkRoute {recipe,member,crop:Some((ability,_)),..} =>
                 Some((*recipe, ability.as_str(), member)),
-            VarKind::CropStaff {ability,level,member} if !counts.uses_work_routes() => {
+            VarKind::CropStaff {ability,level,member,..} if !counts.uses_work_routes() => {
                 if let Some(&factor) = workers.get(member) {
                     crop_workers.entry((ability.clone(),*level)).or_default().push(factor);
                 }

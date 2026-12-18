@@ -7,8 +7,9 @@ function memberKey(member, idx, relevantTraits, movementByMember, dispatchByMemb
         .sort(([a], [b]) => a.localeCompare(b));
     const traits = [...new Set((member.personalities || []).filter(t => relevantTraits.has(t)))].sort();
     const family = member.family ?? null;
+    const locked = [...new Set(member.locked_facilities || [])].sort();
     const movement = movementByMember[idx] ?? movementByMember[String(idx)] ?? null;
-    return JSON.stringify([abilities, traits, family, movement, dispatchByMember[idx]]);
+    return JSON.stringify([abilities, traits, family, locked, movement, dispatchByMember[idx]]);
 }
 
 function remapSeed(seed, oldToNew, origLen, shift) {

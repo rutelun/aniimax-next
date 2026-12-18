@@ -271,6 +271,7 @@ function ordinaryStates(plan, input, modes, definitions, maximum, protectedWorke
 // until it has made the balance of the day's raw batches, then changes recipe.
 // Once a stock buffer empties, downstream processors follow the feed rate.
 function chainMenu(plan, facility, items, modes, background) {
+    if (items.length !== 4) return [];
     const old = items.map(item => plan.schedule_sources.find(s => s.item === item && s.turns));
     if (old.some(s => !s)) return [];
     const sites = plan.recipe_schedule.sites.filter(s => s.facility === facility);
@@ -458,8 +459,9 @@ export function* powerTeamCandidates(plan, input, problem, recipes) {
     if (plan.recipe_schedule?.materialFlow && new Set(sources.map(s => s.item)).size === sources.length) {
         const background = scheduleInputForPlan(input, plan);
         for (const facility of new Set(sources.filter(s => s.turns).map(s => s.facility))) {
-            const items = materialChains[facility];
-            if (!items) return;
+            const chain = materialChains[facility];
+            if (!chain) return;
+            const items = chain.filter(item => sources.some(s => s.item === item && s.turns));
             menus.push(chainMenu(plan, facility, items, modes, background));
         }
     }

@@ -290,7 +290,7 @@ fn test_item_values_are_in_range() {
         }
         if let Some((module, level)) = &item.module_requirement {
             assert!(MODULES.contains(&module.as_str()), "{name} needs unknown module {module:?}");
-            assert!((1..=10).contains(level), "{name} needs {module} level {level}");
+            assert!((1..=13).contains(level), "{name} needs {module} level {level}");
         }
         match (&item.raw_materials, &item.required_amount) {
             (Some(mats), Some(amounts)) => {
@@ -430,11 +430,7 @@ fn test_recipe_worker_abilities_match_the_catalog() {
         let cols: Vec<&str> = line.split(',').map(str::trim).collect();
         let [name, facility, ability, ..] = cols[..] else { continue };
         let Some((_, wanted)) = ability_of.iter().find(|(f, _)| f == facility) else { continue };
-        let required = match (facility, name) {
-            ("Crafting Table", "premium_rose_freshener") => "Perfumery",
-            _ => wanted.as_str(),
-        };
-        assert_eq!(ability, required, "{name} at the {facility}");
+        assert_eq!(ability, wanted.as_str(), "{name} at the {facility}");
         checked += 1;
     }
     assert!(checked > 100, "only checked {checked} recipes");
@@ -443,11 +439,42 @@ fn test_recipe_worker_abilities_match_the_catalog() {
 #[test]
 fn test_facility_upgrades_csv_loads_and_matches_spot_checks() {
     let rows = aniimax::data::load_facility_upgrades();
-    assert_eq!(rows.len(), 180);
+    assert_eq!(rows.len(), 204);
     let stove_lv4 = rows.iter().find(|r| r.kind == "facility" && r.name == "Blazing Stove" && r.level == 4).unwrap();
     assert_eq!(stove_lv4.rv_unlock, 16);
     assert_eq!(stove_lv4.upgrade_coins, Some(240_000.0));
-    let mod_row = rows.iter().find(|r| r.kind == "module" && r.name == "Crafting Module" && r.level == 8).unwrap();
-    assert_eq!(mod_row.rv_unlock, 22);
-    assert_eq!(mod_row.upgrade_coins, Some(48_000.0));
+    let mod_row = rows.iter().find(|r| r.kind == "module" && r.name == "Crafting Module" && r.level == 9).unwrap();
+    assert_eq!(mod_row.rv_unlock, 25);
+    assert_eq!(mod_row.upgrade_coins, Some(56_000.0));
+    let gen_lv6 = rows.iter().find(|r| r.kind == "facility" && r.name == "Crackle Generator" && r.level == 6).unwrap();
+    assert_eq!(gen_lv6.rv_unlock, 23);
+    assert_eq!(gen_lv6.upgrade_coins, Some(1_250_000.0));
+}
+
+#[test]
+fn test_season2_rv23_25_and_agave_balance_spot_checks() {
+    let data = Path::new("data");
+    let items = load_all_data(data).expect("Failed to load recipes");
+    let reqs = aniimax::data::load_aniimo_requirements(data).expect("requirements");
+    let get = |name: &str| items.iter().find(|i| i.name == name).unwrap_or_else(|| panic!("missing {name}"));
+
+    let agave_syrup = get("agave_syrup");
+    assert_eq!(agave_syrup.sell_value, 4200.0);
+    assert_eq!(agave_syrup.raw_materials.as_deref(), Some(&["agave".to_string(), "natural_mineral_spring_water".to_string()][..]));
+    assert_eq!(agave_syrup.required_amount.as_deref(), Some(&[6, 6][..]));
+    assert_eq!(get("agave_drink").sell_value, 7760.0);
+    assert_eq!(get("candied_orange_flower").sell_value, 8070.0);
+    assert_eq!(get("orange_flower_syrup").sell_value, 8510.0);
+    assert_eq!(get("sugar_core_sweet_cone").sell_value, 9450.0);
+    assert_eq!(get("sorghum").environment.as_deref(), Some("Adequate"));
+    assert_eq!(get("quick_pearl").environment.as_deref(), Some("Warm"));
+
+    assert_eq!((get("faux_wood_frame").facility_level, get("ceramoclast_component").facility_level), (5, 5));
+    assert_eq!((get("mocha_cone").facility_level, get("mocha_cone").sell_value), (7, 27730.0));
+    assert_eq!(reqs.family("honey"), Some("1061"));
+    assert_eq!(reqs.family("shimmering_conch_shards"), Some("1064"));
+
+    let gen6 = aniimax::power::GeneratorLimits::for_rv(23, 3).expect("RV 23 generator");
+    assert_eq!(gen6.max_output(), 1800);
+    assert_eq!(gen6.count, 3);
 }

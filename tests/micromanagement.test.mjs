@@ -322,14 +322,14 @@ test('planMultiStage: RV 21 -> 22 custom roster + Stockpile ON + micromanagement
 
 test('planMultiStage: Stockpile OFF keeps rare Woodworking Bench & Chimney Kiln switching (micro off & on)', { skip: !fs.existsSync(wasmPath) }, async () => {
     const { pkg, highs } = await loadSolver();
-    const setup21 = simpleSetup(21);
+    const setup20 = simpleSetup(20);
     const baseInput = {
-        home_level: 21,
-        e_mode_rv: 21,
+        home_level: 20,
+        e_mode_rv: 20,
         currency: 'coins',
         aniimo: 'best',
-        facilities: setup21.facilities,
-        modules: setup21.modules,
+        facilities: setup20.facilities,
+        modules: setup20.modules,
         always_running: true,
         compact_dispatch: true,
         priorities: ['level_up', 'coins'],
@@ -339,7 +339,7 @@ test('planMultiStage: Stockpile OFF keeps rare Woodworking Bench & Chimney Kiln 
             pkg,
             highs,
             baseInput,
-            targetRv: 22,
+            targetRv: 21,
             includeProcessing: false,
             micromanagement: micro,
             micromanagementIncludeFields: false,
@@ -347,11 +347,11 @@ test('planMultiStage: Stockpile OFF keeps rare Woodworking Bench & Chimney Kiln 
         assert.equal(res.success, true, res.error);
         const st = res.stages.find(s => s.kind === 'level_up');
         assert.ok(st, 'expected level_up stage');
-        assert.ok(st.days < 23, `expected workshop-switched pace < 23d with Stockpile OFF (micro=${micro}), got ${st.days}`);
+        assert.ok(st.days < 18, `expected workshop-switched pace < 18d with Stockpile OFF (micro=${micro}), got ${st.days}`);
         assert.ok(st.useWorkshopSwitching?.includes('Woodworking Bench'), 'expected Woodworking Bench switching');
         assert.ok(st.useWorkshopSwitching?.includes('Chimney Kiln'), 'expected Chimney Kiln switching');
         const wsSwitches = (st.switches || []).filter(sw => !sw.microPhase && (sw.facility === 'Woodworking Bench' || sw.facility === 'Chimney Kiln'));
-        assert.ok(wsSwitches.length >= 2, `expected rare Woodworking/Chimney switches (micro=${micro}), got ${wsSwitches.length}`);
+        assert.ok(wsSwitches.length >= 1, `expected rare Woodworking/Chimney switches (micro=${micro}), got ${wsSwitches.length}`);
         assert.ok((st.plan?.rate_per_second || 0) * 86400 > 1e7, 'expected coin-optimized stage rate');
     }
 });

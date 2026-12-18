@@ -16,3 +16,6 @@ quick_maple_syrup, 21, coins, 35, 2400, 30, 75, , 5, ecological_module:6, Freeze
 cocoa, 122, coins, 310, 2400, 6, 122, , 6, , Scorching
 orange_flower, 122, coins, 230, 2400, 8, 122, , 6, , Adequate
 quick_coconut, 75, coins, 220, 2400, 8, 122, , 6, ecological_module:8, Scorching
+starfruit, 197, coins, 493, 2400, 6, 197, , 7, , Adequate
+coffee_cherries, 197, coins, 296, 2400, 10, 197, , 7, ,
+quick_cocoa, 122, coins, 310, 2400, 9, 197, , 7, ecological_module:10, Scorching

@@ -126,13 +126,17 @@ test('a fire worker avoids other open jobs even when their assigned worker is mo
     assert.ok(!fire.abilities.Artisanship && !fire.abilities.Dark && !fire.abilities.Hauling);
 });
 
-test('generator workers avoid manual jobs at the recipe unlock level and ignore occupied posts', () => {
+test('generator workers lock to Crackle Generator so other manual jobs do not distract them', () => {
     const generator = {ability:'Lightning',level:4,facility:'Crackle Generator',label:'Power',fixed:true,busy:1};
     const light = {ability:'Light',level:4,minimumLevel:1,label:'Light job',busy:1};
     const dark = {ability:'Dark',level:4,minimumLevel:1,label:'Dark job',busy:1};
     const chosen = jobs => recommendBestTeam([generator,...jobs]).shifts.find(s => s.tasks.has('Power'));
-    assert.equal(chosen([dark,{...light,fixed:true}]).abilities.Dark, undefined);
-    assert.equal(chosen([light,{...dark,fixed:true}]).abilities.Light, undefined);
+    const withDark = chosen([dark,{...light,fixed:true}]);
+    assert.equal(withDark.distractions, 0);
+    assert.equal(withDark.lockedFacility, 'Crackle Generator');
+    const withLight = chosen([light,{...dark,fixed:true}]);
+    assert.equal(withLight.distractions, 0);
+    assert.equal(withLight.lockedFacility, 'Crackle Generator');
 });
 
 test('a continuously fed bench keeps one operator when compatible workers also have other jobs', () => {
@@ -205,8 +209,8 @@ test('mapped Best shifts explicitly show shared Hauling on Hauling-capable crop 
         { ability: 'Hauling', level: 1, point: [40, 0], returnFrom: [44, 0], rate: 0.1 },
     ];
     const { shifts } = recommendBestTeam([
-        { ability: 'Earth', level: 4, label: 'Reclaiming · Agave', growing: true, busy: .35, point: [0, 0], visitsPerShare: .05 },
-    ], .65, dispatch, { haulingLevel: 4 });
+        { ability: 'Earth', level: 3, label: 'Reclaiming · Agave', growing: true, busy: .35, point: [0, 0], visitsPerShare: .05 },
+    ], .65, dispatch, { haulingLevel: 4, preferMinimum: true });
     const grower = shifts.find(s => s.tasks.has('Reclaiming · Agave'));
     const courier = shifts.find(s => !s.tasks.has('Reclaiming · Agave'));
     assert.ok(grower && courier, 'expected dedicated courier alongside Hauling-capable grower');

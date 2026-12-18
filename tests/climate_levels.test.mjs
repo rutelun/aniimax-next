@@ -250,8 +250,10 @@ test('searchWorkshopCapacity consolidates 28 Agave + 4 Coconut into one Heat Fur
     const rv = 21;
     const levels = {Fire:4,Water:4,Earth:4,Lightning:4,Wind:4,Dark:4,Artisanship:4,Leisure:4,Perfumery:3};
     const next = LEVEL_UP_COSTS[rv + 1];
+    const setup21 = simpleSetup(rv);
+    setup21.facilities.Woodland = [{count: 17, level: 6}];
     const rv21Input = {
-        ...simpleSetup(rv),
+        ...setup21,
         e_mode_rv: rv,
         currency: 'coins',
         always_running: true,

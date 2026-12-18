@@ -3,4 +3,7 @@ sea_salt, coins, 16, 1800, 10, , 1, ,
 quick_sea_salt, coins, 16, 2250, 23, , 2, resource_detector:2,
 pearl, coins, 450, 2700, 2, , 3, , Warm
 sweet_cone, coins, 1266, 2700, 2, , 5, , Freeze
-quick_pearl, coins, 450, 2700, 4, , 4, resource_detector:9,
+quick_pearl, coins, 450, 2700, 4, , 4, resource_detector:9, Warm
+quick_sweet_cone, coins, 1266, 2700, 3, , 6, resource_detector:11, Freeze
+shimmering_conch_shards, coins, 1504, 2700, 2, , 7, ,
+quick_shimmering_conch_shards, coins, 1504, 2700, 3, , 8, resource_detector:13,

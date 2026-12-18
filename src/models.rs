@@ -283,12 +283,30 @@ pub struct RosterAniimo {
     pub abilities: std::collections::BTreeMap<String, u32>,
     pub personalities: Vec<String>,
     pub family: Option<String>,
+    /// Optional facility/role lock list (empty = unrestricted). Entries may be facility names
+    /// (e.g. "Blazing Stove", "Heat Furnace", "Crackle Generator", "Farmland", "Woodland")
+    /// or the special roles "Hauling" and "Watering".
+    pub locked_facilities: Vec<String>,
 }
 
 impl RosterAniimo {
     /// This Aniimo's level at `ability`, or 0 if it hasn't got it.
     pub fn level(&self, ability: &str) -> u32 {
         self.abilities.get(ability).copied().unwrap_or(0)
+    }
+
+    /// True when this Aniimo is allowed to work `target` (a facility name, "Hauling", or "Watering").
+    pub fn allows(&self, target: &str) -> bool {
+        self.locked_facilities.is_empty()
+            || self.locked_facilities.iter().any(|allowed| allowed == target)
+    }
+
+    /// True when this Aniimo may perform a grower step on `facility` (`Farmland` / `Woodland`).
+    pub fn allows_crop_step(&self, facility: &str, is_watering: bool) -> bool {
+        if self.locked_facilities.is_empty() {
+            return true;
+        }
+        self.allows(facility) || (is_watering && self.allows("Watering"))
     }
 }
 
@@ -324,6 +342,7 @@ impl Crew {
                 abilities: [(ability.to_string(), ASSUMED_LEVEL)].into(),
                 personalities: Vec::new(),
                 family: None,
+                locked_facilities: Vec::new(),
             }));
         }
     }
@@ -334,7 +353,7 @@ impl Crew {
             if capacity == 0 { continue; }
             self.assumed_from.get_or_insert(self.members.len());
             self.members.push(RosterAniimo { count: capacity, abilities: [("Leisure".into(), 3)].into(),
-                personalities: Vec::new(), family: Some(family.into()) });
+                personalities: Vec::new(), family: Some(family.into()), locked_facilities: Vec::new() });
         }
     }
 
@@ -342,10 +361,29 @@ impl Crew {
         self.members.get(member).is_some_and(|m| m.count > 0 && m.level(ability) >= level)
     }
 
+    pub fn can_work_at(&self, member: usize, target: &str, ability: &str, level: u32) -> bool {
+        self.members.get(member).is_some_and(|m| m.count > 0 && m.level(ability) >= level && m.allows(target))
+    }
+
+    pub fn can_work_crop_step(&self, member: usize, facility: &str, is_watering: bool, ability: &str, level: u32) -> bool {
+        self.members
+            .get(member)
+            .is_some_and(|m| m.count > 0 && m.level(ability) >= level && m.allows_crop_step(facility, is_watering))
+    }
+
+    pub fn can_work_any_crop(&self, member: usize, ability: &str, level: u32) -> bool {
+        let is_watering = ability == "Water";
+        self.can_work_crop_step(member, "Farmland", is_watering, ability, level)
+            || self.can_work_crop_step(member, "Woodland", is_watering, ability, level)
+    }
+
     /// The Aniimo `member` works `item` as: its level at the recipe's ability, and whether it has
     /// the facility's personality.
     pub fn worker(&self, member: usize, item: &ProductionItem, requirements: &AniimoRequirements) -> Option<Worker> {
         let aniimo = self.members.get(member)?;
+        if !aniimo.allows(&item.facility) {
+            return None;
+        }
         if requirements.family(&item.name).is_some_and(|family| aniimo.family.as_deref() != Some(family)) {
             return None;
         }
@@ -369,8 +407,9 @@ pub fn crew_variants(
     requirements: &AniimoRequirements,
     grower_steps: &GrowerSteps,
 ) -> Vec<ProductionItem> {
-    let can = |ability: &str, level: u32| (0..crew.members.len()).any(|member| crew.can_work(member, ability, level));
-    let waters = can("Water", 1);
+    let can_crop = |facility: &str, is_watering: bool, ability: &str, level: u32| {
+        (0..crew.members.len()).any(|member| crew.can_work_crop_step(member, facility, is_watering, ability, level))
+    };
     // Each crop's own watered grow time, which watering is measured against.
     let watered: std::collections::HashMap<String, f64> = items
         .iter()
@@ -391,7 +430,7 @@ pub fn crew_variants(
                     minimum_worker_level(ability, required)
                 };
                 for member in 0..crew.members.len() {
-                    if !crew.can_work(member, ability, min_level) {
+                    if !crew.can_work_at(member, &item.facility, ability, min_level) {
                         continue;
                     }
                     let mut variant = ProductionItem {
@@ -414,10 +453,14 @@ pub fn crew_variants(
             }
             (None, _) if item.production_time > 0.0 && item.raw_materials.is_none() => {
                 let jobs = grower_steps.get(base_item_name(&item.name));
-                if !jobs.iter().filter(|job| job.step != "Watering").all(|job| can(&job.ability, job.min_level)) {
+                if !jobs
+                    .iter()
+                    .filter(|job| job.step != "Watering")
+                    .all(|job| can_crop(&item.facility, false, &job.ability, job.min_level))
+                {
                     continue;
                 }
-                if !waters {
+                if !can_crop(&item.facility, true, "Water", 1) {
                     let own = watered.get(base_item_name(&item.name)).copied().unwrap_or(item.production_time);
                     item.production_time += 2.0 * WATERING_SAVES * own / (1.0 - 2.0 * WATERING_SAVES);
                 }
@@ -1728,10 +1771,12 @@ impl FacilityCounts {
             if recipes.is_empty() || (ability != "Hauling" && crew.residents.contains(facility)) { continue; }
             let eligible = |member| match ability {
                 "Production" => recipes.iter().any(|r| r.crew == Some(member)),
-                "Hauling" => crew.can_work(member, "Hauling", 1),
+                "Hauling" => crew.can_work_at(member, "Hauling", "Hauling", 1),
                 _ => self.grower_steps().is_some_and(|steps| {
                     let jobs: Vec<_> = steps.get(item).iter().filter(|j| j.ability == ability).collect();
-                    !jobs.is_empty() && jobs.iter().all(|j| crew.can_work(member, ability, j.min_level))
+                    !jobs.is_empty() && jobs.iter().all(|j| {
+                        crew.can_work_crop_step(member, facility, j.step == "Watering", ability, j.min_level)
+                    })
                 }),
             };
             let mut merged = std::collections::BTreeMap::<usize, (f64, f64)>::new();

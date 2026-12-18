@@ -33,7 +33,7 @@ test('only spare manual workstation capacity can distract a grower, with deliver
  assert.equal(distractionCount({abilities:{Water:2}},team.manualWorkshops),2);
 });
 
-test('an assigned fully occupied well keeps its output when a Water 2 grower is free',()=>{
+test('dedicated Well operators lock to Well so a free Water 2 grower does not steal Well #3',()=>{
  const split=splitProductionSites(step,routes);
  const layout={storages:[],pieces:split.map((r,i)=>({members:[{...r,x:i*10,y:0,w:2,h:2,facility:'Well',crop:'water',batchWeight:r.rate*3600}]}))};
  const key='Well|water|Production';
@@ -42,7 +42,8 @@ test('an assigned fully occupied well keeps its output when a Water 2 grower is 
      previous:{[key]:[{member:3,share:1}]}});
  const share=i=>p[key].find(e=>e.member===i)?.share||0;
  for (const owner of [0,1]) assert.ok(Math.abs(share(owner)-1/2.9)<1e-8);
- assert.ok(Math.abs(share(3)-.9/2.9)<1e-8);
+ assert.ok(Math.abs(share(2)-.9/2.9)<1e-8);
+ assert.equal(share(3),0);
 });
 
 test('a bench stays occupied through a full recipe phase and opens during a partially staffed phase',()=>{

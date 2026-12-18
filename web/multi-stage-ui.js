@@ -1,4 +1,5 @@
 import { translate } from './i18n.js?v=ux-refresh-7';
+import { MAX_HOME_LEVEL } from './facility-config.js';
 import { rosterCatalogId, aniimoPortrait } from './roster-picker.js';
 import { materialChains } from './material-flow-schedule.js';
 
@@ -339,10 +340,16 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 workerList.forEach((w) => {
                     const pill = document.createElement('span');
                     pill.className = 'tt-worker-pill';
-                    pill.appendChild(makeHexWorkerBadge({ portrait: w.portrait, label: w.name, trait: w.trait || '', loadPct }));
+                    pill.appendChild(makeHexWorkerBadge({ portrait: w.portrait, label: w.name, trait: w.trait || '', loadPct, locked: !!w.locked }));
                     const nm = document.createElement('span');
                     nm.textContent = w.name;
                     pill.appendChild(nm);
+                    if (w.locked) {
+                        const lk = document.createElement('span');
+                        lk.className = 'wtd5-pop-lock';
+                        lk.textContent = `🔒 ${translate('Lock')}`;
+                        pill.appendChild(lk);
+                    }
                     wRow.appendChild(pill);
                 });
             }
@@ -624,9 +631,9 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
     document.getElementById('ms-bp-close')?.addEventListener('click', () => { if (modalTooltip) modalTooltip.hidden = true; bpDialog?.close(); });
 
     Promise.all([
-        fetch('./product-icons.json').then(r => r.json()).catch(() => []),
-        fetch('./facility-icons.json').then(r => r.json()).catch(() => ({})),
-        fetch('./aniimo-portraits.json').then(r => r.json()).catch(() => ({})),
+        fetch('./product-icons.json?v=s2-288').then(r => r.json()).catch(() => []),
+        fetch('./facility-icons.json?v=s2-288').then(r => r.json()).catch(() => ({})),
+        fetch('./aniimo-portraits.json?v=s2-288').then(r => r.json()).catch(() => ({})),
     ]).then(([sp, fac, pets]) => {
         sprites = sp;
         facIcons = fac;
@@ -646,7 +653,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
 
     const getTargets = (cur) => {
         const seen = new Set();
-        return [1, 2, 3].map(s => clamp(cur + s, cur + 1, 22)).filter(v => {
+        return [1, 2, 3].map(s => clamp(cur + s, cur + 1, MAX_HOME_LEVEL)).filter(v => {
             if (seen.has(v)) return false;
             seen.add(v);
             return true;
@@ -706,21 +713,21 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
 
         if (!tabsEl) return;
 
-        const isMax = curRv >= 22;
+        const isMax = curRv >= MAX_HOME_LEVEL;
         const rowEl = tabsEl.closest('.ux-row');
         if (rowEl) rowEl.classList.toggle('locked', isMax);
 
         if (isMax) {
             tabsEl.classList.add('locked');
             tabsEl.setAttribute('aria-disabled', 'true');
-            tabsEl.innerHTML = `<button type="button" disabled aria-pressed="true">🔒 ${esc(translate('Max RV 22'))}</button>`;
+            tabsEl.innerHTML = `<button type="button" disabled aria-pressed="true">🔒 ${esc(translate('Max RV {rv}').replace('{rv}', String(MAX_HOME_LEVEL)))}</button>`;
             if (toggleEl) {
                 toggleEl.checked = false;
                 toggleEl.disabled = true;
                 toggleEl.closest('.ux-switch-row')?.classList.add('disabled');
             }
             if (titleEl) titleEl.textContent = translate('Stockpile for new recipes');
-            if (subEl) subEl.textContent = translate('Maximum level RV 22');
+            if (subEl) subEl.textContent = translate('Maximum level RV {rv}').replace('{rv}', String(MAX_HOME_LEVEL));
             return;
         }
 
@@ -803,7 +810,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         return petIcons[k] || null;
     };
 
-    const makeHexWorkerBadge = ({ portrait = null, label = '', trait = '', electric = false, loadPct = 100 } = {}) => {
+    const makeHexWorkerBadge = ({ portrait = null, label = '', trait = '', electric = false, loadPct = 100, locked = false } = {}) => {
         const pct = Math.max(0, Math.min(100, loadPct ?? 100));
         const wrap = document.createElement('span');
         wrap.className = 'v4-hex-badge';
@@ -849,6 +856,13 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             badge.setAttribute('aria-hidden', 'true');
             badge.textContent = trait;
             wrap.appendChild(badge);
+        }
+        if (!electric && locked) {
+            const lk = document.createElement('span');
+            lk.className = 'v4-hex-lock';
+            lk.setAttribute('aria-hidden', 'true');
+            lk.textContent = '🔒';
+            wrap.appendChild(lk);
         }
         return wrap;
     };
@@ -1666,15 +1680,22 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 const loadPct = c.meta.loadPct ?? 100;
                 const workerList = (c.meta.workers || []).map(w => typeof w === 'string' ? { name: w, portrait: null, trait: '' } : w);
 
-                const appendWorkerRow = (badgeOpts, nameText) => {
+                const appendWorkerRow = (badgeOpts, nameText, locked = false) => {
                     const row = document.createElement('div');
                     row.className = 'wtd5-pop-wrow';
                     const left = document.createElement('span');
                     left.className = 'wtd5-pop-wleft';
-                    left.appendChild(makeHexWorkerBadge({ ...badgeOpts, loadPct }));
+                    left.appendChild(makeHexWorkerBadge({ ...badgeOpts, loadPct, locked }));
                     const nm = document.createElement('span');
                     nm.textContent = nameText;
                     left.appendChild(nm);
+                    if (locked) {
+                        const lk = document.createElement('span');
+                        lk.className = 'wtd5-pop-lock';
+                        lk.title = translate('Lock this Aniimo to this facility in-game');
+                        lk.textContent = `🔒 ${translate('Lock')}`;
+                        left.appendChild(lk);
+                    }
                     const pct = document.createElement('span');
                     pct.className = `wtd5-pop-pct${loadPct < 100 ? ' partial' : ''}`;
                     pct.textContent = `${loadPct}%`;
@@ -1685,7 +1706,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 if (c.meta.electric) {
                     appendWorkerRow({ electric: true, label: translate('E-mode') }, translate('E-mode'));
                 } else {
-                    workerList.forEach(w => appendWorkerRow({ portrait: w.portrait, label: w.name, trait: w.trait || '' }, w.name));
+                    workerList.forEach(w => appendWorkerRow({ portrait: w.portrait, label: w.name, trait: w.trait || '' }, w.name, !!w.locked));
                 }
                 box.appendChild(wList);
             }
@@ -1965,7 +1986,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                     workersWrap.appendChild(b);
                 } else {
                     workerList.slice(0, 2).forEach(w => {
-                        const b = makeHexWorkerBadge({ portrait: w.portrait, label: '', trait: w.trait || '', loadPct });
+                        const b = makeHexWorkerBadge({ portrait: w.portrait, label: w.name || '', trait: w.trait || '', loadPct, locked: !!w.locked });
                         b.removeAttribute('title');
                         workersWrap.appendChild(b);
                     });
@@ -2516,7 +2537,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
         applyShareState: (shared, { persist = false } = {}) => {
             const src = (shared && typeof shared === 'object' && !Array.isArray(shared)) ? shared : {};
             state.targetRv = Number.isFinite(Number(src.targetRv)) && Number(src.targetRv) > 0
-                ? clamp(Math.round(Number(src.targetRv)), 1, 22)
+                ? clamp(Math.round(Number(src.targetRv)), 1, MAX_HOME_LEVEL)
                 : 0;
             state.includeProcessing = Boolean(src.includeProcessing);
             state.micromanagement = Boolean(src.micromanagement);
@@ -2558,7 +2579,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             try { localStorage.removeItem(STORAGE_KEY); } catch (_) { /* ignore */ }
         },
         isMultiStageActive: (input, curRv) => {
-            const hasLevelUp = !!input?.priorities?.includes('level_up') && curRv < 22;
+            const hasLevelUp = !!input?.priorities?.includes('level_up') && curRv < MAX_HOME_LEVEL;
             if (hasLevelUp) {
                 const { target } = normalizeTargetRv(curRv);
                 return target > curRv;
@@ -2576,7 +2597,7 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             if (state.sandHave > 0) combinedStock.mineral_sand = state.sandHave;
             if (state.woodHave > 0) combinedStock.wood_block = state.woodHave;
             const hasLevelUp = input ? !!input.priorities?.includes('level_up') : true;
-            const isHorizonOnly = curRv >= 22 || !hasLevelUp;
+            const isHorizonOnly = curRv >= MAX_HOME_LEVEL || !hasLevelUp;
             return {
                 targetRv: isHorizonOnly ? curRv : target,
                 includeProcessing: isHorizonOnly ? false : state.includeProcessing,

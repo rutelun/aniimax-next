@@ -12,7 +12,7 @@
             if (preferLight) document.documentElement.classList.add('light');
         } catch (_) { /* Storage unavailable */ }
     </script>
-    <link rel="stylesheet" href="style.css?v=multi-stage-95">
+    <link rel="stylesheet" href="style.css?v=s2-locks">
 </head>
 <body>
     <a class="skip-to-planner" href="#planner-heading">Skip to planner</a>
@@ -65,7 +65,7 @@
                                     <div class="rv-picker-wrap">
                                         <div class="rv-stepper">
                                             <button type="button" class="rv-step-btn" id="home-level-dec" aria-label="Decrease RV level">−</button>
-                                            <input type="number" id="home-level" class="rv-number" min="1" max="22" step="1" inputmode="numeric" value="22">
+                                            <input type="number" id="home-level" class="rv-number" min="1" max="25" step="1" inputmode="numeric" value="25">
                                             <button type="button" class="rv-step-btn" id="home-level-inc" aria-label="Increase RV level">+</button>
                                         </div>
                                         <div class="rv-picker-popover" id="home-level-popover" role="listbox" aria-label="Select RV level" hidden></div>
@@ -898,7 +898,7 @@
                         <p class="hint">Set the level for each upgrade module you have unlocked (0 = not unlocked).</p>
                         <div class="modules-grid">
                             <div class="module-card">
-                                <h5>Ecological Module <button type="button" class="info-icon" data-tip="Ecological Module" data-tip-detail="Lv.1: Quick Wheat&#10;Lv.2: Quick Bamboo&#10;Lv.3: Quick Potato&#10;Lv.4: Quick Lemon&#10;Lv.5: Quick Rice&#10;Lv.6: Quick Maple Syrup&#10;Lv.7: Quick Strawberry&#10;Lv.8: Quick Coconut&#10;Lv.9: Quick Agave" aria-label="Ecological Module unlocks">?</button></h5>
+                                <h5>Ecological Module <button type="button" class="info-icon" data-tip="Ecological Module" data-tip-detail="Lv.1: Quick Wheat&#10;Lv.2: Quick Bamboo&#10;Lv.3: Quick Potato&#10;Lv.4: Quick Lemon&#10;Lv.5: Quick Rice&#10;Lv.6: Quick Maple Syrup&#10;Lv.7: Quick Strawberry&#10;Lv.8: Quick Coconut&#10;Lv.9: Quick Agave&#10;Lv.10: Quick Cocoa" aria-label="Ecological Module unlocks">?</button></h5>
                                 <div class="input-field">
                                     <label for="ecological-module-level">Level</label>
                                     <input type="number" id="ecological-module-level" value="0" min="0" max="10">
@@ -912,14 +912,14 @@
                                 </div>
                             </div>
                             <div class="module-card">
-                                <h5>Resource Detector <button type="button" class="info-icon" data-tip="Resource Detector" data-tip-detail="Lv.1: Quick Well Water&#10;Lv.2: Quick Sea Salt&#10;Lv.3: Quick Aromathyst&#10;Lv.4: Quick Fresh Water&#10;Lv.5: Quick Wool&#10;Lv.6: Quick Deep Rock Spring Water&#10;Lv.7: Quick Natural Mineral Spring Water&#10;Lv.8: Quick Scales&#10;Lv.9: Quick Pearl&#10;Lv.10: Quick Snowmelt Cold Spring" aria-label="Resource Detector unlocks">?</button></h5>
+                                <h5>Resource Detector <button type="button" class="info-icon" data-tip="Resource Detector" data-tip-detail="Lv.1: Quick Well Water&#10;Lv.2: Quick Sea Salt&#10;Lv.3: Quick Aromathyst&#10;Lv.4: Quick Fresh Water&#10;Lv.5: Quick Wool&#10;Lv.6: Quick Deep Rock Spring Water&#10;Lv.7: Quick Natural Mineral Spring Water&#10;Lv.8: Quick Scales&#10;Lv.9: Quick Pearl&#10;Lv.10: Quick Snowmelt Cold Spring&#10;Lv.11: Quick Sweet Cone&#10;Lv.12: Quick Petals&#10;Lv.13: Quick Shimmering Conch Shards" aria-label="Resource Detector unlocks">?</button></h5>
                                 <div class="input-field">
                                     <label for="resource-detector-level">Level</label>
-                                    <input type="number" id="resource-detector-level" value="0" min="0" max="10">
+                                    <input type="number" id="resource-detector-level" value="0" min="0" max="13">
                                 </div>
                             </div>
                             <div class="module-card">
-                                <h5>Crafting Module <button type="button" class="info-icon" data-tip="Crafting Module" data-tip-detail="Lv.1: Premium River-Washed Stones&#10;Lv.2: Premium Rose Freshener&#10;Lv.3: Advanced Lemon Incense&#10;Lv.4: Advanced Wind Chime&#10;Lv.5: Premium Soap&#10;Lv.6: Advanced Gemstone Dust&#10;Lv.7: Premium Mixed Perfume&#10;Lv.8: Premium Quicksilver Springstone" aria-label="Crafting Module unlocks">?</button></h5>
+                                <h5>Crafting Module <button type="button" class="info-icon" data-tip="Crafting Module" data-tip-detail="Lv.1: Premium River-Washed Stones&#10;Lv.2: Premium Rose Freshener&#10;Lv.3: Advanced Lemon Incense&#10;Lv.4: Advanced Wind Chime&#10;Lv.5: Premium Soap&#10;Lv.6: Advanced Gemstone Dust&#10;Lv.7: Premium Mixed Perfume&#10;Lv.8: Premium Quicksilver Springstone&#10;Lv.9: Premium Shimmering Conch Shawl" aria-label="Crafting Module unlocks">?</button></h5>
                                 <div class="input-field">
                                     <label for="crafting-module-level">Level</label>
                                     <input type="number" id="crafting-module-level" value="0" min="0" max="10">
@@ -1000,6 +1000,6 @@
         <div class="dlg-body" id="climate-guide-body"></div>
     </dialog>
 
-    <script type="module" src="app.js?v=multi-stage-101"></script>
+    <script type="module" src="app.js?v=s2-locks"></script>
 </body>
 </html>

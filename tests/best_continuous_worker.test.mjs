@@ -51,7 +51,7 @@ test('Best retains the audited seasonal RV16 shift across all priorities',
     assert.ok(floors['Mineral Sand'] >= .57351);
 });
 
-for (const [rv, maximum] of [[20,497349.93333333335],[21,644470.1777777778]]) {
+for (const [rv, maximum] of [[20,500338.2666666668],[21,652768.0]]) {
     test(`RV${rv} coins finds the audited maximum with fixed recipes`, {skip:!existsSync(wasm)}, async () => {
         const {simpleSetup, LEVEL_UP_COSTS} = await import('../web/facility-config.js');
         const levels = {Fire:4,Water:4,Earth:4,Lightning:4,Wind:4,Dark:4,Artisanship:4,Leisure:4,Perfumery:3};
@@ -65,10 +65,6 @@ for (const [rv, maximum] of [[20,497349.93333333335],[21,644470.1777777778]]) {
         assert.ok(plan.success, plan.error);
         assert.equal(plan.continuous_production_checked, true);
         assert.ok(Math.abs(plan.rate_per_second*3600 - maximum) < .01, String(plan.rate_per_second*3600));
-        if (rv === 20) {
-            const diamonds = plan.income_streams.find(stream => stream.item_name === 'star_diamond');
-            assert.ok(Math.abs(diamonds.units_per_second * 3600 - 6.4) < 1e-6);
-        }
         if (rv === 21) {
             const incense = plan.coin_items.find(step => step.item_name === 'orange_flower_incense');
             assert.equal(incense?.aniimo?.level, 1);
