@@ -267,7 +267,39 @@ function findWorkshopSourcePace(pkg,highs,input,base,catalog){
             : {...sourceInput,compact_dispatch:true,relax_pair_coverage:relaxPairs,always_running_recipes:scope,restrict_to_checked_recipes:false};
         const payload=JSON.stringify(trialInput);
         if(useCoinScreen){
-            const screenPayload=scope==null ? payload : JSON.stringify({...trialInput,relax_min_reasons:true});
+            // Level 1 upper-bound screen (roster): pool non-resident crew units and
+            // project WorkPosts (~85% fewer integers). Lazily add active recipes to scope
+            // while remaining a 100% strict relaxation; if any round proves < threshold,
+            // no exact shift can beat coinScreenThreshold.
+            if(sourceInput.roster && !trialInput.relax_work_posts && round===0 && scope?.length===0){
+                let fastScope=[];
+                for(let fRound=0;fRound<4;fRound++){
+                    const fastScreenPayload=JSON.stringify({...trialInput,
+                        always_running_recipes:fastScope,
+                        relax_min_reasons:true,
+                        relax_work_posts:true,
+                        relax_crew_units:true,
+                        relax_pair_coverage:true,
+                    });
+                    const fastScreenProblem=productionObjective(JSON.parse(pkg.exact_priority_problem(fastScreenPayload,JSON.stringify(flipStage),'coins')));
+                    if(!fastScreenProblem.lp)break;
+                    const fastScreened=solveBoundedMax(highs,fastScreenProblem,coinScreenThreshold,{stopOnFeasible:true});
+                    if(fastScreened?.provedBelow)return null;
+                    if(!fastScreened?.values)break;
+                    const fMissing=unguardedRecipes(fastScreenProblem,fastScreened.values,fastScope);
+                    if(!fMissing.length)break;
+                    const fSuggested=suggestEconomicScope(fastScreenProblem,fastScreened.values,[...fastScope,...fMissing]);
+                    const nextFast=[...new Set([...fastScope,...fMissing,...fSuggested])];
+                    if(nextFast.length===fastScope.length)break;
+                    fastScope=nextFast;
+                }
+            }
+            // Level 2 upper-bound screen (roster): keep whole per-member units but project
+            // WorkPosts (strict relaxation, drops ~1,200 WorkPost integers & ~3,600 rows).
+            const screenInput=sourceInput.roster && !trialInput.relax_work_posts
+                ? {...trialInput,relax_work_posts:true,...(scope!=null?{relax_min_reasons:true}:{})}
+                : (scope==null ? trialInput : {...trialInput,relax_min_reasons:true});
+            const screenPayload=JSON.stringify(screenInput);
             const screenProblem=productionObjective(JSON.parse(pkg.exact_priority_problem(screenPayload,JSON.stringify(flipStage),'coins')));
             if(screenProblem.lp){
                 const screened=solveBoundedMax(highs,screenProblem,coinScreenThreshold,{stopOnFeasible:true});

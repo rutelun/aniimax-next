@@ -113,12 +113,27 @@ export async function searchProductionSites(highs, raw, full, scopedModel, solve
                 : {seed, scope, timeLimit:30, ...(maxNodesCap != null ? {maxNodes:maxNodesCap} : {})};
             proposal = await solve(model, solveOpts);
         }
-        if (Number.isFinite(proposal?.upper)) upper = Math.min(upper, proposal.upper);
+        if (Number.isFinite(proposal?.upper)) {
+            const curFloor = bestFloor();
+            if (proposal.upper >= curFloor - 1e-7) {
+                upper = upper < curFloor - 1e-7 ? proposal.upper : Math.min(upper, proposal.upper);
+            }
+        }
         if (!proposal?.values) break;
         let checked = null;
         if (!best || proposal.objective > bestFloor() + 1e-8) {
             checked = await solve(fixSiteCounts(full, siteAssignment(proposal)), {timeLimit:1});
-            if (checked?.objective > (best?.objective ?? 0)) best = checked;
+            if (checked?.objective > (best?.objective ?? 0)) {
+                best = checked;
+                // An earlier interrupted solve's dual bound can drift numerically below a
+                // newly verified feasible shift on `full`. Discard that drifted bound so a
+                // subsequent proven bound can close the search.
+                if (upper < bestFloor() - 1e-7) {
+                    upper = Number.isFinite(proposal?.upper) && proposal.upper >= bestFloor() - 1e-7
+                        ? proposal.upper
+                        : Infinity;
+                }
+            }
         }
         if (bestFloor() > 0 && Number.isFinite(upper) && upper >= bestFloor() - 1e-7 && closed(upper, bestFloor())) break;
         const upperImproved = !Number.isFinite(prevUpper) || (Number.isFinite(upper) && (prevUpper - upper) / Math.max(1, prevUpper) >= 1e-4);

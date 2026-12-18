@@ -87,6 +87,256 @@ fn useful_coverage<T>(options: Vec<T>, capacity: impl Fn(&T) -> Vec<u32>) -> Vec
     frontier.into_iter().map(|(_,option)|option).collect()
 }
 
+/// Exact upper-envelope facets of the downward-closed convex hull of single-building
+/// coverage options (each capped by `limits`). Every facet `sum_t a[t] * alloc[t] <= rhs * B`
+/// is verified against all capped options so it is a 100% valid relaxation.
+fn single_coverage_facets(options: &[CoverageOption], limits: &[u32]) -> Vec<(Vec<f64>, f64)> {
+    let dim = limits.len();
+    if dim == 2 {
+        let mut by_x = BTreeMap::<u32, u32>::new();
+        for o in options {
+            let x = o.counts[0].min(limits[0]);
+            let y = o.counts[1].min(limits[1]);
+            by_x.entry(x).and_modify(|e| *e = (*e).max(y)).or_insert(y);
+        }
+        let mut pts: Vec<(i64, i64)> = Vec::new();
+        for (x, y) in by_x {
+            let (xi, yi) = (i64::from(x), i64::from(y));
+            // Keep only upper concave envelope points: remove p_b if cross(p_b - p_a, p_c - p_b) >= 0.
+            while pts.len() >= 2 {
+                let (xa, ya) = pts[pts.len() - 2];
+                let (xb, yb) = pts[pts.len() - 1];
+                let cross = (xb - xa) * (yi - yb) - (yb - ya) * (xi - xb);
+                if cross >= 0 {
+                    pts.pop();
+                } else {
+                    break;
+                }
+            }
+            pts.push((xi, yi));
+        }
+        let mut facets = Vec::new();
+        for edge in pts.windows(2) {
+            let ((x1, y1), (x2, y2)) = (edge[0], edge[1]);
+            let a = y1 - y2;
+            let b = x2 - x1;
+            if a <= 0 || b <= 0 { continue; }
+            let rhs = x2 * y1 - x1 * y2;
+            if rhs > 0 {
+                facets.push((vec![a as f64, b as f64], rhs as f64));
+            }
+        }
+        return facets;
+    }
+    if dim == 3 {
+        // Exact 3D upper-hull normals of the (5x5, 4x4, 2x2) single-building frontier.
+        // Computing RHS directly as the max over the capped options guarantees validity
+        // for any facility count caps.
+        const NORMALS: &[[u32; 3]] = &[
+            [1, 1, 0],
+            [1, 1, 1],
+            [2, 2, 1],
+            [3, 2, 1],
+            [5, 2, 2],
+            [5, 3, 0],
+            [6, 1, 1],
+            [19, 6, 3],
+        ];
+        let mut facets = Vec::new();
+        for &[a, b, c] in NORMALS {
+            let rhs = options.iter().map(|o| {
+                a * o.counts[0].min(limits[0])
+                    + b * o.counts[1].min(limits[1])
+                    + c * o.counts[2].min(limits[2])
+            }).max().unwrap_or(0);
+            if rhs > 0 {
+                facets.push((vec![f64::from(a), f64::from(b), f64::from(c)], f64::from(rhs)));
+            }
+        }
+        return facets;
+    }
+    Vec::new()
+}
+
+/// Exact packing check: find `count` options from `options` whose componentwise sum
+/// covers `need`. Returns `(option_index, multiplicity)` pairs or `None` if unpackable.
+fn pack_single_options(options: &[CoverageOption], count: u32, need: &[u32]) -> Option<Vec<(usize, u32)>> {
+    if count == 0 {
+        return need.iter().all(|&d| d == 0).then_some(Vec::new());
+    }
+    if options.is_empty() {
+        return None;
+    }
+    let dim = need.len();
+    if need.iter().all(|&d| d == 0) {
+        return Some(vec![(0, count)]);
+    }
+    if count == 1 {
+        return options.iter().position(|o| {
+            o.counts.len() >= dim && (0..dim).all(|t| o.counts[t] >= need[t])
+        }).map(|idx| vec![(idx, 1)]);
+    }
+    let mut max_dim = vec![0u32; dim];
+    for o in options {
+        for t in 0..dim {
+            if let Some(&c) = o.counts.get(t) {
+                max_dim[t] = max_dim[t].max(c);
+            }
+        }
+    }
+    fn dfs(
+        options: &[CoverageOption],
+        max_dim: &[u32],
+        start: usize,
+        rem: u32,
+        need: &[u32],
+        chosen: &mut Vec<usize>,
+    ) -> bool {
+        let dim = need.len();
+        if need.iter().all(|&d| d == 0) {
+            for _ in 0..rem {
+                chosen.push(0);
+            }
+            return true;
+        }
+        if rem == 0 {
+            return false;
+        }
+        for t in 0..dim {
+            if need[t] > rem.saturating_mul(max_dim[t]) {
+                return false;
+            }
+        }
+        if rem == 1 {
+            if let Some(rel) = options[start..].iter().position(|o| (0..dim).all(|t| o.counts[t] >= need[t])) {
+                chosen.push(start + rel);
+                return true;
+            }
+            return false;
+        }
+        let mut next = vec![0u32; dim];
+        for idx in start..options.len() {
+            let o = &options[idx];
+            // Skip options that make zero progress on every remaining need.
+            if !(0..dim).any(|t| need[t] > 0 && o.counts[t] > 0) {
+                continue;
+            }
+            for t in 0..dim {
+                next[t] = need[t].saturating_sub(o.counts[t]);
+            }
+            chosen.push(idx);
+            if dfs(options, max_dim, idx, rem - 1, &next, chosen) {
+                return true;
+            }
+            chosen.pop();
+        }
+        false
+    }
+    let mut chosen = Vec::with_capacity(count as usize);
+    if !dfs(options, &max_dim, 0, count, need, &mut chosen) {
+        return None;
+    }
+    let mut grouped = BTreeMap::<usize, u32>::new();
+    for idx in chosen {
+        *grouped.entry(idx).or_default() += 1;
+    }
+    Some(grouped.into_iter().collect())
+}
+
+/// Reconstructs exact `ExactEnvironment` choices for all active `VarKind::EnvironmentRelaxed`
+/// variables in `values`. Returns `None` if any active relaxed group lands on a convex-hull
+/// gap point that cannot be packed into `count` exact single-building options.
+fn reconstruct_relaxed_environments(model: &Model<'_>, values: &[f64]) -> Option<Vec<ExactEnvironment>> {
+    let has_relaxed = model.kinds.iter().zip(values).any(|(k, &v)| {
+        matches!(k, VarKind::EnvironmentRelaxed { .. }) && v > 0.5
+    });
+    if !has_relaxed {
+        return Some(Vec::new());
+    }
+    let mut demand = BTreeMap::<(u64, &str), f64>::new();
+    for (idx, (kind, &v)) in model.kinds.iter().zip(values).enumerate() {
+        if v <= 1e-7 { continue; }
+        let recipe = match kind {
+            VarKind::Units(r) if model.integer[idx] => Some(*r),
+            VarKind::Units(r) => Some(*r),
+            VarKind::ContinuousSite { recipe, .. } => Some(*recipe),
+            _ => None,
+        };
+        if let Some(recipe) = recipe {
+            if let Some(env) = recipe.environment.as_deref() {
+                if let Some(fp) = facility_footprint(&recipe.facility).map(f64::to_bits) {
+                    let count = if model.integer[idx] { v.round() } else { v };
+                    *demand.entry((fp, env)).or_default() += count;
+                }
+            }
+        }
+    }
+    // Subtract coverage already supplied by exact single-building or pair variables.
+    for (kind, &v) in model.kinds.iter().zip(values) {
+        if v <= 0.5 { continue; }
+        let mult = v.round();
+        match kind {
+            VarKind::Environment { mode, types, option, .. } => {
+                for (t, &fac) in types.iter().enumerate() {
+                    if option.counts[t] > 0 {
+                        if let Some(fp) = facility_footprint(fac).map(f64::to_bits) {
+                            if let Some(rem) = demand.get_mut(&(fp, *mode)) {
+                                *rem = (*rem - mult * f64::from(option.counts[t])).max(0.0);
+                            }
+                        }
+                    }
+                }
+            }
+            VarKind::EnvironmentPair { modes, types, option, .. } => {
+                let middle = crate::coverage::mode_temperature(modes.0)
+                    .zip(crate::coverage::mode_temperature(modes.1))
+                    .and_then(|(a, b)| temperature_mode(a + b));
+                let zone_modes = [Some(modes.0), middle, Some(modes.1)];
+                for (z, zmode) in zone_modes.into_iter().enumerate() {
+                    let Some(mode) = zmode else { continue };
+                    for (t, &fac) in types.iter().enumerate() {
+                        if option.counts[z][t] > 0 {
+                            if let Some(fp) = facility_footprint(fac).map(f64::to_bits) {
+                                if let Some(rem) = demand.get_mut(&(fp, mode)) {
+                                    *rem = (*rem - mult * f64::from(option.counts[z][t])).max(0.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for (kind, &v) in model.kinds.iter().zip(values) {
+        let VarKind::EnvironmentRelaxed { building, mode, types } = kind else { continue };
+        if v <= 0.5 { continue; }
+        let count = v.round() as u32;
+        let need: Vec<u32> = types.iter().map(|&fac| {
+            let fp = facility_footprint(fac).map(f64::to_bits).unwrap_or(0);
+            let raw = demand.get(&(fp, *mode)).copied().unwrap_or(0.0);
+            if raw <= 1e-6 { 0 } else { (raw - 1e-6).ceil() as u32 }
+        }).collect();
+        let options = single_building_options(building_size(building), types);
+        let packed = pack_single_options(&options, count, &need)?;
+        for (opt_idx, mult) in packed {
+            let option = &options[opt_idx];
+            out.push(ExactEnvironment {
+                building: (*building).to_string(),
+                mode: (*mode).to_string(),
+                count: mult,
+                covers: types.iter().zip(&option.counts)
+                    .filter(|(_, c)| **c > 0)
+                    .map(|(t, c)| ((*t).to_string(), *c))
+                    .collect(),
+                option: option.clone(),
+            });
+        }
+    }
+    Some(out)
+}
+
 /// Environment buildings and the modes each can run.
 pub(crate) const ENVIRONMENT_BUILDINGS: &[(&str, &[&str])] = &[
     ("Heat Furnace", &["Warm", "Scorching"]),
@@ -300,6 +550,8 @@ pub(crate) fn made_item<'a>(name: &'a str, all: &HashMap<&str, &ProductionItem>)
 enum VarKind<'a> {
     Rate(&'a ProductionItem),
     Units(&'a ProductionItem),
+    /// Shared whole-building reservation across crew variants under `relax_crew_units`.
+    PooledUnits(&'a ProductionItem),
     Sold(&'a str),
     Pace,
     MaterialPace,
@@ -313,6 +565,11 @@ enum VarKind<'a> {
     /// Made beyond what the level-up needs, of one of its costs.
     ExtraStock,
     Environment { building: &'a str, mode: &'a str, types: Vec<&'a str>, option: CoverageOption },
+    /// Convex-hull aggregate over single-building coverage options for one `(building, mode)`.
+    /// Reconstructed into exact `CoverageOption`s in `plan_from_values` (falling back if unpackable).
+    EnvironmentRelaxed { building: &'a str, mode: &'a str, types: Vec<&'a str> },
+    /// Continuous coverage allocation for one footprint inside an `EnvironmentRelaxed` group.
+    EnvironmentAlloc { building: &'a str, mode: &'a str, facility: &'a str },
     /// Two buildings placed to overlap, covering three zones at once.
     EnvironmentPair {
         buildings: (&'a str, &'a str),
@@ -419,7 +676,10 @@ impl<'a> Model<'a> {
         self.bounds.push(bounds);
         self.integer.push(integer);
         self.priority.push(match &kind {
-            VarKind::Environment { .. } | VarKind::EnvironmentPair { .. } | VarKind::EnvironmentPairRelaxed { .. } => 0,
+            VarKind::Environment { .. }
+            | VarKind::EnvironmentRelaxed { .. }
+            | VarKind::EnvironmentPair { .. }
+            | VarKind::EnvironmentPairRelaxed { .. } => 0,
             VarKind::Units(recipe) if recipe.raw_materials.is_none() => 1,
             _ => 2,
         });
@@ -917,6 +1177,70 @@ fn build_model_inner<'a>(
         eligible_raw
     } else {
         eligible_raw.iter().copied().filter(|item| {
+            // Slower perfumer variants only help when work-conservation (`always_running`)
+            // forces a recipe to throttle; when `always_running` is disabled (or in a
+            // production-only bound with `prune_slower_electric` for recipes outside scope),
+            // the faster perfumer strictly dominates in both capacity and tie-break weight.
+            if (!facility_counts.always_running()
+                || (facility_counts.prune_slower_electric() && !facility_counts.checks_continuous_recipe(&item.name)))
+                && crate::power::electric_level(&item.name).is_none()
+                && item.crew.is_none()
+            {
+                if let Some((base, _)) = crate::models::perfumer_variant(&item.name) {
+                    if eligible_raw.iter().any(|fast| {
+                        fast.name == base
+                            && !facility_counts.checks_continuous_recipe(&fast.name)
+                            && fast.facility == item.facility
+                            && fast.crew == item.crew
+                            && fast.environment == item.environment
+                            && fast.raw_materials == item.raw_materials
+                            && fast.byproduct == item.byproduct
+                            && fast.facility_level <= item.facility_level
+                            && fast.module_requirement == item.module_requirement
+                            && fast.sell_currency == item.sell_currency
+                            && fast.sell_value >= item.sell_value - 1e-9
+                            && fast.yield_amount >= item.yield_amount
+                            && fast.cost.unwrap_or(0.0) <= item.cost.unwrap_or(0.0) + 1e-9
+                            && fast.production_time < item.production_time - 1e-9
+                            && facility_counts.includes_candidate_recipe(&fast.name)
+                            && facility_counts.recipe_site_limit(fast) >= facility_counts.recipe_site_limit(item)
+                    }) {
+                        return false;
+                    }
+                }
+            }
+            // In Best mode (no crew limits) without `always_running` throttling on this
+            // recipe, an electric variant that is no faster than the normal variant uses
+            // extra power and a tighter facility-level tier for zero economic gain.
+            if facility_counts.prune_slower_electric()
+                && facility_counts.crew().is_none()
+                && crate::power::electric_level(&item.name).is_some()
+                && !(facility_counts.always_running() && facility_counts.checks_continuous_recipe(&item.name))
+                && !facility_counts.takes_turns(item)
+            {
+                let base = crate::models::base_item_name(&item.name);
+                if eligible_raw.iter().any(|fast| {
+                    crate::power::electric_level(&fast.name).is_none()
+                        && crate::models::base_item_name(&fast.name) == base
+                        && !(facility_counts.always_running() && facility_counts.checks_continuous_recipe(&fast.name))
+                        && fast.facility == item.facility
+                        && fast.crew == item.crew
+                        && fast.environment == item.environment
+                        && fast.raw_materials == item.raw_materials
+                        && fast.byproduct == item.byproduct
+                        && fast.facility_level <= item.facility_level
+                        && fast.module_requirement == item.module_requirement
+                        && fast.sell_currency == item.sell_currency
+                        && fast.sell_value >= item.sell_value - 1e-9
+                        && fast.yield_amount >= item.yield_amount
+                        && fast.cost.unwrap_or(0.0) <= item.cost.unwrap_or(0.0) + 1e-9
+                        && fast.production_time <= item.production_time + 1e-9
+                        && facility_counts.includes_candidate_recipe(&fast.name)
+                        && facility_counts.recipe_site_limit(fast) >= facility_counts.recipe_site_limit(item)
+                }) {
+                    return false;
+                }
+            }
             if item.name.starts_with("quick_") || crate::power::electric_level(&item.name).is_some() {
                 return true;
             }
@@ -966,6 +1290,15 @@ fn build_model_inner<'a>(
     // Recipe rates and units.
     let mut rate_of: Vec<(&ProductionItem, usize)> = Vec::new();
     let mut units_of: Vec<(&ProductionItem, usize)> = Vec::new();
+    let is_relaxed_crew_pool = |recipe: &ProductionItem| -> bool {
+        facility_counts.relax_crew_units()
+            && recipe.crew.is_some()
+            && crate::power::electric_level(&recipe.name).is_none()
+            && !facility_counts.takes_turns(recipe)
+            && !facility_counts.dispatch_production(recipe)
+            && !(facility_counts.always_running() && facility_counts.checks_continuous_recipe(&recipe.name))
+            && !facility_counts.crew().is_some_and(|c| c.residents.contains(&recipe.facility))
+    };
     for &recipe in eligible_recipes.iter().filter(|recipe| facility_counts.includes_candidate_recipe(&recipe.name)) {
         // Dispatch gives an unassigned processor zero batches. Its staffed
         // variant, deliveries and routes therefore cannot run on this map.
@@ -978,9 +1311,15 @@ fn build_model_inner<'a>(
         let rate = model.add(-seed_cost(recipe), (0.0, f64::INFINITY), false, VarKind::Rate(recipe));
         let max = facility_counts.recipe_site_limit(recipe) as f64;
         let dispatched = facility_counts.dispatch_production(recipe);
-        let units = model.add(0.0, (0.0, max), !facility_counts.takes_turns(recipe) && !dispatched, VarKind::Units(recipe));
+        let crew_pooled = is_relaxed_crew_pool(recipe);
+        let units = model.add(
+            0.0,
+            (0.0, max),
+            !facility_counts.takes_turns(recipe) && !dispatched && !crew_pooled,
+            VarKind::Units(recipe),
+        );
         model.constrain(vec![(rate, recipe.production_time), (units, -1.0)],
-            if dispatched { ComparisonOp::Eq } else { ComparisonOp::Le }, 0.0);
+            if dispatched || crew_pooled { ComparisonOp::Eq } else { ComparisonOp::Le }, 0.0);
         rate_of.push((recipe, rate));
         units_of.push((recipe, units));
     }
@@ -988,18 +1327,23 @@ fn build_model_inner<'a>(
         add_fixed_sites(&mut model, &all, &rate_of, &units_of, &fixed.groups, facility_counts);
     }
     // One physical reservation for a recipe, shared by its dispatched worker
-    // variants. Different recipes retain separate whole-building reservations.
+    // variants (or relaxed crew-unit pool). Different recipes retain separate
+    // whole-building reservations.
     let mut physical_units = Vec::new();
-    let mut dispatch_units = BTreeMap::<(&str, &str), Vec<(&ProductionItem, usize)>>::new();
+    let mut dispatch_units = BTreeMap::<(&str, &str, bool), Vec<(&ProductionItem, usize)>>::new();
     for &(recipe, unit) in &units_of {
         if facility_counts.dispatch_production(recipe) {
-            dispatch_units.entry((&recipe.facility, crate::models::base_item_name(&recipe.name))).or_default().push((recipe, unit));
+            dispatch_units.entry((&recipe.facility, crate::models::base_item_name(&recipe.name), true)).or_default().push((recipe, unit));
+        } else if is_relaxed_crew_pool(recipe) {
+            dispatch_units.entry((&recipe.facility, crate::models::base_item_name(&recipe.name), false)).or_default().push((recipe, unit));
         } else { physical_units.push((recipe, unit)); }
     }
-    for variants in dispatch_units.values() {
+    for (&(_, _, dispatched), variants) in &dispatch_units {
         let recipe = variants[0].0;
-        let kind = if facility_counts.always_running() {
+        let kind = if dispatched && facility_counts.always_running() {
             VarKind::ContinuousSite { key: format!("{}|{}", recipe.facility, crate::models::base_item_name(&recipe.name)), recipe }
+        } else if !dispatched {
+            VarKind::PooledUnits(recipe)
         } else { VarKind::Extra };
         let reserved = model.add(0.0, (0.0, facility_counts.recipe_site_limit(recipe) as f64), true, kind);
         let mut terms: Vec<_> = variants.iter().map(|(_, unit)| (*unit, 1.0)).collect();
@@ -1348,17 +1692,47 @@ fn build_model_inner<'a>(
             if limits.iter().all(|&l| l == 0) {
                 continue;
             }
-            for option in useful_coverage(single_building_options(building_size(building), &types), |o| {
+            let options = useful_coverage(single_building_options(building_size(building), &types), |o| {
                 o.counts.iter().zip(&limits).map(|(n,cap)| (*n).min(*cap)).collect()
-            }) {
-                let counts = option.counts.clone();
-                let kind = VarKind::Environment { building, mode, types: types.clone(), option };
-                let count = model.add(0.0, (0.0, owned as f64), !coverage_relaxed(), kind);
+            });
+            if facility_counts.relax_env_coverage() && !coverage_relaxed() && options.len() > 1 && (types.len() == 2 || types.len() == 3) {
+                let kind = VarKind::EnvironmentRelaxed { building, mode, types: types.clone() };
+                let count = model.add(0.0, (0.0, owned as f64), true, kind);
                 usage.entry(building).or_default().push((count, 1.0));
+                let mut allocs = vec![None; types.len()];
                 for (t, &facility) in types.iter().enumerate() {
-                    let covered = counts[t].min(limits[t]);
-                    if covered > 0 {
-                        cover_terms.entry((footprint_key(facility).unwrap(), mode)).or_default().push((count, covered as f64));
+                    let max_t = options.iter().map(|o| o.counts[t].min(limits[t])).max().unwrap_or(0);
+                    if max_t == 0 { continue; }
+                    let alloc = model.add(
+                        0.0,
+                        (0.0, max_t.saturating_mul(owned) as f64),
+                        false,
+                        VarKind::EnvironmentAlloc { building, mode, facility },
+                    );
+                    model.constrain(vec![(alloc, 1.0), (count, -(max_t as f64))], ComparisonOp::Le, 0.0);
+                    cover_terms.entry((footprint_key(facility).unwrap(), mode)).or_default().push((alloc, 1.0));
+                    allocs[t] = Some(alloc);
+                }
+                for (coeffs, rhs) in single_coverage_facets(&options, &limits) {
+                    let mut terms: Vec<(usize, f64)> = allocs.iter().enumerate()
+                        .filter_map(|(t, a)| a.filter(|_| coeffs[t] > 0.0).map(|v| (v, coeffs[t])))
+                        .collect();
+                    if terms.len() > 1 {
+                        terms.push((count, -rhs));
+                        model.constrain(terms, ComparisonOp::Le, 0.0);
+                    }
+                }
+            } else {
+                for option in options {
+                    let counts = option.counts.clone();
+                    let kind = VarKind::Environment { building, mode, types: types.clone(), option };
+                    let count = model.add(0.0, (0.0, owned as f64), !coverage_relaxed(), kind);
+                    usage.entry(building).or_default().push((count, 1.0));
+                    for (t, &facility) in types.iter().enumerate() {
+                        let covered = counts[t].min(limits[t]);
+                        if covered > 0 {
+                            cover_terms.entry((footprint_key(facility).unwrap(), mode)).or_default().push((count, covered as f64));
+                        }
                     }
                 }
             }
@@ -1580,7 +1954,8 @@ fn build_model_inner<'a>(
         let mut strong_climate: BTreeMap<String, Vec<(usize, f64)>> = BTreeMap::new();
         for (v, kind) in model.kinds.iter().enumerate() {
             let modes = match kind {
-                VarKind::Environment { building, mode, .. } => vec![(building, mode)],
+                VarKind::Environment { building, mode, .. }
+                | VarKind::EnvironmentRelaxed { building, mode, .. } => vec![(building, mode)],
                 VarKind::EnvironmentPair { buildings: (a, b), modes: (ma, mb), .. }
                 | VarKind::EnvironmentPairRelaxed { buildings: (a, b), modes: (ma, mb) } => vec![(a, ma), (b, mb)],
                 _ => Vec::new(),
@@ -1591,7 +1966,8 @@ fn build_model_inner<'a>(
                 }
             }
             let named: Vec<&str> = match kind {
-                VarKind::Environment { building, .. } => vec![building],
+                VarKind::Environment { building, .. }
+                | VarKind::EnvironmentRelaxed { building, .. } => vec![building],
                 VarKind::EnvironmentPair { buildings: (a, b), .. }
                 | VarKind::EnvironmentPairRelaxed { buildings: (a, b), .. } => vec![a, b],
                 _ => continue,
@@ -2052,7 +2428,7 @@ fn build_model_inner<'a>(
     // preference for standalone buildings over an overlapping pair and for weak modes over strong.
     for v in 0..model.kinds.len() {
         let weight = match model.kinds[v] {
-            VarKind::Environment { mode, .. } => {
+            VarKind::Environment { mode, .. } | VarKind::EnvironmentRelaxed { mode, .. } => {
                 BUILDING_TIE_BREAK * if matches!(mode, "Scorching" | "Freeze") { 1.01 } else { 1.0 }
             }
             VarKind::EnvironmentPair { .. } => 2.05 * BUILDING_TIE_BREAK,
@@ -2223,6 +2599,7 @@ pub fn solve_exact(
                 let label = match kind {
                     VarKind::Units(r) => format!("units {} ({})", r.name, r.facility),
                     VarKind::Environment { building, mode, option, .. } => format!("env {building} {mode} {:?}", option.counts),
+                    VarKind::EnvironmentRelaxed { building, mode, .. } => format!("env_relax {building} {mode}"),
                     VarKind::EnvironmentPair { buildings, modes, option, .. } => {
                         format!("env pair {}+{} {}+{} at {}", buildings.0, buildings.1, modes.0, modes.1, option.offset)
                     }
@@ -2359,7 +2736,11 @@ fn start_bounds(model: &Model, plan: &crate::models::ProductionPlan) -> Option<V
             let count = units.get(recipe.name.as_str()).copied().unwrap_or(0);
             used.insert(recipe.name.as_str(), count);
             bounds[i] = (count as f64, count as f64);
-        } else if let VarKind::Environment { .. } | VarKind::EnvironmentPair { .. } | VarKind::EnvironmentPairRelaxed { .. } = kind {
+        } else if let VarKind::Environment { .. }
+            | VarKind::EnvironmentRelaxed { .. }
+            | VarKind::EnvironmentPair { .. }
+            | VarKind::EnvironmentPairRelaxed { .. } = kind
+        {
             bounds[i] = (0.0, 0.0);
         }
     }
@@ -2378,6 +2759,13 @@ fn start_bounds(model: &Model, plan: &crate::models::ProductionPlan) -> Option<V
         }
         let mut choice: Option<(usize, u32)> = None;
         for (i, kind) in model.kinds.iter().enumerate() {
+            if let VarKind::EnvironmentRelaxed { building, mode, .. } = kind {
+                if *building == assignment.building && *mode == assignment.mode {
+                    choice = Some((i, 0));
+                    break;
+                }
+                continue;
+            }
             let VarKind::Environment { building, mode, types, option } = kind else { continue };
             if *building != assignment.building || *mode != assignment.mode {
                 continue;
@@ -2515,6 +2903,9 @@ fn plan_from(model: &Model, upper_bound: f64, proven_optimal: bool, nodes: u32, 
             }),
             _ => {}
         }
+    }
+    if let Some(reconstructed) = reconstruct_relaxed_environments(model, values) {
+        environment.extend(reconstructed);
     }
     for d in &model.dispatched_hauling {
         let v = values[d.rate] * d.share;
@@ -3642,7 +4033,7 @@ fn integer_groups(model: &Model<'_>, counts: &FacilityCounts) -> Vec<(String, Ve
     let mut groups=BTreeMap::<&str,(Vec<(usize,f64)>,u32)>::new();
     for (v,kind) in model.kinds.iter().enumerate() {
         if !model.integer[v] {continue;}
-        if let VarKind::Units(recipe)=kind {
+        if let VarKind::Units(recipe) | VarKind::PooledUnits(recipe) = kind {
             let entry=groups.entry(crate::models::base_item_name(&recipe.name)).or_default();
             entry.0.push((v,1.0));
             entry.1=entry.1.max(counts.get_count(&recipe.facility));
@@ -3718,6 +4109,7 @@ fn warm_start_keys(model: &Model<'_>, items: &[ProductionItem], counts: &Facilit
         let key = match kind {
             VarKind::Rate(r) => format!("rate:{}", names[r.name.as_str()]),
             VarKind::Units(r) => format!("units:{}", names[r.name.as_str()]),
+            VarKind::PooledUnits(r) => format!("pooled_units:{}:{}", r.facility, crate::models::base_item_name(&r.name)),
             VarKind::Sold(name) => format!("sold:{name}"),
             VarKind::Pace => "pace".into(),
             VarKind::MaterialPace => "material_pace".into(),
@@ -3730,6 +4122,10 @@ fn warm_start_keys(model: &Model<'_>, items: &[ProductionItem], counts: &Facilit
             VarKind::ContinuousSite { key, .. } => format!("continuous_site:{key}"),
             VarKind::Environment { building, mode, types, option } =>
                 format!("environment:{building}:{mode}:{types:?}:{:?}", option.counts),
+            VarKind::EnvironmentRelaxed { building, mode, .. } =>
+                format!("environment:{building}:{mode}:relaxed"),
+            VarKind::EnvironmentAlloc { building, mode, facility } =>
+                format!("env_alloc:{building}:{mode}:{facility}"),
             VarKind::EnvironmentPair { buildings, modes, types, option } =>
                 format!("pair:{buildings:?}:{modes:?}:{types:?}:{option:?}"),
             VarKind::EnvironmentPairRelaxed { buildings, modes } =>
@@ -3893,7 +4289,7 @@ fn lp_problem_from_model(
                     }
                     continue;
                 }
-                VarKind::Units(_) | VarKind::Extra | VarKind::WorkRoute { .. } | VarKind::CropStaff { .. }
+                VarKind::Units(_) | VarKind::Extra | VarKind::EnvironmentAlloc { .. } | VarKind::WorkRoute { .. } | VarKind::CropStaff { .. }
                 | VarKind::WorkPost { .. } | VarKind::HaulingStaff { .. } | VarKind::HaulingLevel { .. }
                 | VarKind::HaulingCommonLevel { .. } | VarKind::HaulingPoolMember { .. } | VarKind::ActiveAniimo { .. } => continue,
                 _ => {
@@ -3920,7 +4316,7 @@ fn lp_problem_from_model(
             }).collect()
         }),
         recipe_variables: model.kinds.iter().enumerate().filter_map(|(v,k)|match k {
-            VarKind::Rate(r)|VarKind::Units(r)=>Some((v,crate::models::base_item_name(&r.name).to_owned())),
+            VarKind::Rate(r)|VarKind::Units(r)|VarKind::PooledUnits(r)=>Some((v,crate::models::base_item_name(&r.name).to_owned())),
             VarKind::ContinuousSite { recipe, .. }=>Some((v,crate::models::base_item_name(&recipe.name).to_owned())),
             _=>None,
         }).collect(),
@@ -4080,7 +4476,9 @@ pub(crate) fn read_external_plan(
         }
     });
     if feasible {
-        if model.kinds.iter().zip(&rounded).any(|(k, &v)| matches!(k, VarKind::EnvironmentPairRelaxed { .. }) && v > 0.5) {
+        if model.kinds.iter().zip(&rounded).any(|(k, &v)| matches!(k, VarKind::EnvironmentPairRelaxed { .. }) && v > 0.5)
+            || reconstruct_relaxed_environments(&model, &rounded).is_none()
+        {
             return None;
         }
         let earnings: f64 = model.earnings.iter().zip(&rounded).map(|(c, v)| c * v).sum();
@@ -4102,7 +4500,9 @@ pub(crate) fn read_external_plan(
         })
         .collect();
     let (_, solved) = model.relax(&fixed)?;
-    if model.kinds.iter().zip(&solved).any(|(k, &v)| matches!(k, VarKind::EnvironmentPairRelaxed { .. }) && v > 0.5) {
+    if model.kinds.iter().zip(&solved).any(|(k, &v)| matches!(k, VarKind::EnvironmentPairRelaxed { .. }) && v > 0.5)
+        || reconstruct_relaxed_environments(&model, &solved).is_none()
+    {
         return None;
     }
     let earnings: f64 = model.earnings.iter().zip(&solved).map(|(c, v)| c * v).sum();
@@ -5400,7 +5800,7 @@ fn multi_stage_problem_from_layout(
                     ));
                     recipe_variables.push((lo + v, format!("s{k}:{base}")));
                 }
-                VarKind::Units(r) => {
+                VarKind::Units(r) | VarKind::PooledUnits(r) => {
                     recipe_variables.push((lo + v, format!("s{k}:{}", crate::models::base_item_name(&r.name))));
                 }
                 VarKind::ContinuousSite { recipe, .. } => {
