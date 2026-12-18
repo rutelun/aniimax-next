@@ -1,6 +1,6 @@
 import { LEVEL_UP_COSTS, MAX_HOME_LEVEL, MODULE_MAX_LEVELS, simpleSetup } from './facility-config.js';
 import { solveWithIncumbent, planSearchOptions } from './highs-solve.js';
-import { tryPriorityPlan } from './continuous-priority-plan.js?v=fast-5';
+import { tryPriorityPlan } from './continuous-priority-plan.js?v=fast-6';
 import { continuousProduction } from './continuous-production.js';
 import { economicRecipeCounts, economicRecipeCountsAsync } from './economic-recipe-counts.js';
 import { switchingWorkshops, materialChains } from './material-flow-schedule.js';
@@ -1971,13 +1971,18 @@ async function solveJointMilpContinuous({
             rLp0 = Math.max(rLp0, finalLpCeiling);
         } else {
             try {
-                const p0 = JSON.parse(pkg.exact_problem(JSON.stringify({
+                const p0InpJson = JSON.stringify({
                     ...finalInput,
                     always_running_recipes: cleanBase.always_running ? [] : undefined,
                     compact_dispatch: true,
-                }), JSON.stringify({ floors: finalFloors })));
-                if (p0?.lp) {
-                    const r0 = solveLpRelax(highs, p0.lp, { mode: 'obj' });
+                });
+                const p0StageJson = JSON.stringify({ floors: finalFloors });
+                const p0 = typeof pkg?.exact_problem_csr === 'function'
+                    ? decodeCsrProblem(pkg.exact_problem_csr(p0InpJson, p0StageJson))
+                    : JSON.parse(pkg.exact_problem(p0InpJson, p0StageJson));
+                const p0Target = p0?.csrLp || p0?.lp;
+                if (p0Target) {
+                    const r0 = solveLpRelax(highs, p0Target, { mode: 'obj' });
                     if (r0?.Status === 'Optimal' && Number.isFinite(r0.ObjectiveValue)) {
                         rLp0 = Math.max(rLp0, r0.ObjectiveValue);
                     }
@@ -3968,13 +3973,18 @@ export function finalizeSteadyStatePlan(pkg, highs, finalInput, fp, {
     if (computeLpCeiling && typeof pkg?.exact_problem === 'function') {
         rLp0 = outFp.rate_per_second || 0;
         try {
-            const p0 = JSON.parse(pkg.exact_problem(JSON.stringify({
+            const p0InpJson = JSON.stringify({
                 ...finalInput,
                 always_running_recipes: alwaysRunning ? [] : undefined,
                 compact_dispatch: true,
-            }), JSON.stringify({ floors: fpFloors })));
-            if (p0?.lp) {
-                const r0 = solveLpRelax(highs, p0.lp, { mode: 'obj' });
+            });
+            const p0StageJson = JSON.stringify({ floors: fpFloors });
+            const p0 = typeof pkg?.exact_problem_csr === 'function'
+                ? decodeCsrProblem(pkg.exact_problem_csr(p0InpJson, p0StageJson))
+                : JSON.parse(pkg.exact_problem(p0InpJson, p0StageJson));
+            const p0Target = p0?.csrLp || p0?.lp;
+            if (p0Target) {
+                const r0 = solveLpRelax(highs, p0Target, { mode: 'obj' });
                 if (r0?.Status === 'Optimal' && Number.isFinite(r0.ObjectiveValue)) {
                     rLp0 = Math.max(rLp0, r0.ObjectiveValue);
                 }
@@ -5502,11 +5512,14 @@ export function evalLevelUpLpDays(pkg, highs, inp) {
 }
 
 export function evalSwProbLp(pkg, highs, swInpJson, floorsJson, isRosterPlan) {
-    if (typeof pkg?.exact_priority_problem !== 'function') return null;
+    if (typeof pkg?.exact_priority_problem !== 'function' && typeof pkg?.exact_priority_problem_csr !== 'function') return null;
     try {
-        const swProb = JSON.parse(pkg.exact_priority_problem(swInpJson, floorsJson, 'level_up'));
-        if (!swProb?.lp) return null;
-        const lpSol = solveLpRelax(highs, swProb.lp, { mode: 'primalNonzero' });
+        const swProb = typeof pkg?.exact_priority_problem_csr === 'function'
+            ? decodeCsrProblem(pkg.exact_priority_problem_csr(swInpJson, floorsJson, 'level_up'))
+            : JSON.parse(pkg.exact_priority_problem(swInpJson, floorsJson, 'level_up'));
+        const lpTarget = swProb?.csrLp || swProb?.lp;
+        if (!lpTarget) return null;
+        const lpSol = solveLpRelax(highs, lpTarget, { mode: 'primalNonzero' });
         if (lpSol?.Status !== 'Optimal' || !(lpSol.ObjectiveValue > 1e-9)) return null;
         const keepRecipes = new Set();
         const keepVariants = new Set();
@@ -5531,9 +5544,13 @@ export function evalSwProbLp(pkg, highs, swInpJson, floorsJson, isRosterPlan) {
 
 export function evalMultiStageLpProbe(pkg, highs, lpProbeInput) {
     try {
-        const lpProbeProb = JSON.parse(pkg.exact_multi_stage_problem(JSON.stringify(lpProbeInput)));
-        if (!lpProbeProb?.lp) return null;
-        const lpProbeSol = solveLpRelax(highs, lpProbeProb.lp, { mode: 'full', numVars: lpProbeProb.variables || 0, options: { simplex_strategy: 1 } });
+        const lpProbeJson = JSON.stringify(lpProbeInput);
+        const lpProbeProb = typeof pkg?.exact_multi_stage_problem_csr === 'function'
+            ? decodeCsrProblem(pkg.exact_multi_stage_problem_csr(lpProbeJson))
+            : JSON.parse(pkg.exact_multi_stage_problem(lpProbeJson));
+        const lpTarget = lpProbeProb?.csrLp || lpProbeProb?.lp;
+        if (!lpTarget) return null;
+        const lpProbeSol = solveLpRelax(highs, lpTarget, { mode: 'full', numVars: lpProbeProb.variables || 0, options: { simplex_strategy: 1 } });
         return {
             prob: {
                 variables: lpProbeProb.variables,
@@ -5893,17 +5910,25 @@ export async function planMultiStage({
                 const lpPruneSolve = (inpObj, stageObj, targetKey, mipOpts) => {
                     const inpJson = JSON.stringify(inpObj);
                     const stageJson = JSON.stringify(stageObj);
-                    const prob = targetKey
-                        ? JSON.parse(pkg.exact_priority_problem(inpJson, stageJson, targetKey))
-                        : JSON.parse(pkg.exact_problem(inpJson, stageJson));
-                    if (!prob?.lp) return null;
+                    const useCsrProbe = targetKey
+                        ? typeof pkg?.exact_priority_problem_csr === 'function'
+                        : typeof pkg?.exact_problem_csr === 'function';
+                    const probeProb = useCsrProbe
+                        ? decodeCsrProblem(targetKey
+                            ? pkg.exact_priority_problem_csr(inpJson, stageJson, targetKey)
+                            : pkg.exact_problem_csr(inpJson, stageJson))
+                        : (targetKey
+                            ? JSON.parse(pkg.exact_priority_problem(inpJson, stageJson, targetKey))
+                            : JSON.parse(pkg.exact_problem(inpJson, stageJson)));
+                    const probeTarget = probeProb?.csrLp || probeProb?.lp;
+                    if (!probeTarget) return null;
                     let keep = null;
-                    const lpSol = solveLpRelax(highs, prob.lp, { mode: 'primalNonzero' });
+                    const lpSol = solveLpRelax(highs, probeTarget, { mode: 'primalNonzero' });
                     if (lpSol?.Status === 'Optimal') {
                         keep = new Set();
                         for (const [colName, col] of Object.entries(lpSol.Columns || {})) {
                             if ((col?.Primal || 0) <= 1e-7) continue;
-                            const kName = prob.variable_keys?.[Number(colName.slice(1))];
+                            const kName = probeProb.variable_keys?.[Number(colName.slice(1))];
                             if (kName?.startsWith('rate:')) keep.add(kName.slice(5).replace(/#\d+$/, '').split('__')[0]);
                         }
                         for (const [n] of rvCost.items) keep.add(n);
@@ -5937,7 +5962,13 @@ export async function planMultiStage({
                             }
                         } catch (_) { /* fall back to unpruned prob */ }
                     }
-                    const sol = solveLp(highs, prob, mipOpts);
+                    const fullProb = probeProb?.lp
+                        ? probeProb
+                        : (targetKey
+                            ? JSON.parse(pkg.exact_priority_problem(inpJson, stageJson, targetKey))
+                            : JSON.parse(pkg.exact_problem(inpJson, stageJson)));
+                    if (!fullProb?.lp) return null;
+                    const sol = solveLp(highs, fullProb, mipOpts);
                     return sol ? { sol, inpJson, keep } : null;
                 };
                 const floors = [];
@@ -6557,9 +6588,13 @@ export async function planMultiStage({
                                         };
                                         addPlanKeep(swDecodedPlan);
                                         const coinBaseJson = JSON.stringify(coinSwBase);
-                                        const coinProbeProb = JSON.parse(pkg.exact_problem(coinBaseJson, JSON.stringify({ floors: postFloors, pace: fixedPace })));
-                                        if (coinProbeProb?.lp) {
-                                            const lpSol = solveLpRelax(highs, coinProbeProb.lp, { mode: 'primalNonzero' });
+                                        const coinProbeStageJson = JSON.stringify({ floors: postFloors, pace: fixedPace });
+                                        const coinProbeProb = typeof pkg?.exact_problem_csr === 'function'
+                                            ? decodeCsrProblem(pkg.exact_problem_csr(coinBaseJson, coinProbeStageJson))
+                                            : JSON.parse(pkg.exact_problem(coinBaseJson, coinProbeStageJson));
+                                        const coinProbeTarget = coinProbeProb?.csrLp || coinProbeProb?.lp;
+                                        if (coinProbeTarget) {
+                                            const lpSol = solveLpRelax(highs, coinProbeTarget, { mode: 'primalNonzero' });
                                             if (lpSol?.Status === 'Optimal') {
                                                 for (const [colName, col] of Object.entries(lpSol.Columns || {})) {
                                                     if ((col?.Primal || 0) <= 1e-7) continue;

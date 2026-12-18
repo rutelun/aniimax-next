@@ -1872,6 +1872,27 @@ pub fn exact_problem(input_json: &str, stage_json: &str) -> String {
     lp_json(&lp)
 }
 
+#[wasm_bindgen]
+pub fn exact_problem_csr(input_json: &str, stage_json: &str) -> Vec<u8> {
+    let stage: JsStage = serde_json::from_str(stage_json).unwrap_or_default();
+    let Ok(prepared) = prepare_exact_input(input_json) else {
+        return Vec::new();
+    };
+    if prepared.input.currency.is_empty() {
+        return Vec::new();
+    }
+    let base = stage.goal(&prepared.input);
+    let paced = stage.with_priority_pace(&base, &prepared.input);
+    let stock = stage.with_upgrade_materials(&paced, &prepared.input);
+    crate::exact::write_lp_csr(
+        &prepared.items,
+        &prepared.input.currency,
+        &prepared.facility_counts,
+        &prepared.module_levels,
+        stage.with_material_work(&stock),
+    )
+}
+
 /// `{"lp", "variables", "tiebreak"}` for a model (see [`crate::exact::LpProblem`]).
 fn lp_json(problem: &crate::exact::LpProblem) -> String {
     serde_json::to_string(problem).expect("an exact model has serializable fields")

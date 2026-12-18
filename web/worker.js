@@ -17,7 +17,7 @@ import {searchRecipeSwitches,validateWorkshopCapacity} from './recipe-switch-sea
 import {refineStaffing, refineClimate} from './staffing-search.js';
 import {economicWorkers} from './economic-parallel.js';
 import {comparePlans} from './opportunity-comparison.js';
-import {planMultiStage, defaultSolveSingleStage, applyFutureRvProcessing, finalizeSteadyStatePlan, evalLevelUpLpDays, evalSwProbLp, evalMultiStageLpProbe, solveJointMipCandidate} from './multi-stage-plan.js?v=multi-stage-176';
+import {planMultiStage, defaultSolveSingleStage, applyFutureRvProcessing, finalizeSteadyStatePlan, evalLevelUpLpDays, evalSwProbLp, evalMultiStageLpProbe, solveJointMipCandidate} from './multi-stage-plan.js?v=multi-stage-178';
 import {economicRecipeCounts, pricePoolsOnLp} from './economic-recipe-counts.js';
 
 const plannerWorkerUrl = import.meta.url;
