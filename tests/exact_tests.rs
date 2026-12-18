@@ -2134,3 +2134,153 @@ fn locked_facilities_restrict_roster_member_to_selected_stations() {
     assert!(plan.recipe_rates.keys().any(|k| k.starts_with("dish_a")), "locked worker should work Blazing Stove");
     assert!(!plan.recipe_rates.keys().any(|k| k.starts_with("dish_b")), "locked worker must NOT work Simmering Pot: {:?}", plan.recipe_rates);
 }
+
+#[test]
+fn relaxed_env_coverage_reduces_integers_and_reconstructs_exact_plan() {
+    use aniimax::exact::write_lp;
+    let mut warm_a = walking_item("warm_a", "Farmland", 10.0, "coins");
+    warm_a.environment = Some("Warm".into());
+    warm_a.sell_value = 40.0;
+    let mut warm_b = walking_item("warm_b", "Woodland", 10.0, "coins");
+    warm_b.environment = Some("Warm".into());
+    warm_b.sell_value = 35.0;
+    let mut warm_c = walking_item("warm_c", "Tidewhisper Sandcastle", 10.0, "coins");
+    warm_c.environment = Some("Warm".into());
+    warm_c.sell_value = 50.0;
+    let items = vec![warm_a, warm_b, warm_c];
+    let modules = ModuleLevels::default();
+    let goal = Goal::Earn { floors: &[] };
+
+    let exact_counts = FacilityCounts::only(&[
+        ("Farmland", 32, 1),
+        ("Woodland", 12, 1),
+        ("Tidewhisper Sandcastle", 3, 1),
+        ("Heat Furnace", 2, 1),
+    ]);
+    let exact_lp = write_lp(&items, "coins", &exact_counts, &modules, goal);
+    let exact_env_vars = exact_lp.variable_keys.iter().filter(|k| k.starts_with("environment:")).count();
+
+    let mut relaxed_counts = exact_counts.clone();
+    relaxed_counts.set_relax_env_coverage(true);
+    let relaxed_lp = write_lp(&items, "coins", &relaxed_counts, &modules, goal);
+    let relaxed_env_vars = relaxed_lp.variable_keys.iter().filter(|k| k.starts_with("environment:")).count();
+    assert!(exact_env_vars >= 20, "expected many exact 3D env vars, got {exact_env_vars}");
+    assert_eq!(relaxed_env_vars, 1);
+    assert!(relaxed_lp.variable_keys.iter().any(|k| k.contains(":relaxed#")));
+
+    let exact_plan = solve_exact(&items, "coins", &exact_counts, &modules, goal, None, None).unwrap();
+    let relaxed_plan = solve_exact(&items, "coins", &relaxed_counts, &modules, goal, None, None).unwrap();
+    assert!((relaxed_plan.rate_per_second - exact_plan.rate_per_second).abs() < 1e-6);
+    check_plan(&relaxed_plan, &items, "coins", &exact_counts, &modules, None).unwrap();
+}
+
+#[test]
+fn relaxed_env_coverage_rejects_infeasible_hull_gap_point() {
+    use aniimax::exact::{plan_from_values, write_lp};
+    // 1 Heat Furnace cannot pack (5x5=2, 4x4=10, 2x2=4) — it lies inside the 3D convex hull
+    // of valid options in data/single_coverage.csv, but is not physically packable.
+    let mut big = walking_item("big", "Tidewhisper Sandcastle", 10.0, "coins");
+    big.environment = Some("Warm".into());
+    let mut med = walking_item("med", "Woodland", 10.0, "coins");
+    med.environment = Some("Warm".into());
+    let mut small = walking_item("small", "Farmland", 10.0, "coins");
+    small.environment = Some("Warm".into());
+    let items = vec![big, med, small];
+    let mut counts = FacilityCounts::only(&[
+        ("Tidewhisper Sandcastle", 3, 1),
+        ("Woodland", 12, 1),
+        ("Farmland", 32, 1),
+        ("Heat Furnace", 1, 1),
+    ]);
+    counts.set_relax_env_coverage(true);
+    let modules = ModuleLevels::default();
+    let goal = Goal::Earn { floors: &[] };
+    let lp = write_lp(&items, "coins", &counts, &modules, goal);
+    let mut values = vec![0.0; lp.variables];
+    for (i, k) in lp.variable_keys.iter().enumerate() {
+        if k == "environment:Heat Furnace:Warm:relaxed#0" { values[i] = 1.0; }
+        else if k == "env_alloc:Heat Furnace:Warm:Tidewhisper Sandcastle#0" || k == "units:big#0" { values[i] = 2.0; }
+        else if k == "env_alloc:Heat Furnace:Warm:Woodland#0" || k == "units:med#0" { values[i] = 10.0; }
+        else if k == "env_alloc:Heat Furnace:Warm:Farmland#0" || k == "units:small#0" { values[i] = 4.0; }
+    }
+    assert!(
+        plan_from_values(&items, "coins", &counts, &modules, goal, &values, false, 100.0).is_none(),
+        "hull gap point (2, 10, 4) for 1 Heat Furnace must be rejected for exact fallback"
+    );
+}
+
+#[test]
+fn prune_slower_electric_reduces_integers_without_losing_optimality() {
+    use aniimax::exact::write_lp;
+    use aniimax::models::{AniimoLevels, GrowerSteps};
+    use aniimax::power::{add_electric_variants, Electricity, GeneratorLimits, PowerPlan};
+    let Some(mut originals) = load_items() else { return };
+    originals.retain(|item| matches!(item.facility.as_str(), "Blazing Stove" | "Simmering Pot" | "Farmland"));
+    let reqs = load_aniimo_requirements(Path::new("data")).unwrap();
+    let mut counts = FacilityCounts::only(&[
+        ("Blazing Stove", 4, 4),
+        ("Simmering Pot", 4, 4),
+        ("Farmland", 12, 5),
+        ("Crackle Generator", 2, 5),
+    ]);
+    let grid = Electricity { watts: 360, percent: 120, max_aniimo: Some(5) };
+    let auto = GeneratorLimits::for_rv(20, 4).unwrap();
+    counts.set_power(PowerPlan { grid: grid.clone(), grower_steps: GrowerSteps::default(), automatic: Some(auto) });
+    let mut prepared = originals.clone();
+    reqs.apply(&AniimoSetup::Best(AniimoLevels::all(4)), &mut prepared);
+    add_electric_variants(&mut prepared, originals, &counts, &reqs, &grid);
+    let modules = ModuleLevels::default();
+    let goal = Goal::Earn { floors: &[] };
+
+    let full_lp = write_lp(&prepared, "coins", &counts, &modules, goal);
+    let mut pruned_counts = counts.clone();
+    pruned_counts.set_prune_slower_electric(true);
+    let pruned_lp = write_lp(&prepared, "coins", &pruned_counts, &modules, goal);
+    let full_units = full_lp.variable_keys.iter().filter(|k| k.starts_with("units:")).count();
+    let pruned_units = pruned_lp.variable_keys.iter().filter(|k| k.starts_with("units:")).count();
+    assert!(pruned_units < full_units, "expected pruned units ({pruned_units}) < full ({full_units})");
+
+    let full_plan = solve_exact(&prepared, "coins", &counts, &modules, goal, None, None).unwrap();
+    let pruned_plan = solve_exact(&prepared, "coins", &pruned_counts, &modules, goal, None, None).unwrap();
+    assert!((pruned_plan.rate_per_second - full_plan.rate_per_second).abs() < 1e-6);
+}
+
+#[test]
+fn relax_crew_units_is_a_valid_upper_bound() {
+    use aniimax::exact::write_lp;
+    let count_integers = |lp: &str| -> usize {
+        lp.split("General\n").nth(1)
+            .and_then(|s| s.split("\nEnd").next())
+            .map(|s| s.split_whitespace().count())
+            .unwrap_or(0)
+    };
+    let mut a = walking_item("dish_a", "Blazing Stove", 10.0, "coins");
+    a.sell_value = 100.0;
+    let items = vec![a];
+    let mut reqs = aniimax::models::AniimoRequirements::default();
+    reqs.insert("dish_a", "Fire", 1);
+    let crew = aniimax::models::Crew {
+        members: vec![
+            aniimax::models::RosterAniimo { count: 1, abilities: [("Fire".into(), 3)].into(), ..Default::default() },
+            aniimax::models::RosterAniimo { count: 1, abilities: [("Fire".into(), 2)].into(), ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    let variants = aniimax::models::crew_variants(items, &crew, &reqs, &Default::default());
+    let mut counts = FacilityCounts::only(&[("Blazing Stove", 2, 1)]);
+    counts.set_crew(crew);
+    let modules = ModuleLevels::default();
+    let goal = Goal::Earn { floors: &[] };
+
+    let exact_lp = write_lp(&variants, "coins", &counts, &modules, goal);
+    let mut relaxed_counts = counts.clone();
+    relaxed_counts.set_relax_crew_units(true);
+    let relaxed_lp = write_lp(&variants, "coins", &relaxed_counts, &modules, goal);
+    let exact_ints = count_integers(&exact_lp.lp);
+    let relaxed_ints = count_integers(&relaxed_lp.lp);
+    assert!(relaxed_ints < exact_ints, "expected pooled crew ints ({relaxed_ints}) < exact ({exact_ints})");
+
+    let exact_plan = solve_exact(&variants, "coins", &counts, &modules, goal, None, None).unwrap();
+    let relaxed_plan = solve_exact(&variants, "coins", &relaxed_counts, &modules, goal, None, None).unwrap();
+    assert!(relaxed_plan.rate_per_second + 1e-6 >= exact_plan.rate_per_second);
+}

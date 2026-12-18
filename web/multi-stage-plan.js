@@ -2474,12 +2474,19 @@ async function solveJointMilpContinuous({
             }));
         }
         const exactTrialJson = JSON.stringify(trialInput);
-        const usePairRelax = isRoster || (!isRoster && extraCount > 12);
+        const usePairRelax = true;
         const trialJson = usePairRelax
             ? JSON.stringify({
                 ...trialInput,
                 ...(isRoster ? { relax_work_posts: true } : {}),
-                stages: trialInput.stages.map(s => ({ ...s, input: { ...s.input, relax_pair_coverage: true } })),
+                stages: trialInput.stages.map(s => ({
+                    ...s,
+                    input: {
+                        ...s.input,
+                        relax_pair_coverage: true,
+                        ...(!isRoster ? { prune_slower_electric: true } : {}),
+                    },
+                })),
             })
             : exactTrialJson;
         const prob = JSON.parse(pkg.exact_multi_stage_problem(trialJson));
@@ -2565,7 +2572,7 @@ async function solveJointMilpContinuous({
                 if (extraCount > 0) {
                     const tol = extraCount > 12 ? 1e-7 : 1e-9;
                     const mipOpts = {
-                        mip_rel_gap: 0.0008,
+                        mip_rel_gap: 0.0001,
                         mip_max_nodes: maxNodes,
                         mip_heuristic_effort: 0.15,
                         mip_pscost_minreliable: 2,
@@ -2834,7 +2841,7 @@ async function solveJointMilpContinuous({
                 relax_work_posts: true,
                 stages: fullExactObj.stages.map(s => ({
                     ...s,
-                    input: { ...s.input, relax_pair_coverage: true },
+                    input: { ...s.input, relax_pair_coverage: true, ...(!isRoster ? { prune_slower_electric: true } : {}) },
                 })),
             });
             fullJointProb = JSON.parse(pkg.exact_multi_stage_problem(fullTrialJson));
@@ -4026,6 +4033,8 @@ export function applyFutureRvProcessing(pkg, highs, baseInput, fp, toRv, fpFloor
                 ...baseInput,
                 always_running_recipes: baseInput.always_running ? [] : undefined,
                 compact_dispatch: true,
+                relax_pair_coverage: true,
+                ...(!isRosterPlan ? { prune_slower_electric: true } : {}),
                 level_up_preview: null,
                 level_up: { cost: LEVEL_UP_COSTS[toRv].items, stock: [], no_sell_stock: true, fixed_pace: pace },
             };
@@ -4034,21 +4043,36 @@ export function applyFutureRvProcessing(pkg, highs, baseInput, fp, toRv, fpFloor
             const futProb = JSON.parse(pkg.exact_problem(futInpJson, futStageJson));
             if (!futProb?.lp) continue;
             const solveFutCandidate = (candInpJson, candProb, tightGap = false) => {
-                const futSol = solveLp(highs, candProb, {
-                    mip_rel_gap: tightGap ? (isRosterPlan ? 0.002 : 0.0005) : (isRosterPlan ? 0.005 : 0.002),
-                    mip_max_nodes: isRosterPlan ? 64 : 256,
-                    mip_heuristic_effort: 0.15,
-                    mip_pscost_minreliable: 2,
-                    mip_heuristic_run_feasibility_jump: false,
-                    ...(isRosterPlan ? { mip_allow_cut_separation_at_nodes: false } : {}),
-                });
-                if (!futSol) return null;
-                const futPlan = JSON.parse(pkg.exact_plan(candInpJson, futStageJson, JSON.stringify({
-                    values: futSol.values,
-                    proven: futSol.proven,
-                    bound: Number.isFinite(futSol.upper) ? futSol.upper : futSol.objective,
-                })));
-                return (futPlan?.success && (futPlan.rate_per_second || 0) >= minRate) ? futPlan : null;
+                const runOnce = (inpJson, prob) => {
+                    const futSol = solveLp(highs, prob, {
+                        mip_rel_gap: tightGap ? (isRosterPlan ? 0.002 : 0.0005) : (isRosterPlan ? 0.005 : 0.002),
+                        mip_max_nodes: isRosterPlan ? 64 : 256,
+                        mip_heuristic_effort: 0.15,
+                        mip_pscost_minreliable: 2,
+                        mip_heuristic_run_feasibility_jump: false,
+                        ...(isRosterPlan ? { mip_allow_cut_separation_at_nodes: false } : {}),
+                    });
+                    if (!futSol) return { plan: null, usedRelax: false };
+                    const usedRelax = Boolean(prob.variable_keys?.some((k, i) => k.startsWith('pair_relax:') && futSol.values[i] > 0.5));
+                    if (usedRelax) return { plan: null, usedRelax: true };
+                    const futPlan = JSON.parse(pkg.exact_plan(inpJson, futStageJson, JSON.stringify({
+                        values: futSol.values,
+                        proven: futSol.proven,
+                        bound: Number.isFinite(futSol.upper) ? futSol.upper : futSol.objective,
+                    })));
+                    if (futPlan?.success && (futPlan.rate_per_second || 0) >= minRate) {
+                        return { plan: futPlan, usedRelax: false };
+                    }
+                    return { plan: null, usedRelax: !futPlan?.success };
+                };
+                const first = runOnce(candInpJson, candProb);
+                if (first.plan) return first.plan;
+                if (first.usedRelax) {
+                    const exactInpJson = JSON.stringify({ ...JSON.parse(candInpJson), relax_pair_coverage: false, relax_env_coverage: false });
+                    const exactProb = JSON.parse(pkg.exact_problem(exactInpJson, futStageJson));
+                    if (exactProb?.lp) return runOnce(exactInpJson, exactProb).plan;
+                }
+                return null;
             };
             if (!isRosterPlan) {
                 const lpSol = solveLpRelax(highs, futProb.lp, { mode: 'obj' });

@@ -398,12 +398,12 @@ export async function tryPriorityPlan(pkg,input,options={}) {
     const compactInput=collapsedInput.compact_dispatch ? collapsedInput : {...collapsedInput,compact_dispatch:true};
     let fastIncumbent=null;
     const prefixCache={};
-    if(!compactInput.relax_pair_coverage && (compactInput.roster || compactInput.level_up || compactInput.level_up_preview)) {
+    if(!compactInput.relax_pair_coverage) {
         const meta={usedPairRelax:false};
         const fast=await tryPriorityPlanOnce(pkg,{...compactInput,relax_pair_coverage:true},
             {...baseOpts,onIncumbent:options.onIncumbent ? p=>{fastIncumbent=p;} : undefined},meta,prefixCache);
         if(fast)return expand(fast);
-        // Relaxed pair coverage is a strict relaxation of exact pair coverage.
+        // Relaxed pair/env coverage is a strict relaxation of exact coverage.
         // If no solve ever used a relaxed pair variable (pair_relax = 0),
         // retrying with 400+ exact pair variables cannot succeed or tighten bounds.
         if(!meta.usedPairRelax){
@@ -912,10 +912,12 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
         const mergedLimits = extraLimits
             ? {...(siteCapacity?.limits ?? {}), ...extraLimits}
             : siteCapacity?.limits;
-        return applyRequiredSites(priority(mergedLimits || relaxReasons
+        const pruneElec = !activeInput.roster;
+        return applyRequiredSites(priority(mergedLimits || relaxReasons || pruneElec
             ? JSON.stringify({...input,always_running_recipes:[...recipes],restrict_to_checked_recipes:false,
                 ...(mergedLimits ? {recipe_site_limits:mergedLimits} : {}),
-                ...(relaxReasons ? {relax_min_reasons:true} : {})})
+                ...(relaxReasons ? {relax_min_reasons:true} : {}),
+                ...(pruneElec ? {prune_slower_electric:true} : {})})
             : payloadFor(recipes),currencyStage,currency),siteCapacity);
     };
     let siteSearch, verifiedIncomeValues, specFinish=null;
@@ -2046,8 +2048,13 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
             if (facilities.length) {
                 const broad={...input,recipe_switching_relaxation:true,
                     recipe_switching_facilities:facilities,recipe_switching_normal_only:false};
-                const modelFor=recipes=>priority(JSON.stringify({...broad,always_running_recipes:recipes,
-                    restrict_to_checked_recipes:false}),currencyStage,currency);
+                const modelFor=(recipes,extraLimits,relaxReasons=false)=>priority(JSON.stringify({...broad,
+                    always_running_recipes:recipes,
+                    restrict_to_checked_recipes:false,
+                    ...(!input.roster && recipes?.length ? {prune_slower_electric:true} : {}),
+                    ...(extraLimits ? {recipe_site_limits:extraLimits} : {}),
+                    ...(relaxReasons ? {relax_min_reasons:true} : {}),
+                }),currencyStage,currency);
                 shared=await fitWorkshopIncome(highs,workshopProof,fullIncome,modelFor,solve);
             }
         }
@@ -2055,8 +2062,9 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
         siteRound0Job=null;
         const isStepB = Boolean((skipStaffingRefine || activeInput.roster) && (activeInput.level_up || activeInput.level_up_preview));
         const relaxFast = Boolean(activeInput.relax_pair_coverage && (skipStaffingRefine || activeInput.roster));
+        const knownUpper = Number.isFinite(workshopProof?.upper) ? Math.min(upper, workshopProof.upper) : upper;
         siteSearch=shared ?? await searchProductionSites(highs,raw,fullIncome,scopedModel,solve,
-            {relativeGap: isStepB ? 0.005 : CURRENCY_RELATIVE_GAP, initialFloor:best?.objective??0, initialUpper:upper,
+            {relativeGap: isStepB ? 0.005 : CURRENCY_RELATIVE_GAP, initialFloor:best?.objective??0, initialUpper:knownUpper,
                 initialRound0:r0, maxNodesCap: relaxFast ? 256 : null,
                 stopOnDualStall:Boolean(isStepB || relaxFast)});
         if(r0 && !r0.ctrl.signal.aborted)r0.ctrl.abort();
@@ -2846,7 +2854,7 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
         const hasOwnedHF = pools.some(pool => !pool.reserve && pool.anchors.some(v =>
             p.variable_keys[v]?.startsWith('staff:Heat Furnace:')));
         if (tempModes.size >= 3 || (reserveHF && hasOwnedCU) || (reserveCU && hasOwnedHF)) {
-            const exactPayload = JSON.stringify({ ...JSON.parse(finalPayload), relax_pair_coverage: false });
+            const exactPayload = JSON.stringify({ ...JSON.parse(finalPayload), relax_pair_coverage: false, relax_env_coverage: true });
             const exactP = exact(exactPayload, request);
             if (exactP?.lp && exactP.variable_keys?.some(k => k.startsWith('pair:'))) {
                 const byKey = new Map(p.variable_keys.map((k, i) => [k, final.values[i]]));

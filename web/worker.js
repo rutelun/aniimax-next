@@ -289,7 +289,30 @@ async function exactPlanJson(pkg, payload, step = () => {}, first = () => {}, co
     return JSON.stringify(plan);
 }
 
+const PAIR_RELAX_RETRY = Symbol('pair_relax_retry');
+
 async function exactPlanJsonOnce(pkg, payload, step = () => {}, first = () => {}, comparison = null, deadline = null, initialSeed = null) {
+    const parsed = JSON.parse(payload);
+    if (!parsed.relax_pair_coverage && parsed.relax_env_coverage !== false && !comparison && !parsed.fixed_homeland) {
+        try {
+            return await exactPlanJsonCore(
+                pkg,
+                JSON.stringify({ ...parsed, relax_pair_coverage: true }),
+                step,
+                first,
+                comparison,
+                deadline,
+                initialSeed,
+                true,
+            );
+        } catch (error) {
+            if (error !== PAIR_RELAX_RETRY) throw error;
+        }
+    }
+    return exactPlanJsonCore(pkg, payload, step, first, comparison, deadline, initialSeed, false);
+}
+
+async function exactPlanJsonCore(pkg, payload, step = () => {}, first = () => {}, comparison = null, deadline = null, initialSeed = null, retryOnRelaxFallback = false) {
     const { exact_byproduct_problems, exact_priority_problem, exact_level_up_problem, exact_problem, exact_plan } = pkg;
     const input = JSON.parse(payload);
     if (input.recipe_switching_relaxation && input.roster && input.always_running_recipes?.length
@@ -501,6 +524,10 @@ async function exactPlanJsonOnce(pkg, payload, step = () => {}, first = () => {}
         // A repair fixes whole buildings. Only the parent solve can supply a
         // bound that later priorities may reuse across different buildings.
         result = keepProductionWitness(result,repaired);
+        if (retryOnRelaxFallback && result?.values
+            && problem.variable_keys?.some((k, i) => k.startsWith('pair_relax:') && result.values[i] > 0.5)) {
+            throw PAIR_RELAX_RETRY;
+        }
         if (result) { incumbent = result; incumbentKeys = problem.variable_keys; }
         if(result?.proven&&(problem.production_only||goal==='crop_variety')) {
             stageUpperBounds.set(boundKey,result.objective);
@@ -855,7 +882,10 @@ async function exactPlanJsonOnce(pkg, payload, step = () => {}, first = () => {}
             if (plan.success) solved = checkedStrict;
         }
     }
-    if (!plan.success) throw new Error(plan.error || 'the plan failed its check');
+    if (!plan.success) {
+        if (retryOnRelaxFallback) throw PAIR_RELAX_RETRY;
+        throw new Error(plan.error || 'the plan failed its check');
+    }
     step('check', 'done');
     return finish(plan);
 }

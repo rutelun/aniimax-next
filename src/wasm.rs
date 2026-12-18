@@ -736,7 +736,13 @@ pub struct JsPlanInput {
     #[serde(default)]
     pub relax_pair_coverage: bool,
     #[serde(default)]
+    pub relax_env_coverage: Option<bool>,
+    #[serde(default)]
     pub relax_work_posts: bool,
+    #[serde(default)]
+    pub relax_crew_units: bool,
+    #[serde(default)]
+    pub prune_slower_electric: bool,
     #[serde(default)]
     pub compact_dispatch: bool,
     #[serde(default)]
@@ -2687,7 +2693,10 @@ impl PreparedInput {
         facility_counts.set_recipe_switching_facilities(input.recipe_switching_facilities.clone());
         facility_counts.set_recipe_switching_max_electric_one(input.recipe_switching_max_electric_one.clone());
         facility_counts.set_relax_pair_coverage(input.relax_pair_coverage);
+        facility_counts.set_relax_env_coverage(input.relax_env_coverage.unwrap_or(input.relax_pair_coverage));
         facility_counts.set_relax_work_posts(input.relax_work_posts);
+        facility_counts.set_relax_crew_units(input.relax_crew_units);
+        facility_counts.set_prune_slower_electric(input.prune_slower_electric);
         facility_counts.set_compact_dispatch(input.compact_dispatch);
         facility_counts.set_relax_min_reasons(input.relax_min_reasons);
         facility_counts.set_quest_income_per_day(&input.quest_income_per_day);

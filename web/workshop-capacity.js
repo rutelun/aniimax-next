@@ -299,7 +299,7 @@ async function minimizeClimate(pkg,solve,problem,payload,stageJson,plan,values,{
         const hasOwnedHF=pools.some(pool=>!pool.reserve && pool.anchors.some(v=>
             curProblem.variable_keys[v]?.startsWith('staff:Heat Furnace:')));
         if(tempModes.size>=3 || (reserveHF && hasOwnedCU) || (reserveCU && hasOwnedHF)){
-            const exactPayload=JSON.stringify({...JSON.parse(curPayload),relax_pair_coverage:false});
+            const exactPayload=JSON.stringify({...JSON.parse(curPayload),relax_pair_coverage:false,relax_env_coverage:true});
             const exactP=JSON.parse(pkg.exact_problem(exactPayload,stageJson));
             if(exactP?.lp && exactP.variable_keys?.some(k=>k.startsWith('pair:'))){
                 const byKey=new Map(curProblem.variable_keys.map((k,i)=>[k,curValues[i]]));
@@ -333,6 +333,9 @@ async function minimizeClimate(pkg,solve,problem,payload,stageJson,plan,values,{
 }
 
 export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,progress=()=>{},evaluateBound,evaluateSolve}={}) {
+    if(input.relax_env_coverage===undefined && baseline?.comparison_seed?.keys?.some(k=>k.startsWith('environment:') && k.includes(':relaxed#'))){
+        input={...input,relax_env_coverage:true};
+    }
     const facilities=switchingWorkshops(input);
     // Upgrades are the only selected goal that consumes these unsold products.
     // With no upgrade the ordinary shift already optimizes the actual goals.

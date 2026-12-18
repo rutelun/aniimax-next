@@ -1419,7 +1419,10 @@ pub struct FacilityCounts {
     recipe_switching_facilities: Vec<String>,
     recipe_switching_max_electric_one: std::collections::HashSet<String>,
     relax_pair_coverage: bool,
+    relax_env_coverage: bool,
     relax_work_posts: bool,
+    relax_crew_units: bool,
+    prune_slower_electric: bool,
     compact_dispatch: bool,
     relax_min_reasons: bool,
 }
@@ -1476,7 +1479,10 @@ impl Default for FacilityCounts {
             recipe_switching_facilities: Vec::new(),
             recipe_switching_max_electric_one: std::collections::HashSet::new(),
             relax_pair_coverage: false,
+            relax_env_coverage: false,
             relax_work_posts: false,
+            relax_crew_units: false,
+            prune_slower_electric: false,
             compact_dispatch: false,
             relax_min_reasons: false,
         }
@@ -1518,12 +1524,36 @@ impl FacilityCounts {
         self.relax_pair_coverage
     }
 
+    pub fn set_relax_env_coverage(&mut self, enabled: bool) {
+        self.relax_env_coverage = enabled;
+    }
+
+    pub fn relax_env_coverage(&self) -> bool {
+        self.relax_env_coverage
+    }
+
     pub fn set_relax_work_posts(&mut self, enabled: bool) {
         self.relax_work_posts = enabled;
     }
 
     pub fn relax_work_posts(&self) -> bool {
         self.relax_work_posts
+    }
+
+    pub fn set_relax_crew_units(&mut self, enabled: bool) {
+        self.relax_crew_units = enabled;
+    }
+
+    pub fn relax_crew_units(&self) -> bool {
+        self.relax_crew_units
+    }
+
+    pub fn set_prune_slower_electric(&mut self, enabled: bool) {
+        self.prune_slower_electric = enabled;
+    }
+
+    pub fn prune_slower_electric(&self) -> bool {
+        self.prune_slower_electric
     }
 
     pub fn set_compact_dispatch(&mut self, enabled: bool) {
