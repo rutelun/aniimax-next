@@ -2284,3 +2284,120 @@ fn relax_crew_units_is_a_valid_upper_bound() {
     let relaxed_plan = solve_exact(&variants, "coins", &relaxed_counts, &modules, goal, None, None).unwrap();
     assert!(relaxed_plan.rate_per_second + 1e-6 >= exact_plan.rate_per_second);
 }
+
+#[test]
+fn relaxed_pair_coverage_reconstructs_exact_overlapping_pairs() {
+    use aniimax::exact::write_lp;
+    let mut scorching = walking_item("hot_crop", "Farmland", 10.0, "coins");
+    scorching.environment = Some("Scorching".into());
+    scorching.sell_value = 90.0;
+    let mut warm = walking_item("warm_crop", "Farmland", 10.0, "coins");
+    warm.environment = Some("Warm".into());
+    warm.sell_value = 80.0;
+    let mut cool = walking_item("cool_crop", "Woodland", 10.0, "coins");
+    cool.environment = Some("Cool".into());
+    cool.sell_value = 70.0;
+    let items = vec![scorching, warm, cool];
+    let modules = ModuleLevels::default();
+    let goal = Goal::Earn { floors: &[] };
+
+    let exact_counts = FacilityCounts::only(&[
+        ("Farmland", 16, 1),
+        ("Woodland", 8, 1),
+        ("Heat Furnace", 1, 1),
+        ("Cooling Unit", 1, 1),
+    ]);
+    let exact_lp = write_lp(&items, "coins", &exact_counts, &modules, goal);
+    let exact_pairs = exact_lp.variable_keys.iter().filter(|k| k.starts_with("pair:")).count();
+
+    let mut relaxed_counts = exact_counts.clone();
+    relaxed_counts.set_relax_pair_coverage(true);
+    relaxed_counts.set_relax_env_coverage(true);
+    let relaxed_lp = write_lp(&items, "coins", &relaxed_counts, &modules, goal);
+    let relaxed_pairs = relaxed_lp.variable_keys.iter().filter(|k| k.starts_with("pair_relax:")).count();
+    assert!(exact_pairs >= 5, "expected exact pair options, got {exact_pairs}");
+    assert!(relaxed_pairs >= 1, "expected pair_relax variable");
+    assert!(relaxed_lp.variable_keys.iter().any(|k| k.starts_with("pair_alloc:")));
+
+    let exact_plan = solve_exact(&items, "coins", &exact_counts, &modules, goal, None, None).unwrap();
+    let relaxed_plan = solve_exact(&items, "coins", &relaxed_counts, &modules, goal, None, None).unwrap();
+    assert!((relaxed_plan.rate_per_second - exact_plan.rate_per_second).abs() < 1e-6);
+    check_plan(&relaxed_plan, &items, "coins", &exact_counts, &modules, None).unwrap();
+}
+
+#[test]
+fn relax_crew_units_pools_resident_variants_as_valid_upper_bound() {
+    use aniimax::exact::write_lp;
+    let mut ore = walking_item("ore_a", "Mine", 10.0, "coins");
+    ore.sell_value = 100.0;
+    let items = vec![ore];
+    let mut reqs = aniimax::models::AniimoRequirements::default();
+    reqs.insert("ore_a", "Earth", 1);
+    let mut crew = aniimax::models::Crew {
+        members: vec![
+            aniimax::models::RosterAniimo { count: 1, abilities: [("Earth".into(), 3)].into(), ..Default::default() },
+            aniimax::models::RosterAniimo { count: 1, abilities: [("Earth".into(), 2)].into(), ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    crew.residents.insert("Mine".into());
+    let variants = aniimax::models::crew_variants(items, &crew, &reqs, &Default::default());
+    let mut counts = FacilityCounts::only(&[("Mine", 2, 1)]);
+    counts.set_crew(crew);
+    let modules = ModuleLevels::default();
+    let goal = Goal::Earn { floors: &[] };
+
+    let mut relaxed_counts = counts.clone();
+    relaxed_counts.set_relax_crew_units(true);
+    let relaxed_lp = write_lp(&variants, "coins", &relaxed_counts, &modules, goal);
+    assert!(relaxed_lp.variable_keys.iter().any(|k| k.starts_with("pooled_units:Mine:ore_a#")));
+
+    let exact_plan = solve_exact(&variants, "coins", &counts, &modules, goal, None, None).unwrap();
+    let relaxed_plan = solve_exact(&variants, "coins", &relaxed_counts, &modules, goal, None, None).unwrap();
+    assert!(
+        relaxed_plan.rate_per_second + 1e-6 >= exact_plan.rate_per_second,
+        "exact={} relaxed={}\nLP:\n{}",
+        exact_plan.rate_per_second,
+        relaxed_plan.rate_per_second,
+        relaxed_lp.lp
+    );
+}
+
+#[test]
+fn joint_multi_stage_prunes_dead_inventory_variables() {
+    use aniimax::exact::{write_multi_stage_lp, MultiStageSpec};
+    let Some(items) = load_items() else { return };
+    let counts1 = FacilityCounts::only(&[("Farmland", 4, 1)]);
+    let counts2 = FacilityCounts::only(&[("Farmland", 6, 1), ("Carousel Mill", 1, 2)]);
+    let modules = ModuleLevels::default();
+    let stages = vec![
+        MultiStageSpec {
+            items: &items,
+            currency: "coins",
+            facility_counts: &counts1,
+            module_levels: &modules,
+            floors: Vec::new(),
+            duration_days: 2.0,
+            rv_cost: vec![("wheat".into(), 50.0)],
+            rv_and_upgrade_coins: 0.0,
+            relax_work_posts: false,
+        },
+        MultiStageSpec {
+            items: &items,
+            currency: "coins",
+            facility_counts: &counts2,
+            module_levels: &modules,
+            floors: Vec::new(),
+            duration_days: 3.0,
+            rv_cost: vec![("wheatmeal".into(), 50.0)],
+            rv_and_upgrade_coins: 0.0,
+            relax_work_posts: false,
+        },
+    ];
+    let prob = write_multi_stage_lp(&stages, None, &[]);
+    assert!(prob.variable_keys.iter().any(|k| k == "inv0:wheat"), "stage 0 should carry wheat");
+    assert!(
+        !prob.variable_keys.iter().any(|k| k == "inv0:wheatmeal"),
+        "stage 0 cannot produce or carry in wheatmeal, so inv0:wheatmeal should be pruned"
+    );
+}

@@ -130,20 +130,58 @@ function solveBoundedMax(highs,problem,cutoff,{stopOnFeasible=false}={}) {
         const origIntegrality=lpData.integrality.slice();
         const integerCols=[];
         for(let i=0;i<numCols;i++)if(origIntegrality[i]===1)integerCols.push(i);
-        // Solve LP relaxation first; when a baseline cutoff exists, iteratively
-        // fix integer bounds whose reduced cost strictly exceeds (LP - cutoff).
-        if(integerCols.length){
+        // Solve LP relaxation first when a baseline cutoff exists; iteratively
+        // fix integer and continuous bounds whose reduced cost strictly exceeds (LP - cutoff).
+        if(cutoff>0 && integerCols.length){
             model.changeColsIntegrality({kind:'set',indices:integerCols},integerCols.map(()=>0));
-        }
-        model.options.set({primal_feasibility_tolerance:1e-9,dual_feasibility_tolerance:1e-9});
-        model.run();
-        const lpStatus=model.getModelStatus();
-        if(lpStatus===statuses.infeasible)return {provedBelow:true};
-        if(lpStatus===statuses.optimal){
-            const lpObj=model.getObjectiveValue();
-            if(!(lpObj>0) || (cutoff>0 && lpObj<=cutoff))return {provedBelow:true};
-        }
-        if(integerCols.length){
+            model.options.set({primal_feasibility_tolerance:1e-9,dual_feasibility_tolerance:1e-9});
+            const curLower=lpData.colLower.slice();
+            const curUpper=lpData.colUpper.slice();
+            for(let rcfRound=0;rcfRound<2;rcfRound++){
+                model.run();
+                const lpStatus=model.getModelStatus();
+                if(lpStatus===statuses.infeasible)return {provedBelow:true};
+                if(lpStatus!==statuses.optimal)break;
+                const lpObj=model.getObjectiveValue();
+                if(!(lpObj>0) || lpObj<=cutoff)return {provedBelow:true};
+                const gap=lpObj-cutoff;
+                const sol=model.getSolution();
+                const colVal=sol?.colValue,colDual=sol?.colDual;
+                if(!colVal || !colDual)break;
+                const chgIdx=[],chgLo=[],chgHi=[];
+                let intTightened=0;
+                for(let i=0;i<numCols;i++){
+                    const lo=curLower[i],hi=curUpper[i];
+                    if(hi<=lo+1e-9)continue;
+                    const val=colVal[i],rc=colDual[i];
+                    if(origIntegrality[i]===1){
+                        if(val<=lo+1e-7 && rc<-1e-7){
+                            const newHi=Math.max(lo,Math.floor(lo+(gap+1e-6)/(-rc)));
+                            if(newHi<hi){
+                                curUpper[i]=newHi;
+                                chgIdx.push(i);chgLo.push(lo);chgHi.push(newHi);
+                                intTightened++;
+                            }
+                        }else if(Number.isFinite(hi) && val>=hi-1e-7 && rc>1e-7){
+                            const newLo=Math.min(hi,Math.ceil(hi-(gap+1e-6)/rc));
+                            if(newLo>lo){
+                                curLower[i]=newLo;
+                                chgIdx.push(i);chgLo.push(newLo);chgHi.push(hi);
+                                intTightened++;
+                            }
+                        }
+                    }else if(val<=lo+1e-7 && rc<-1e-7){
+                        const newHi=Math.max(lo,lo+(gap+1e-5)/(-rc));
+                        if(newHi<hi*0.99){
+                            curUpper[i]=newHi;
+                            chgIdx.push(i);chgLo.push(lo);chgHi.push(newHi);
+                        }
+                    }
+                }
+                if(!intTightened)break;
+                model.changeColsBounds({kind:'set',indices:chgIdx},chgLo,chgHi);
+                if(intTightened<Math.max(5,integerCols.length*0.05))break;
+            }
             model.changeColsIntegrality({kind:'set',indices:integerCols},integerCols.map(()=>1));
         }
         const runMip=()=>{
@@ -157,7 +195,7 @@ function solveBoundedMax(highs,problem,cutoff,{stopOnFeasible=false}={}) {
             }});
         };
         runMip();
-        if(model.getModelStatus()===statuses.infeasible){
+        if(model.getModelStatus()===statuses.infeasible && !(model.info.get('mip_node_count')>0)){
             model.options.set({presolve:'off'});
             runMip();
         }

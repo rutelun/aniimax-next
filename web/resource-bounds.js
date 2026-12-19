@@ -52,3 +52,103 @@ export function resourceBounds(highs, problem, witness) {
         return {upper,score,pricedColumns:rows.length-required,problem:rows.length?{...problem,lp:withRows(problem.lp)}:problem};
     }finally{model.dispose();}
 }
+
+// Exact reduced-cost variable fixing (RCF) from a proven scalar objective floor.
+// Tightens integer and continuous bounds directly in the LP Bounds section without
+// requiring an aligned witness vector. Any solution strictly beating `floorScore`
+// is mathematically preserved; if `upper <= floorScore`, returns `{ provenBelow: true }`.
+export function resourceBoundsFromFloor(highs, problem, floorScore) {
+    if (!highs?.createModel || !problem?.lp || !Number.isFinite(floorScore) || !(floorScore > 0)) return null;
+    const genIdx = problem.lp.indexOf('\nGeneral\n');
+    const bndIdx = problem.lp.indexOf('\nBounds\n');
+    if (genIdx < 0 || bndIdx < 0 || bndIdx > genIdx) return null;
+    const pureLp = problem.lp.slice(0, genIdx) + '\nEnd\n';
+    const model = highs.createModel({ format: 'lp', data: pureLp });
+    try {
+        const statuses = highs.constants.modelStatus;
+        model.options.set({ primal_feasibility_tolerance: 1e-8, dual_feasibility_tolerance: 1e-8, simplex_strategy: 1 });
+        const lpData = model.getLp();
+        const numCols = lpData.numCols;
+        const colIdxByVar = new Map();
+        const varByColIdx = new Int32Array(numCols);
+        for (let i = 0; i < numCols; i++) {
+            const v = Number(model.getColName(i).slice(1));
+            varByColIdx[i] = v;
+            colIdxByVar.set(v, i);
+        }
+        const intVars = new Set(Array.from(problem.lp.slice(genIdx).matchAll(/\bx(\d+)\b/g), m => Number(m[1])));
+        const curLo = lpData.colLower.slice();
+        const curHi = lpData.colUpper.slice();
+        const tieMargin = problem.production_only
+            ? 1e-6 * Math.max(1, Math.abs(floorScore))
+            : Math.max(0.02, 2e-4 * Math.abs(floorScore));
+        const safeFloor = floorScore - tieMargin;
+        let upper = Infinity;
+        let totalPriced = 0;
+        let intPriced = 0;
+        for (let round = 0; round < 2; round++) {
+            model.run();
+            const st = model.getModelStatus();
+            if (st === statuses.infeasible) return { provenBelow: true, upper: -Infinity, pricedColumns: totalPriced };
+            if (st !== statuses.optimal) return null;
+            upper = model.getObjectiveValue();
+            if (!Number.isFinite(upper)) return null;
+            if (upper <= safeFloor - 1e-7) return { provenBelow: true, upper, pricedColumns: totalPriced };
+            const gap = Math.max(0, upper - safeFloor) + 1e-6 * Math.max(1, Math.abs(upper));
+            const sol = model.getSolution();
+            const colVal = sol?.colValue, colDual = sol?.colDual;
+            if (!colVal || !colDual) break;
+            const chgIdx = [], chgLo = [], chgHi = [];
+            let roundInts = 0;
+            for (let i = 0; i < numCols; i++) {
+                const lo = curLo[i], hi = curHi[i];
+                if (hi <= lo + 1e-9) continue;
+                const val = colVal[i], rc = colDual[i];
+                const isInt = intVars.has(varByColIdx[i]);
+                if (isInt) {
+                    if (val <= lo + 1e-7 && rc < -1e-7) {
+                        const newHi = Math.max(lo, Math.floor(lo + (gap + 1e-6) / (-rc)));
+                        if (newHi < hi) {
+                            curHi[i] = newHi;
+                            chgIdx.push(i); chgLo.push(lo); chgHi.push(newHi);
+                            roundInts++;
+                        }
+                    } else if (Number.isFinite(hi) && val >= hi - 1e-7 && rc > 1e-7) {
+                        const newLo = Math.min(hi, Math.ceil(hi - (gap + 1e-6) / rc));
+                        if (newLo > lo) {
+                            curLo[i] = newLo;
+                            chgIdx.push(i); chgLo.push(newLo); chgHi.push(hi);
+                            roundInts++;
+                        }
+                    }
+                } else if (val <= lo + 1e-7 && rc < -1e-7) {
+                    const newHi = Math.max(lo, lo + (gap + 1e-5) / (-rc));
+                    if (newHi < hi * 0.99) {
+                        curHi[i] = newHi;
+                        chgIdx.push(i); chgLo.push(lo); chgHi.push(newHi);
+                    }
+                }
+            }
+            if (!chgIdx.length) break;
+            totalPriced += chgIdx.length;
+            intPriced += roundInts;
+            model.changeColsBounds({ kind: 'set', indices: chgIdx }, chgLo, chgHi);
+            if (roundInts < Math.max(8, intVars.size * 0.05)) break;
+        }
+        if (intPriced === 0 && totalPriced < 20) return { provenBelow: false, upper, pricedColumns: 0, problem };
+        const bndLines = problem.lp.slice(bndIdx + 8, genIdx).split('\n').map(line => {
+            const m = line.match(/\bx(\d+)\b/);
+            if (!m) return line;
+            const v = Number(m[1]);
+            const ci = colIdxByVar.get(v);
+            if (ci == null) return line;
+            const lo = curLo[ci], hi = curHi[ci];
+            if (lo === lpData.colLower[ci] && hi === lpData.colUpper[ci]) return line;
+            return Number.isFinite(hi) ? ` ${lo} <= x${v} <= ${hi}` : ` x${v} >= ${lo}`;
+        });
+        const newLp = problem.lp.slice(0, bndIdx + 8) + bndLines.join('\n') + problem.lp.slice(genIdx);
+        return { provenBelow: false, upper, pricedColumns: totalPriced, intPriced, problem: { ...problem, lp: newLp } };
+    } finally {
+        model.dispose();
+    }
+}

@@ -96,12 +96,15 @@ function prepareFitCapacity(pkg,trial,baseline,background,demand,moving,mode,sta
     const rows=[],pace=problem.variable_keys.indexOf('pace#0');
     if(pace<0)return null;
     const rateColumns=new Map(),movingRecipes=new Set(moving.flatMap(f=>materialChains[f]));
+    const activeFacilities=new Set(moving),activeRecipeKeys=new Set();
     const retained=(key,recipe)=>materialChains[catalog.get(recipe)?.facility]?original.get(key):source.get(key);
     for(const [v,name,facility,,electric,seconds] of problem.recipe_options){
         const key=problem.variable_keys[v];
         if(!moving.includes(facility)){
             const rate=retained(key,name)??0;
             if(rate>0){
+                activeFacilities.add(facility);
+                if(key.startsWith('rate:'))activeRecipeKeys.add(key.slice(5).replace(/#\d+$/,''));
                 // The reported incumbent can contain rounded background rates.
                 rows.push(' source_lo_'+v+': x'+v+' >= '+Math.max(0,rate-1e-9),
                     ' source_hi_'+v+': x'+v+' <= '+(rate+1e-9));
@@ -121,6 +124,14 @@ function prepareFitCapacity(pkg,trial,baseline,background,demand,moving,mode,sta
     for(const [v,key] of problem.variable_keys.entries()){
         if(/^(environment:|pair:|pair_relax:|staff:)/.test(key) && !key.startsWith('staff:Crackle Generator:')){
             rows.push(' fixed_post_'+v+': x'+v+' = '+Math.round(source.get(key)??0));
+        }else if(key.startsWith('post:facility:')){
+            const m=/^post:facility:([^:]+):/.exec(key);
+            if(m && !activeFacilities.has(m[1]))rows.push(' fixed_post_'+v+': x'+v+' = 0');
+        }else if(key.startsWith('post:')){
+            const m=/^post:(.+?):(?:owned|reserve):/.exec(key);
+            if(m && !movingRecipes.has(m[1].split('__')[0]) && !activeRecipeKeys.has(m[1])){
+                rows.push(' fixed_post_'+v+': x'+v+' = 0');
+            }
         }
     }
     if(mode!=='fixed'){
@@ -158,9 +169,10 @@ function prepareFitCapacity(pkg,trial,baseline,background,demand,moving,mode,sta
 function finishFitCapacity(pkg,highs,prep,speedValues,trial,background,demand,mode,stage,catalog) {
     if(!prep || !speedValues)return null;
     const {payload,stageJson,problem,pace,rateColumns,lp,currency,priorities}=prep;
+    const solvedOk=r=>['Optimal','Objective target reached','Gap target reached'].includes(r.Status);
     const run=(lpStr,seed)=>{
         let result=solveWithIncumbent(highs,{...problem,lp:lpStr},options,seed,false);
-        if(result.Status==='Infeasible')
+        if(result.Status==='Infeasible' && !(result.Nodes>0))
             result=solveWithIncumbent(highs,{...problem,lp:lpStr},{...options,presolve:'off'},seed,false);
         return result;
     };
@@ -182,7 +194,7 @@ function finishFitCapacity(pkg,highs,prep,speedValues,trial,background,demand,mo
     const finalLp=addRows(lp,finishing);
     const second=run(finalLp,seed);
     const candidates=[];
-    if(second.Status==='Optimal')candidates.push(read(second));
+    if(solvedOk(second) && second.Columns)candidates.push(read(second));
     candidates.push(seed);
     for(const rawValues of candidates){
         const values=polishSolution(highs,{...problem,lp:finalLp},{values:rawValues}).values;
@@ -205,13 +217,20 @@ function finishFitCapacity(pkg,highs,prep,speedValues,trial,background,demand,mo
     return null;
 }
 
-function fitCapacity(pkg,highs,trial,baseline,background,demand,moving,mode,stage,catalog,problem) {
+function fitCapacity(pkg,highs,trial,baseline,background,demand,moving,mode,stage,catalog,problem,minPace=null) {
     const prep=prepareFitCapacity(pkg,trial,baseline,background,demand,moving,mode,stage,catalog,problem);
     if(!prep)return null;
-    let speed=solveWithIncumbent(highs,{...prep.problem,lp:prep.fastest},options,undefined,false);
-    if(speed.Status==='Infeasible')
-        speed=solveWithIncumbent(highs,{...prep.problem,lp:prep.fastest},{...options,presolve:'off'},undefined,false);
-    if(speed.Status!=='Optimal'||!(speed.ObjectiveValue>0))return null;
+    const hasFloor=Number.isFinite(minPace) && minPace>1e-9;
+    const fastestLp=hasFloor
+        ? addRows(prep.fastest,[` pace_floor: x${prep.pace} >= ${Math.max(0,minPace-1e-10)}`])
+        : prep.fastest;
+    const speedModel={...prep.problem,lp:fastestLp};
+    const speedOpts={...options,...(hasFloor ? {minDual:minPace-1e-9} : {})};
+    let speed=solveWithIncumbent(highs,speedModel,speedOpts,undefined,false);
+    if(speed.Status==='Infeasible' && !(speed.Nodes>0))
+        speed=solveWithIncumbent(highs,speedModel,{...speedOpts,presolve:'off'},undefined,false);
+    if(!['Optimal','Objective target reached','Gap target reached'].includes(speed.Status)||!speed.Columns||!(speed.ObjectiveValue>0))return null;
+    if(hasFloor && speed.ObjectiveValue<minPace-1e-9)return null;
     const seed=prep.problem.variable_keys.map((_,v)=>speed.Columns['x'+v]?.Primal??0);
     return finishFitCapacity(pkg,highs,prep,seed,trial,background,demand,mode,stage,catalog);
 }
@@ -345,7 +364,7 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
     const solve=async(model,settings,_,warm)=>{
         const opts=planSearchOptions(settings??{});
         let r=solveWithIncumbent(highs,model,opts,warm,false);
-        if(r.Status==='Infeasible' && opts.presolve!=='off'){
+        if(r.Status==='Infeasible' && opts.presolve!=='off' && !(r.Nodes>0)){
             const retryOpts=opts.mip_max_nodes<=1 && opts.mipIterations==null
                 ? {...opts,presolve:'off',mipIterations:opts.incumbentIterations??6000}
                 : {...opts,presolve:'off'};
@@ -432,8 +451,21 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
             }
             return verified;
         };
+        const currency=input.currency??'coins',curIdx=priorities.indexOf(currency);
+        const currentMinPace=()=>{
+            const bestSec=best?.level_up_preview?.seconds;
+            if(!Number.isFinite(bestSec)||!(bestSec>0)||rv<0)return null;
+            if(curIdx>=0 && curIdx<rv && (background.rate_per_second??0)>(best.rate_per_second??0)+1e-5)return null;
+            const bgFloors=new Map(background.comparison_goals?.floors??[]);
+            const bestFloors=new Map(best.comparison_goals?.floors??[]);
+            for(const p of earlier){
+                if(p===currency)continue;
+                if((bgFloors.get(p)??0)>(bestFloors.get(p)??0)+1e-5)return null;
+            }
+            return DAY/bestSec;
+        };
         const consider=async(trial,facs,mode,problem)=>{
-            const draft=fitCapacity(pkg,highs,trial,baseline,background,demand,facs,mode,stage,catalog,problem);
+            const draft=fitCapacity(pkg,highs,trial,baseline,background,demand,facs,mode,stage,catalog,problem,currentMinPace());
             return accept(draft,trial,facs,problem);
         };
         await consider(fixed,moving,'fixed',fixedProblem);
