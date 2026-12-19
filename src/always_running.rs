@@ -105,10 +105,10 @@ fn pool_availability(model: &mut Model, mut factors: Vec<usize>, relax_reasons: 
     envelope.extend(factors.iter().map(|&factor|(factor,-1.0)));
     model.constrain(envelope,ComparisonOp::Le,0.0);
     let mut reasons=Vec::new();
-    for factor in factors {
+    for (idx, factor) in factors.iter().copied().enumerate() {
         model.constrain(vec![(maximum,1.0),(factor,-1.0)],ComparisonOp::Ge,0.0);
         if !relax_reasons {
-            let chosen=variable(model,true,1.0);reasons.push((chosen,1.0));
+            let chosen=variable(model,idx + 1 < factors.len(),1.0);reasons.push((chosen,1.0));
             model.constrain(vec![(maximum,1.0),(factor,-1.0),(chosen,1.0)],ComparisonOp::Le,1.0);
         }
     }
@@ -281,20 +281,21 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
         let max = model.bounds[units].1;
         let selected = &rates_by_site[&site_key(recipe)];
         let load: Vec<_> = selected.iter().map(|(r,v)|(*v,r.production_time)).collect();
-        let mut factors: Vec<usize> = recipe.raw_materials.iter().flatten()
+        let mut base_factors: Vec<usize> = recipe.raw_materials.iter().flatten()
             .filter_map(|name|resources.get(name.as_str()).copied()).collect();
         if recipe.season.is_some_and(|s|s.seed_cost > 0.0) {
-            if let Some(factor) = season { factors.push(factor); }
+            if let Some(factor) = season { base_factors.push(factor); }
         }
+        let mut worker_factors: Vec<usize> = Vec::new();
         // Permanent residents produce throughout their occupied shift; their
         // reservation is not a reason for lowering their own production.
         if recipe.raw_materials.is_some() && !counts.crew().is_some_and(|c|c.residents.contains(&recipe.facility)) {
             if counts.dispatch_production(recipe) {
                 let policy = counts.dispatch(recipe, "Production").unwrap();
-                factors.extend(policy.iter().filter(|p|p.share>0.0)
+                worker_factors.extend(policy.iter().filter(|p|p.share>0.0)
                     .filter_map(|p|workers.get(&p.member).copied()));
             } else if let Some(member) = recipe.crew {
-                if let Some(&factor) = workers.get(&member) { factors.push(factor); }
+                if let Some(&factor) = workers.get(&member) { worker_factors.push(factor); }
             }
         }
         let mut support=BTreeMap::<String,Vec<usize>>::new();
@@ -314,24 +315,33 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
         }
         let relax_reasons = counts.relax_min_reasons();
         for (ability,mut pool) in support {
-            if counts.dispatch(recipe,&ability).is_some() { factors.extend(pool); }
+            if counts.dispatch(recipe,&ability).is_some() { worker_factors.extend(pool); }
             else {
                 pool.sort_unstable();pool.dedup();
                 let factor=*support_factors.entry(pool.clone()).or_insert_with(||pool_availability(model,pool,relax_reasons));
-                factors.push(factor);
+                worker_factors.push(factor);
             }
         }
-        factors.retain(|&v|model.bounds[v].0!=1.0);
+        base_factors.retain(|&v|model.bounds[v].0!=1.0);
+        base_factors.sort_unstable();
+        base_factors.dedup();
+        worker_factors.retain(|&v|model.bounds[v].0!=1.0 && !base_factors.contains(&v));
+        worker_factors.sort_unstable();
+        worker_factors.dedup();
+        let mut factors: Vec<usize> = Vec::with_capacity(base_factors.len() + worker_factors.len());
+        factors.extend_from_slice(&base_factors);
+        factors.extend_from_slice(&worker_factors);
+        factors.sort_unstable();
+        factors.dedup();
         if factors.is_empty() {
             let mut terms=load; terms.push((units,-1.0));
             model.constrain(terms,ComparisonOp::Eq,0.0);
             continue;
         }
-        factors.sort_unstable();
-        factors.dedup();
         for &factor in &factors {
             shared_loads.entry((&recipe.facility,factor)).or_default().extend_from_slice(&load);
         }
+        let units_int = model.integer[units];
         // A single physical building already supplies the activation binary.
         // Avoid introducing a product column and three product constraints for
         // each ingredient when conditional bounds express the same minimum.
@@ -344,14 +354,17 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
             envelope.extend(factors.iter().map(|&factor|(factor,-1.0)));
             model.constrain(envelope,ComparisonOp::Ge,-(factors.len() as f64));
             let mut reasons=Vec::new();
-            for factor in factors.iter().copied() {
+            for (idx, factor) in factors.iter().copied().enumerate() {
                 let mut upper=load.clone();upper.push((factor,-1.0));
                 model.constrain(upper.clone(),ComparisonOp::Le,0.0);
                 if factors.len() == 1 {
                     upper.push((units, -1.0));
                     model.constrain(upper, ComparisonOp::Ge, -1.0);
                 } else if !relax_reasons {
-                    let reason = variable(model, true, 1.0);
+                    // Since sum(reasons) == units and units is integer, the last
+                    // selector is automatically binary from the equality row.
+                    let is_int = !units_int || idx + 1 < factors.len();
+                    let reason = variable(model, is_int, 1.0);
                     upper.push((reason, -1.0));
                     model.constrain(upper, ComparisonOp::Ge, -1.0);
                     reasons.push((reason, 1.0));
@@ -363,25 +376,41 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
             }
             continue;
         }
-        let minimum=if factors.len()==1 { factors[0] } else {
-            *minimum_factors.entry(factors.clone()).or_insert_with(|| {
-                let minimum=variable(model,false,1.0);
-                let mut envelope=vec![(minimum,1.0)];
-                envelope.extend(factors.iter().map(|&factor|(factor,-1.0)));
-                model.constrain(envelope,ComparisonOp::Ge,1.0-factors.len() as f64);
-                let mut reasons=Vec::new();
-                for factor in factors {
-                    model.constrain(vec![(minimum,1.0),(factor,-1.0)],ComparisonOp::Le,0.0);
+        let get_or_build_min = |model: &mut Model<'a>, cache: &mut BTreeMap<Vec<usize>, usize>, list: Vec<usize>| -> usize {
+            if list.len() == 1 { return list[0]; }
+            *cache.entry(list.clone()).or_insert_with(|| {
+                let minimum = variable(model, false, 1.0);
+                let mut envelope = vec![(minimum, 1.0)];
+                envelope.extend(list.iter().map(|&factor| (factor, -1.0)));
+                model.constrain(envelope, ComparisonOp::Ge, 1.0 - list.len() as f64);
+                let mut reasons = Vec::new();
+                for (idx, factor) in list.iter().copied().enumerate() {
+                    model.constrain(vec![(minimum, 1.0), (factor, -1.0)], ComparisonOp::Le, 0.0);
                     if !relax_reasons {
-                        let reason=variable(model,true,1.0);reasons.push((reason,1.0));
-                        model.constrain(vec![(minimum,1.0),(factor,-1.0),(reason,-1.0)],ComparisonOp::Ge,-1.0);
+                        // sum(reasons) == 1 forces the last [0,1] selector to be binary.
+                        let reason = variable(model, idx + 1 < list.len(), 1.0);
+                        reasons.push((reason, 1.0));
+                        model.constrain(vec![(minimum, 1.0), (factor, -1.0), (reason, -1.0)], ComparisonOp::Ge, -1.0);
                     }
                 }
                 if !relax_reasons {
-                    model.constrain(reasons,ComparisonOp::Eq,1.0);
+                    model.constrain(reasons, ComparisonOp::Eq, 1.0);
                 }
                 minimum
             })
+        };
+        // Factor shared ingredient/season minimum once across all __by<member> variants
+        // of a recipe so each worker variant only needs min(ing_min, worker_factors).
+        let minimum = if !relax_reasons && base_factors.len() >= 2 && !worker_factors.is_empty() {
+            let ing_min = get_or_build_min(model, &mut minimum_factors, base_factors);
+            let mut combined = Vec::with_capacity(1 + worker_factors.len());
+            combined.push(ing_min);
+            combined.extend_from_slice(&worker_factors);
+            combined.sort_unstable();
+            combined.dedup();
+            get_or_build_min(model, &mut minimum_factors, combined)
+        } else {
+            get_or_build_min(model, &mut minimum_factors, factors)
         };
         if relax_reasons {
             // During relaxed economic bound / draft / Lagrangian passes, use the valid linear
@@ -396,16 +425,23 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
         }
         // Bounded binary decomposition: bit weights sum to exactly `max` instead
         // of overshooting up to 2*max-1, tightening the LP relaxation.
-        let mut bits=Vec::new();
-        let mut rem=max.round() as u32;
-        let mut weight=1u32;
+        // Because `units` is integer and the smallest bit has weight 1, `b_0 = units - sum(w_i * b_i)`
+        // is automatically binary from the equality row and needs no `integer=true`.
+        let mut weights = Vec::new();
+        let mut rem = max.round() as u32;
+        let mut weight = 1u32;
         while rem > 0 {
             let w = weight.min(rem);
-            bits.push((variable(model,true,1.0), f64::from(w)));
+            weights.push(w);
             rem -= w;
             weight = weight.saturating_mul(2);
         }
-        bits.sort_by(|a, b| a.1.total_cmp(&b.1));
+        weights.sort_unstable();
+        let mut bits = Vec::with_capacity(weights.len());
+        for (idx, w) in weights.into_iter().enumerate() {
+            let is_int = !(units_int && idx == 0 && w == 1);
+            bits.push((variable(model, is_int, 1.0), f64::from(w)));
+        }
         for pair in bits.windows(2) {
             if (pair[0].1 - pair[1].1).abs() < 1e-9 {
                 model.constrain(vec![(pair[0].0, 1.0), (pair[1].0, -1.0)], ComparisonOp::Ge, 0.0);

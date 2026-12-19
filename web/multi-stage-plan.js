@@ -2834,6 +2834,9 @@ async function solveJointMilpContinuous({
     let ercBgPromise = null;
     let ercBgDone = false;
     let ercBgResult = null;
+    let ercPrimalPromise = null;
+    let ercPrimalDone = false;
+    let ercPrimalResult = null;
     let ercInfraOpts = null;
     const rushDaysTotalForPath = stageSpecs.reduce((s, st) => s + (st.days || 0), 0);
     const rosterMembersList = cleanBase.roster?.members;
@@ -3004,32 +3007,62 @@ async function solveJointMilpContinuous({
                         mipRelGap: 0.01,
                         mipIterations: 45000,
                     };
-                    ercFastPromise = evaluateCounts({ ...fullJointProb, production_only: true }, ercFastOpts)
+                    const ercProbSnap = { ...fullJointProb, production_only: true };
+                    ercFastPromise = evaluateCounts(ercProbSnap, ercFastOpts)
                         .catch(() => null);
                     ercBgDone = false;
                     ercBgResult = null;
-                    ercBgDone = false;
-                    ercBgResult = null;
-                    const ercProbSnap = { ...fullJointProb, production_only: true };
                     const ercInfraSnap = {
                         ...ercInfraOpts,
                         speedSplit: true,
                         includeInfra: true,
                         includePower: false,
                         maxNodes: jointStages.length >= 5 ? 256 : 384,
-                        mipHeuristicEffort: 0.02,
+                        mipHeuristicEffort: 0,
                         mipRelGap: 0.0005,
                         mipIterations: 150000,
                     };
-                    const ercNoInfraSnap = { ...ercInfraOpts, speedSplit: true, includeInfra: false, includePower: true, maxNodes: 512, mipHeuristicEffort: 0, mipRelGap: 0.0005, mipIterations: 180000 };
+                    const ercNoInfraSnap = {
+                        ...ercInfraOpts,
+                        speedSplit: true,
+                        includeInfra: false,
+                        includePower: true,
+                        maxNodes: 512,
+                        mipHeuristicEffort: 0,
+                        mipRelGap: 0.0005,
+                        mipIterations: 180000,
+                    };
+                    const ercPrimalPowerSnap = {
+                        ...ercInfraOpts,
+                        speedSplit: false,
+                        includeInfra: false,
+                        includePower: true,
+                        maxNodes: 128,
+                        mipHeuristicEffort: 0.15,
+                        mipRelGap: 0.0005,
+                        mipIterations: 60000,
+                    };
                     const pInfra = evaluateCounts(ercProbSnap, ercInfraSnap).catch(() => null);
                     const pNoInfra = evaluateCounts(ercProbSnap, ercNoInfraSnap).catch(() => null);
+                    ercPrimalDone = false;
+                    ercPrimalResult = null;
+                    ercPrimalPromise = (jointStages.length >= 5
+                        ? evaluateCounts(ercProbSnap, ercPrimalPowerSnap).catch(() => null)
+                        : ercFastPromise.then(() =>
+                            evaluateCounts(ercProbSnap, ercPrimalPowerSnap).catch(() => null)
+                        )
+                    ).then(r => {
+                        ercPrimalDone = true;
+                        ercPrimalResult = r;
+                        return r;
+                    });
                     ercBgPromise = Promise.all([pInfra, pNoInfra]).then(([r1, r2]) => {
                         const u1 = Number.isFinite(r1?.upper) ? r1.upper : Infinity;
                         const u2 = Number.isFinite(r2?.upper) ? r2.upper : Infinity;
                         let best = u2 < u1 ? r2 : r1;
                         if (!best) best = r1 || r2 || null;
                         if (best && Number.isFinite(Math.min(u1, u2))) best.upper = Math.min(u1, u2);
+                        if (best) best.candidates = [r1, r2].filter(r => r?.size > 0 && Number.isFinite(r.objective));
                         ercBgDone = true;
                         ercBgResult = best;
                         return best;
@@ -3888,14 +3921,22 @@ async function solveJointMilpContinuous({
                         return { curVals, bestObj };
                     };
 
+                    const ercPrimalCandidates = [];
                     const absorbErc = (ercRes) => {
+                        if (ercRes?.candidates?.length) {
+                            for (const c of ercRes.candidates) ercPrimalCandidates.push(c);
+                        } else if (ercRes?.size > 0 && Number.isFinite(ercRes.objective)) {
+                            ercPrimalCandidates.push(ercRes);
+                        }
                         if (ercRes?.size) {
                             ercCountsMap = new Map(ercRes);
-                            ercSeedsByStage = Array.from({ length: jointStages.length }, () => []);
+                            if (!ercSeedsByStage) {
+                                ercSeedsByStage = Array.from({ length: jointStages.length }, () => []);
+                            }
                             for (const [name, cnt] of ercRes) {
                                 if (!(cnt > 0)) continue;
                                 const m = /^s(\d+):(.+)$/.exec(name);
-                                if (m && ercSeedsByStage[Number(m[1])]) {
+                                if (m && ercSeedsByStage[Number(m[1])] && !ercSeedsByStage[Number(m[1])].includes(m[2])) {
                                     ercSeedsByStage[Number(m[1])].push(m[2]);
                                 }
                             }
@@ -4021,6 +4062,10 @@ async function solveJointMilpContinuous({
                         absorbErc(await ercFastPromise);
                         ercFastPromise = null;
                     }
+                    if (ercPrimalPromise && (ercPrimalDone || jointStages.length >= 5)) {
+                        absorbErc(await ercPrimalPromise);
+                        ercPrimalPromise = null;
+                    }
                     if (ercBgPromise && ercBgDone) {
                         absorbErc(ercBgResult);
                         ercBgPromise = null;
@@ -4090,18 +4135,6 @@ async function solveJointMilpContinuous({
                         let effUbNow = Number.isFinite(rosterLagUb)
                             ? Math.min(curUb, rosterLagUb)
                             : (Number.isFinite(curUb) ? curUb : zLpCoins);
-                        const gapAfterLns = Number.isFinite(effUbNow) && effUbNow > 1
-                            ? (effUbNow - (bestObj * 86400 - penalty)) / effUbNow
-                            : 1;
-                        if (gapAfterLns > 0.028) {
-                            ({ curVals: bestVals, bestObj } = await runStarGlobalLns(bestBuilt.prob, bestVals, bestObj, 28, 20000));
-                            ({ curVals: bestVals, bestObj } = await runLns(bestBuilt.prob, bestVals, bestObj, 1, effUbNow, 48, 35000));
-                        }
-                        if (ercBgPromise && ercBgDone) {
-                            absorbErc(ercBgResult);
-                            ercBgPromise = null;
-                            effUbNow = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
-                        }
                         const causalLuDaysOf = (decPlan) => {
                             if (!decPlan?.stages?.length) return Infinity;
                             let tot = 0;
@@ -4117,38 +4150,254 @@ async function solveJointMilpContinuous({
                             }
                             return tot;
                         };
-                        const gapBeforeEscape = Number.isFinite(effUbNow) && effUbNow > 1
-                            ? (effUbNow - (bestObj * 86400 - penalty)) / effUbNow
+                        const realizeErcCounts = (ercMap, ubForRepair, minObjSec) => {
+                            if (!ercMap?.size) return null;
+                            const stageRecs = Array.from({ length: jointStages.length }, () => new Set());
+                            const requiredByStage = Array.from({ length: jointStages.length }, () => new Set());
+                            for (const [key, cnt] of ercMap) {
+                                if (!(cnt > 0)) continue;
+                                const m = /^s(\d+):(.+)$/.exec(key);
+                                if (m && stageRecs[Number(m[1])]) stageRecs[Number(m[1])].add(m[2].split('#')[0]);
+                            }
+                            for (let k = 0; k < jointStages.length; k++) {
+                                const st = jointStages[k];
+                                const recs = stageRecs[k];
+                                const req = requiredByStage[k];
+                                for (const [it] of st.rv_cost || []) { const b = it.split('#')[0]; recs.add(b); req.add(b); }
+                                for (const [it] of st.floors || []) { const b = it.split('#')[0]; recs.add(b); req.add(b); }
+                                for (const it of Object.keys(st.input?.season_crop_minimums || {})) { const b = it.split('#')[0]; recs.add(b); req.add(b); }
+                                for (const swFac of st.input?.recipe_switching_facilities || []) {
+                                    if (itemsByName) {
+                                        for (const it of itemsByName.values()) {
+                                            if (it.facility === swFac) recs.add(it.name);
+                                        }
+                                    }
+                                }
+                                if (hasProcStage && k === stageSpecs.length) {
+                                    for (const wName of finalWorkshopRecipes.keys()) { recs.add(wName); req.add(wName); }
+                                }
+                                const q = [...recs];
+                                while (q.length && itemsByName) {
+                                    const cur = q.shift();
+                                    if (cur.startsWith('quick_')) {
+                                        const b = cur.slice(6);
+                                        if (b && !recs.has(b)) { recs.add(b); q.push(b); }
+                                    }
+                                    const mats = itemsByName.get(cur)?.raw_materials;
+                                    const matList = Array.isArray(mats) ? mats : (mats ? Object.keys(mats) : []);
+                                    for (const mat of matList) {
+                                        const b = mat.split('#')[0];
+                                        if (b && !recs.has(b)) { recs.add(b); q.push(b); }
+                                    }
+                                }
+                            }
+                            const trialStages = jointStages.map((s, k) => ({
+                                ...s,
+                                input: {
+                                    ...s.input,
+                                    always_running_recipes: [],
+                                    restrict_to_checked_recipes: false,
+                                    include_recipes: [...stageRecs[k]],
+                                },
+                            }));
+                            const trialInput = {
+                                stages: trialStages,
+                                proc_stage: null,
+                                initial_stock: stockToPairs(initialStock),
+                                prune_dead_inventory: true,
+                            };
+                            const exactTrialJson = JSON.stringify(trialInput);
+                            const relaxedTrialJson = JSON.stringify({
+                                ...trialInput,
+                                relax_work_posts: true,
+                                stages: trialInput.stages.map(s => ({
+                                    ...s,
+                                    input: {
+                                        ...s.input,
+                                        relax_pair_coverage: true,
+                                        relax_env_coverage: false,
+                                    },
+                                })),
+                            });
+                            const eProb = JSON.parse(pkg.exact_multi_stage_problem(relaxedTrialJson));
+                            if (!eProb?.lp || eProb.variable_keys?.length !== eProb.variables) return null;
+                            let baseLp = eProb.lp;
+                            if (hasProcStage && finalWorkshopRecipes.size > 0) {
+                                const procIdx = stageSpecs.length;
+                                const procPrefix = `s${procIdx}:`;
+                                const wsRows = [];
+                                for (const [recipeName, { count, minRate }] of finalWorkshopRecipes) {
+                                    const rVars = [];
+                                    for (let v = 0; v < eProb.variable_keys.length; v++) {
+                                        const vk = eProb.variable_keys[v];
+                                        if (!vk?.startsWith(procPrefix + 'rate:')) continue;
+                                        const bn = vk.slice(procPrefix.length + 5).replace(/#\d+$/, '').split('__')[0];
+                                        if (bn === recipeName) rVars.push(v);
+                                    }
+                                    if (rVars.length) {
+                                        wsRows.push(` proc_ws_${wsRows.length}: ${rVars.map(v => `x${v}`).join(' + ')} >= ${minRate}`);
+                                    }
+                                }
+                                if (wsRows.length) baseLp = baseLp.replace('\nBounds\n', '\n' + wsRows.join('\n') + '\nBounds\n');
+                            }
+                            for (const elasticBudget of [0, 2]) {
+                                const capRows = [];
+                                const slackBounds = [];
+                                const slackVars = [];
+                                let nextVar = eProb.variables;
+                                for (let gi = 0; gi < (eProb.integer_groups?.length || 0); gi++) {
+                                    const [gName, terms] = eProb.integer_groups[gi];
+                                    if (!terms?.length) continue;
+                                    const hasCount = ercMap.has(gName);
+                                    const m = /^s(\d+):(.+)$/.exec(gName);
+                                    const isReq = m && requiredByStage[Number(m[1])]?.has(m[2].split('#')[0]);
+                                    if (!hasCount && isReq) continue;
+                                    const cap = hasCount ? (ercMap.get(gName) || 0) : 0;
+                                    const lhs = terms.map(([v, c]) => `${c === 1 ? '' : c + ' '}x${v}`).join(' + ');
+                                    if (elasticBudget > 0) {
+                                        const sv = nextVar++;
+                                        slackVars.push(`x${sv}`);
+                                        slackBounds.push(` 0 <= x${sv} <= 1`);
+                                        capRows.push(` erc_cap_${gi}: ${lhs} - x${sv} <= ${cap}`);
+                                    } else {
+                                        capRows.push(` erc_cap_${gi}: ${lhs} <= ${cap}`);
+                                    }
+                                }
+                                if (elasticBudget > 0 && slackVars.length) {
+                                    capRows.push(` erc_slack_tot: ${slackVars.join(' + ')} <= ${elasticBudget}`);
+                                }
+                                let cappedLp = capRows.length
+                                    ? baseLp.replace('\nBounds\n', '\n' + capRows.join('\n') + '\nBounds\n')
+                                    : baseLp;
+                                if (slackBounds.length) {
+                                    cappedLp = cappedLp.replace('\nGeneral\n', '\n' + slackBounds.join('\n') + '\nGeneral\n');
+                                }
+                                const r = solveWithIncumbent(highs, { ...eProb, variables: nextVar, lp: cappedLp }, {
+                                    mip_rel_gap: 0.0005,
+                                    mip_max_nodes: 24,
+                                    mip_heuristic_effort: 0.2,
+                                    mip_pscost_minreliable: 2,
+                                    mip_heuristic_run_feasibility_jump: false,
+                                    mipIterations: elasticBudget === 0 ? 25000 : 20000,
+                                }, null, false);
+                                if (r.Columns && Number.isFinite(r.ObjectiveValue) && r.ObjectiveValue > minObjSec + 1e-4) {
+                                    const vals = columnValues(eProb, r);
+                                    const decCand = repairExactUnits(exactTrialJson, eProb, vals, ubForRepair, jointStages.length, true, r.ObjectiveValue);
+                                    if (decCand && decCand.objective_coins > minObjSec * 86400 + 1) {
+                                        return { dec: decCand, obj: r.ObjectiveValue };
+                                    }
+                                    return null;
+                                }
+                                if (r.Status !== 'Infeasible') break;
+                            }
+                            return null;
+                        };
+
+                        let dec = null;
+                        let decLu = Infinity;
+                        const triedErcCands = new Set();
+                        const tryRealizeErcCands = () => {
+                            if (!ercPrimalCandidates.length) return;
+                            const sortedCands = [...ercPrimalCandidates]
+                                .filter(c => !triedErcCands.has(c))
+                                .sort((a, b) => (b.objective || 0) - (a.objective || 0));
+                            let tried = 0;
+                            for (const candMap of sortedCands) {
+                                if (tried >= 2) break;
+                                const curObjSec = dec ? Math.max(bestObj, dec.objective_coins / 86400) : bestObj;
+                                if (!(candMap.objective > curObjSec + 1e-4)) break;
+                                triedErcCands.add(candMap);
+                                tried++;
+                                const ubForReal = Number.isFinite(effUbNow) ? (effUbNow + penalty) / 86400 : Infinity;
+                                const realized = realizeErcCounts(candMap, ubForReal, curObjSec);
+                                if (realized?.dec) {
+                                    const rLu = causalLuDaysOf(realized.dec);
+                                    const maxAllowedLu = Number.isFinite(decLu)
+                                        ? Math.max(rushDaysTotalForPath + 1.0, decLu + 0.5)
+                                        : (rushDaysTotalForPath + 2.0);
+                                    if (rLu <= maxAllowedLu && (!dec || realized.dec.objective_coins > dec.objective_coins + 1)) {
+                                        dec = realized.dec;
+                                        decLu = rLu;
+                                        bestObj = Math.max(bestObj, realized.obj);
+                                    }
+                                }
+                            }
+                        };
+
+                        // Realize fast ERC primal counts right after LNS1 (typically ~0.6s) so strong
+                        // ERC primals can drop gap below 2.8% and skip LNS2 + coldEscape completely.
+                        if (ercPrimalPromise && ercPrimalDone) {
+                            absorbErc(ercPrimalResult);
+                            ercPrimalPromise = null;
+                            effUbNow = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
+                        }
+                        tryRealizeErcCands();
+                        const bestCoinsAfterLns1 = Math.max(bestObj * 86400, dec ? dec.objective_coins : 0);
+                        const gapAfterLns = Number.isFinite(effUbNow) && effUbNow > 1
+                            ? (effUbNow - (bestCoinsAfterLns1 - penalty)) / effUbNow
                             : 1;
-                        const ubBoundInit = Number.isFinite(effUbNow) ? (effUbNow + penalty) / 86400 : Infinity;
-                        let dec = repairExactUnits(bestBuilt.exactTrialJson, bestBuilt.prob, bestVals, ubBoundInit, jointStages.length, true, bestObj);
-                        let decLu = dec ? causalLuDaysOf(dec) : Infinity;
+                        if (gapAfterLns > 0.028) {
+                            ({ curVals: bestVals, bestObj } = await runStarGlobalLns(bestBuilt.prob, bestVals, bestObj, 28, 20000));
+                            ({ curVals: bestVals, bestObj } = await runLns(bestBuilt.prob, bestVals, bestObj, 1, effUbNow, 48, 35000));
+                        }
+                        if (ercPrimalPromise && (ercPrimalDone || gapAfterLns > 0.028)) {
+                            absorbErc(await ercPrimalPromise);
+                            ercPrimalPromise = null;
+                            effUbNow = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
+                        }
+                        if (ercBgPromise && ercBgDone) {
+                            absorbErc(ercBgResult);
+                            ercBgPromise = null;
+                            effUbNow = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
+                        }
+                        if (!dec || bestObj * 86400 > dec.objective_coins + 1) {
+                            const ubBoundInit = Number.isFinite(effUbNow) ? (effUbNow + penalty) / 86400 : Infinity;
+                            const decLns = repairExactUnits(bestBuilt.exactTrialJson, bestBuilt.prob, bestVals, ubBoundInit, jointStages.length, true, bestObj);
+                            if (decLns && (!dec || decLns.objective_coins > dec.objective_coins + 1)) {
+                                dec = decLns;
+                                decLu = causalLuDaysOf(decLns);
+                            }
+                        }
+                        tryRealizeErcCands();
+
+                        const gapBeforeEscape = Number.isFinite(effUbNow) && effUbNow > 1
+                            ? (effUbNow - ((dec ? dec.objective_coins : bestObj * 86400) - penalty)) / effUbNow
+                            : 1;
                         if (gapBeforeEscape > 0.045 && solveJointMip) {
                             // Local LNS stalled with >4.5% gap: run fresh cold solves (different seeds)
-                            // on bestBuilt (with all ERC seeds) to escape a suboptimal basin, guarding LU days.
+                            // on bestBuilt (rebuilt if ERC added new seeds) to escape a suboptimal basin, guarding LU days.
+                            let escBuilt = bestBuilt;
+                            const hasExtraSeedsForEsc = Boolean(ercSeedsByStage?.some((seeds, k) =>
+                                seeds.some(name => !bestBuilt?.stageRecipes?.[k]?.has(name.split('#')[0]))
+                            ));
+                            if (hasExtraSeedsForEsc) {
+                                const rebuiltEsc = buildPrunedJointProb(10, extractStageRecipes(bestBuilt.prob, bestVals));
+                                if (rebuiltEsc) escBuilt = rebuiltEsc;
+                            }
                             const escOpts1 = { ...initOpts, mip_max_nodes: 96, mip_heuristic_effort: 0.3, mipIterations: 75000 };
                             const escOpts2 = { ...escOpts1, random_seed: 1 };
                             const [esc1, esc2] = await Promise.all([
-                                solveJointMip(bestBuilt.prob, escOpts1, null).catch(() => null),
-                                solveJointMip(bestBuilt.prob, escOpts2, null).catch(() => null),
+                                solveJointMip(escBuilt.prob, escOpts1, null).catch(() => null),
+                                solveJointMip(escBuilt.prob, escOpts2, null).catch(() => null),
                             ]);
                             let bestEsc = null;
                             for (const cand of [esc1, esc2]) {
-                                if (cand?.values?.length === bestBuilt.prob.variables && Number.isFinite(cand.objective)
+                                if (cand?.values?.length === escBuilt.prob.variables && Number.isFinite(cand.objective)
                                     && (!bestEsc || cand.objective > bestEsc.objective)) {
                                     bestEsc = cand;
                                 }
                             }
                             if (bestEsc) {
-                                const escPolished = await runLns(bestBuilt.prob, bestEsc.values, bestEsc.objective, 2, effUbNow, 48, 35000);
+                                const escPolished = await runLns(escBuilt.prob, bestEsc.values, bestEsc.objective, 2, effUbNow, 48, 35000);
                                 if (escPolished.bestObj > bestObj + 1e-4) {
                                     const ubBoundEsc = Number.isFinite(effUbNow) ? (effUbNow + penalty) / 86400 : Infinity;
-                                    const decEsc = repairExactUnits(bestBuilt.exactTrialJson, bestBuilt.prob, escPolished.curVals, ubBoundEsc, jointStages.length, true, escPolished.bestObj);
+                                    const decEsc = repairExactUnits(escBuilt.exactTrialJson, escBuilt.prob, escPolished.curVals, ubBoundEsc, jointStages.length, true, escPolished.bestObj);
                                     const escLu = decEsc ? causalLuDaysOf(decEsc) : Infinity;
                                     const maxAllowedLu = Number.isFinite(decLu)
                                         ? Math.max(rushDaysTotalForPath + 0.5, decLu + 0.25)
                                         : Infinity;
                                     if (decEsc && (!dec || (escLu <= maxAllowedLu && decEsc.objective_coins > dec.objective_coins + 1))) {
+                                        bestBuilt = escBuilt;
                                         bestVals = escPolished.curVals;
                                         bestObj = escPolished.bestObj;
                                         dec = decEsc;
@@ -4157,10 +4406,20 @@ async function solveJointMilpContinuous({
                                 }
                             }
                         }
-                        if (ercBgPromise && ercBgDone) {
-                            absorbErc(ercBgResult);
+                        const curGapAfterEscape = (dec && Number.isFinite(effUbNow) && effUbNow > 1)
+                            ? (effUbNow - (dec.objective_coins - penalty)) / effUbNow
+                            : 1;
+                        if (ercPrimalPromise && (ercPrimalDone || curGapAfterEscape > 0.012)) {
+                            absorbErc(await ercPrimalPromise);
+                            ercPrimalPromise = null;
+                            effUbNow = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
+                            tryRealizeErcCands();
+                        }
+                        if (ercBgPromise && (ercBgDone || curGapAfterEscape > 0.012)) {
+                            absorbErc(await ercBgPromise);
                             ercBgPromise = null;
                             effUbNow = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
+                            tryRealizeErcCands();
                         }
 
                         const baseFloorCoins = (baselinePlans || []).reduce((s, p, i) => s + (p?.rate_per_second || 0) * 86400 * stageSpecs[i].days, 0);
@@ -7527,10 +7786,14 @@ export async function planMultiStage({
                                 : { totalSwitches: 0, maxCausalDays: swDaysEff, byFac: new Map() };
                             const causalDays = curSum.maxCausalDays;
                             const effectiveSwDays = Math.max(swDaysEff, causalDays);
-                            if (effectiveSwDays < stageDays - 0.05) {
-                                stageDays = swDaysEff * 1.0001;
-                                stageSwitchFacs = swFacs;
-                                if (dec) swDecodedPlan = dec;
+                            const origStageDays = stageDays;
+                            let swAccepted = effectiveSwDays < origStageDays - 0.05;
+                            if (swDaysEff < origStageDays - 0.05) {
+                                if (swAccepted) {
+                                    stageDays = swDaysEff * 1.0001;
+                                    stageSwitchFacs = swFacs;
+                                    if (dec) swDecodedPlan = dec;
+                                }
                                 // Only move bottleneck Tier-0 recipe(s) out of E-mode onto fast manual
                                 // workers (e.g. Fire 4 / Artisanship 4) when it genuinely reduces switches
                                 // or speeds up causal completion; keep higher tiers (#2, #3, #4) in E-mode.
@@ -7576,7 +7839,10 @@ export async function planMultiStage({
                                     };
                                     try {
                                         let trial = tryNormStage(bnRecipes);
-                                        if (trial && (trial.summary.totalSwitches < curSum.totalSwitches || trial.summary.maxCausalDays < causalDays - 0.05)) {
+                                        const trialAccepted = trial && (swAccepted
+                                            ? (trial.summary.totalSwitches < curSum.totalSwitches || trial.summary.maxCausalDays < causalDays - 0.05)
+                                            : (Math.max(trial.normDays, trial.summary.maxCausalDays) < origStageDays - 0.05));
+                                        if (trialAccepted) {
                                             if (bnByFac.size > 1) {
                                                 const helpful = [];
                                                 for (const [fac, recs] of bnByFac) {
@@ -7605,6 +7871,8 @@ export async function planMultiStage({
                                                     finalMaxElecOne = maxElecOne;
                                                 }
                                             }
+                                            swAccepted = true;
+                                            stageSwitchFacs = swFacs;
                                             stageDays = trial.normDays * 1.0001;
                                             stageSwitchNormalRecipes = finalNormal.length ? finalNormal : null;
                                             stageSwitchMaxElecOne = finalMaxElecOne.length ? finalMaxElecOne : null;
@@ -7614,7 +7882,7 @@ export async function planMultiStage({
                                 }
                                 // When Stockpile is OFF (!useJointModel), swDecodedPlan came from the
                                 // level_up-only MIP; optimize post-level_up priorities & coins at stageDays.
-                                if (!useJointModel && swDecodedPlan?.success && typeof pkg?.exact_problem === 'function') {
+                                if (swAccepted && !useJointModel && swDecodedPlan?.success && typeof pkg?.exact_problem === 'function') {
                                     try {
                                         const coinSwBase = {
                                             ...swInp,
