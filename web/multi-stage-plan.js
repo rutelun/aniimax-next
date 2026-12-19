@@ -2996,6 +2996,9 @@ async function solveJointMilpContinuous({
                 if (evaluateCounts) {
                     const ercFastOpts = {
                         ...ercInfraOpts,
+                        speedSplit: false,
+                        includeInfra: true,
+                        includePower: false,
                         maxNodes: 12,
                         mipHeuristicEffort: 0.05,
                         mipRelGap: 0.01,
@@ -3005,9 +3008,32 @@ async function solveJointMilpContinuous({
                         .catch(() => null);
                     ercBgDone = false;
                     ercBgResult = null;
-                    ercBgPromise = evaluateCounts({ ...fullJointProb, production_only: true }, ercInfraOpts)
-                        .then(res => { ercBgDone = true; ercBgResult = res; return res; })
-                        .catch(() => { ercBgDone = true; ercBgResult = null; return null; });
+                    ercBgDone = false;
+                    ercBgResult = null;
+                    const ercProbSnap = { ...fullJointProb, production_only: true };
+                    const ercInfraSnap = {
+                        ...ercInfraOpts,
+                        speedSplit: true,
+                        includeInfra: true,
+                        includePower: false,
+                        maxNodes: jointStages.length >= 5 ? 256 : 384,
+                        mipHeuristicEffort: 0.02,
+                        mipRelGap: 0.0005,
+                        mipIterations: 150000,
+                    };
+                    const ercNoInfraSnap = { ...ercInfraOpts, speedSplit: true, includeInfra: false, includePower: true, maxNodes: 512, mipHeuristicEffort: 0, mipRelGap: 0.0005, mipIterations: 180000 };
+                    const pInfra = evaluateCounts(ercProbSnap, ercInfraSnap).catch(() => null);
+                    const pNoInfra = evaluateCounts(ercProbSnap, ercNoInfraSnap).catch(() => null);
+                    ercBgPromise = Promise.all([pInfra, pNoInfra]).then(([r1, r2]) => {
+                        const u1 = Number.isFinite(r1?.upper) ? r1.upper : Infinity;
+                        const u2 = Number.isFinite(r2?.upper) ? r2.upper : Infinity;
+                        let best = u2 < u1 ? r2 : r1;
+                        if (!best) best = r1 || r2 || null;
+                        if (best && Number.isFinite(Math.min(u1, u2))) best.upper = Math.min(u1, u2);
+                        ercBgDone = true;
+                        ercBgResult = best;
+                        return best;
+                    });
                 } else {
                     ercJoint = await economicRecipeCountsAsync(
                         highs,
@@ -3881,13 +3907,93 @@ async function solveJointMilpContinuous({
                         }
                     };
 
+                    const runStarGlobalLns = async (prob, curVals, bestObj, nodesCap = 28, iterCap = 20000) => {
+                        const ranges = prob.stage_var_ranges || [];
+                        const M = ranges.length;
+                        if (M < 3 || !solveJointMip) return { curVals, bestObj };
+                        const intSet = new Set(Array.from((prob.lp.split('\nGeneral\n')[1] || '').matchAll(/\bx(\d+)\b/g), m => Number(m[1])));
+                        const lpParts = prob.lp.split('\nBounds\n');
+                        const genIdx = lpParts[1].indexOf('\nGeneral\n');
+                        const boundLines = (genIdx >= 0 ? lpParts[1].slice(0, genIdx) : lpParts[1].replace(/\nEnd[\s\S]*$/, '')).split('\n');
+                        const boundLineIdx = new Map();
+                        for (let li = 0; li < boundLines.length; li++) {
+                            const m = /\bx(\d+)\b/.exec(boundLines[li]);
+                            if (m) boundLineIdx.set(Number(m[1]), li);
+                        }
+                        const fixStagesLp = (freeStages, vals) => {
+                            const lines = boundLines.slice();
+                            const fixedInts = new Set();
+                            for (let sk = 0; sk < M; sk++) {
+                                if (freeStages.has(sk)) continue;
+                                const [lo, hi] = ranges[sk];
+                                for (let v = lo; v < hi; v++) {
+                                    if (!intSet.has(v)) continue;
+                                    const idx = boundLineIdx.get(v);
+                                    if (idx != null) {
+                                        const val = Math.round(vals[v] ?? 0);
+                                        lines[idx] = ` ${val} <= x${v} <= ${val}`;
+                                        fixedInts.add(v);
+                                    }
+                                }
+                            }
+                            const remInts = [...intSet].filter(v => !fixedInts.has(v));
+                            const tail = remInts.length ? '\nGeneral\n ' + remInts.map(v => 'x' + v).join(' ') + '\nEnd\n' : '\nEnd\n';
+                            return { ...prob, lp: lpParts[0] + '\nBounds\n' + lines.join('\n') + tail };
+                        };
+                        const fixInfraOnlyLp = (vals) => {
+                            const lines = boundLines.slice();
+                            const fixedInts = new Set();
+                            for (const v of intSet) {
+                                const vKey = prob.variable_keys?.[v];
+                                if (!vKey || vKey.includes(':units:') || vKey.includes(':active:') || vKey.includes(':extra#') || vKey.endsWith(':extra')) {
+                                    continue;
+                                }
+                                const idx = boundLineIdx.get(v);
+                                if (idx != null) {
+                                    const val = Math.round(vals[v] ?? 0);
+                                    lines[idx] = ` ${val} <= x${v} <= ${val}`;
+                                    fixedInts.add(v);
+                                }
+                            }
+                            const remInts = [...intSet].filter(v => !fixedInts.has(v));
+                            const tail = remInts.length ? '\nGeneral\n ' + remInts.map(v => 'x' + v).join(' ') + '\nEnd\n' : '\nEnd\n';
+                            return { ...prob, lp: lpParts[0] + '\nBounds\n' + lines.join('\n') + tail };
+                        };
+                        const crossOpts = {
+                            mip_rel_gap: 0.001,
+                            mip_max_nodes: nodesCap,
+                            mip_heuristic_effort: 0.15,
+                            mip_pscost_minreliable: 2,
+                            mip_heuristic_run_feasibility_jump: false,
+                            mipIterations: iterCap,
+                        };
+                        const starWins = [];
+                        for (let k = M - 3; k >= 0; k--) starWins.push([k, M - 1]);
+                        const starPromises = starWins.map(win => solveJointMip(fixStagesLp(new Set(win), curVals), crossOpts, curVals).catch(() => null));
+                        const rInf = solveWithIncumbent(highs, fixInfraOnlyLp(curVals), crossOpts, curVals, false);
+                        const candInf = (rInf.Columns && Number.isFinite(rInf.ObjectiveValue))
+                            ? { objective: rInf.ObjectiveValue, values: columnValues(prob, rInf) }
+                            : null;
+                        const starRes = await Promise.all(starPromises);
+                        let winner = null;
+                        for (const cand of [candInf, ...starRes]) {
+                            if (cand?.values?.length === prob.variables && Number.isFinite(cand.objective)
+                                && cand.objective > bestObj + 1e-4
+                                && (!winner || cand.objective > winner.objective + 1e-4)) {
+                                winner = cand;
+                            }
+                        }
+                        if (winner) return { curVals: winner.values, bestObj: winner.objective };
+                        return { curVals, bestObj };
+                    };
+
                     const initOpts = {
                         mip_rel_gap: 0.004,
-                        mip_max_nodes: 48,
+                        mip_max_nodes: 32,
                         mip_heuristic_effort: 0.15,
                         mip_pscost_minreliable: 2,
                         mip_heuristic_run_feasibility_jump: false,
-                        mipIterations: 45000,
+                        mipIterations: 28000,
                     };
                     const solveCold = (b) => {
                         let r = solveWithIncumbent(highs, b.prob, initOpts, null, false);
@@ -3938,17 +4044,16 @@ async function solveJointMilpContinuous({
                                 bestBuilt = builtUnion;
                                 bestVals = unionSeedVals;
                             }
-                            const b2WarmOpts = { ...initOpts, mip_max_nodes: 48, mipIterations: 45000 };
+                            const b2WarmOpts = { ...initOpts, mip_max_nodes: 36, mipIterations: 32000 };
                             if (bestBuilt === builtUnion && bestVals && solveJointMip) {
                                 const b2WarmPromise = solveJointMip(builtUnion.prob, b2WarmOpts, bestVals).catch(() => null);
-                                const effUbMid = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : (Number.isFinite(curUb) ? curUb : zLpCoins);
-                                const [b1Lns, b2WarmRaw] = await Promise.all([
-                                    runLns(builtUnion.prob, bestVals, bestObj, 1, effUbMid, 32, 25000),
+                                const [starRes, b2WarmRaw] = await Promise.all([
+                                    runStarGlobalLns(builtUnion.prob, bestVals, bestObj, 28, 20000),
                                     b2WarmPromise,
                                 ]);
-                                if (b1Lns.bestObj > bestObj + 1e-4) {
-                                    bestVals = b1Lns.curVals;
-                                    bestObj = b1Lns.bestObj;
+                                if (starRes.bestObj > bestObj + 1e-4) {
+                                    bestVals = starRes.curVals;
+                                    bestObj = starRes.bestObj;
                                 }
                                 if (b2WarmRaw?.values?.length === builtUnion.prob.variables && Number.isFinite(b2WarmRaw.objective)
                                     && b2WarmRaw.objective > bestObj + 1e-4) {
@@ -3964,13 +4069,19 @@ async function solveJointMilpContinuous({
                                 }
                             }
                         }
+                    } else if (bestBuilt && bestVals && solveJointMip) {
+                        ({ curVals: bestVals, bestObj } = await runStarGlobalLns(bestBuilt.prob, bestVals, bestObj, 28, 20000));
                     }
 
                     if (bestBuilt && bestVals) {
+                        if (ercBgPromise && ercBgDone) {
+                            absorbErc(ercBgResult);
+                            ercBgPromise = null;
+                        }
                         const effUb0 = Number.isFinite(rosterLagUb)
                             ? Math.min(curUb, rosterLagUb)
                             : (Number.isFinite(curUb) ? curUb : zLpCoins);
-                        ({ curVals: bestVals, bestObj } = await runLns(bestBuilt.prob, bestVals, bestObj, 3, effUb0, 32, 25000));
+                        ({ curVals: bestVals, bestObj } = await runLns(bestBuilt.prob, bestVals, bestObj, 2, effUb0, 28, 20000));
 
                         if (ercBgPromise && ercBgDone) {
                             absorbErc(ercBgResult);
@@ -3982,20 +4093,39 @@ async function solveJointMilpContinuous({
                         const gapAfterLns = Number.isFinite(effUbNow) && effUbNow > 1
                             ? (effUbNow - (bestObj * 86400 - penalty)) / effUbNow
                             : 1;
-                        if (gapAfterLns > 0.015) {
-                            ({ curVals: bestVals, bestObj } = await runLns(bestBuilt.prob, bestVals, bestObj, 2, effUbNow, 64, 45000));
+                        if (gapAfterLns > 0.028) {
+                            ({ curVals: bestVals, bestObj } = await runStarGlobalLns(bestBuilt.prob, bestVals, bestObj, 28, 20000));
+                            ({ curVals: bestVals, bestObj } = await runLns(bestBuilt.prob, bestVals, bestObj, 1, effUbNow, 48, 35000));
                         }
                         if (ercBgPromise && ercBgDone) {
                             absorbErc(ercBgResult);
                             ercBgPromise = null;
                             effUbNow = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
                         }
+                        const causalLuDaysOf = (decPlan) => {
+                            if (!decPlan?.stages?.length) return Infinity;
+                            let tot = 0;
+                            for (let k = 0; k < stageSpecs.length; k++) {
+                                const spec = stageSpecs[k];
+                                const stPlan = decPlan.stages[k];
+                                if (!stPlan) return Infinity;
+                                const { switches } = computeStageSwitchesAndInitial(
+                                    stPlan, spec.days, spec.useWorkshopSwitching, itemsByName, spec.stageInput?.facilities,
+                                );
+                                const maxC = switches.reduce((m, sw) => Math.max(m, sw.causalDoneDays || 0), spec.days);
+                                tot += Math.max(spec.days, maxC);
+                            }
+                            return tot;
+                        };
                         const gapBeforeEscape = Number.isFinite(effUbNow) && effUbNow > 1
                             ? (effUbNow - (bestObj * 86400 - penalty)) / effUbNow
                             : 1;
+                        const ubBoundInit = Number.isFinite(effUbNow) ? (effUbNow + penalty) / 86400 : Infinity;
+                        let dec = repairExactUnits(bestBuilt.exactTrialJson, bestBuilt.prob, bestVals, ubBoundInit, jointStages.length, true, bestObj);
+                        let decLu = dec ? causalLuDaysOf(dec) : Infinity;
                         if (gapBeforeEscape > 0.045 && solveJointMip) {
                             // Local LNS stalled with >4.5% gap: run fresh cold solves (different seeds)
-                            // on bestBuilt (with all ERC seeds) to escape a suboptimal basin before fallback.
+                            // on bestBuilt (with all ERC seeds) to escape a suboptimal basin, guarding LU days.
                             const escOpts1 = { ...initOpts, mip_max_nodes: 96, mip_heuristic_effort: 0.3, mipIterations: 75000 };
                             const escOpts2 = { ...escOpts1, random_seed: 1 };
                             const [esc1, esc2] = await Promise.all([
@@ -4012,8 +4142,18 @@ async function solveJointMilpContinuous({
                             if (bestEsc) {
                                 const escPolished = await runLns(bestBuilt.prob, bestEsc.values, bestEsc.objective, 2, effUbNow, 48, 35000);
                                 if (escPolished.bestObj > bestObj + 1e-4) {
-                                    bestVals = escPolished.curVals;
-                                    bestObj = escPolished.bestObj;
+                                    const ubBoundEsc = Number.isFinite(effUbNow) ? (effUbNow + penalty) / 86400 : Infinity;
+                                    const decEsc = repairExactUnits(bestBuilt.exactTrialJson, bestBuilt.prob, escPolished.curVals, ubBoundEsc, jointStages.length, true, escPolished.bestObj);
+                                    const escLu = decEsc ? causalLuDaysOf(decEsc) : Infinity;
+                                    const maxAllowedLu = Number.isFinite(decLu)
+                                        ? Math.max(rushDaysTotalForPath + 0.5, decLu + 0.25)
+                                        : Infinity;
+                                    if (decEsc && (!dec || (escLu <= maxAllowedLu && decEsc.objective_coins > dec.objective_coins + 1))) {
+                                        bestVals = escPolished.curVals;
+                                        bestObj = escPolished.bestObj;
+                                        dec = decEsc;
+                                        decLu = escLu;
+                                    }
                                 }
                             }
                         }
@@ -4023,8 +4163,6 @@ async function solveJointMilpContinuous({
                             effUbNow = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
                         }
 
-                        const ubBound = Number.isFinite(effUbNow) ? (effUbNow + penalty) / 86400 : Infinity;
-                        const dec = repairExactUnits(bestBuilt.exactTrialJson, bestBuilt.prob, bestVals, ubBound, jointStages.length, true, bestObj);
                         const baseFloorCoins = (baselinePlans || []).reduce((s, p, i) => s + (p?.rate_per_second || 0) * 86400 * stageSpecs[i].days, 0);
                         if (dec && (dec.objective_coins - penalty) >= baseFloorCoins - 1) {
                             decoded = dec;
@@ -4635,6 +4773,7 @@ export function applyFutureRvProcessing(pkg, highs, baseInput, fp, toRv, fpFloor
                         ...(isRosterPlan ? { mip_allow_cut_separation_at_nodes: false, mipIterations: tightGap ? 60000 : 45000 } : {}),
                     });
                     if (!futSol) return { plan: null, usedRelax: false };
+                    if ((futSol.objective || 0) < minRate - 1e-6) return { plan: null, usedRelax: false };
                     const futPlan = JSON.parse(pkg.exact_plan(inpJson, futStageJson, JSON.stringify({
                         values: futSol.values,
                         proven: futSol.proven,
@@ -4791,8 +4930,12 @@ export function applyFutureRvProcessing(pkg, highs, baseInput, fp, toRv, fpFloor
                     });
                     const rPrunedProb = JSON.parse(pkg.exact_problem(rPrunedInpJson, futStageJson));
                     if (rPrunedProb?.lp) {
-                        const rPrunedRes = solveFutCandidate(rPrunedInpJson, rPrunedProb, true);
-                        if (rPrunedRes) return rPrunedRes;
+                        const rPrunedRcf = resourceBoundsFromFloor(highs, rPrunedProb, minRate);
+                        if (!rPrunedRcf?.provenBelow) {
+                            const rTarget = rPrunedRcf?.pricedColumns > 0 ? rPrunedRcf.problem : rPrunedProb;
+                            const rPrunedRes = solveFutCandidate(rPrunedInpJson, rTarget, true);
+                            if (rPrunedRes) return rPrunedRes;
+                        }
                         if (isLargeFutRoster && (futProb.variables || 0) > 4000) continue;
                     }
                     fullFallbacks.push({ futInpJson, futProb, solveFutCandidate });
@@ -5286,7 +5429,6 @@ async function refineStageWithMicromanagement({
                 input: {
                     ...st.input,
                     relax_pair_coverage: false,
-                    ...(!isRoster ? { relax_env_coverage: true } : {}),
                     ...(recs.size > 0 ? { include_recipes: [...recs] } : {}),
                 },
             };
@@ -5329,6 +5471,16 @@ async function refineStageWithMicromanagement({
             ...(isLargeMicroRoster ? { mip_allow_cut_separation_at_nodes: false } : {}),
             mipIterations: isLargeMicroRoster ? 25000 : 60000,
         });
+        if (!exactSol && isLargeMicroRoster) {
+            exactSol = await runMip(exactProb, applyUnitBounds(false), {
+                mip_rel_gap: 0.001,
+                mip_max_nodes: 48,
+                mip_heuristic_effort: 0.2,
+                mip_pscost_minreliable: 2,
+                mip_heuristic_run_feasibility_jump: false,
+                mipIterations: 30000,
+            });
+        }
         if (!exactSol) {
             const warmVec = exactProb.variable_keys.map(k => relaxByKey.get(k) ?? 0);
             exactSol = await runMip(exactProb, applyUnitBounds(true), {
@@ -5685,13 +5837,13 @@ async function refineStageWithMicromanagement({
                         mipIterations: K <= 2 ? 24000 : 16000,
                     }
                     : {
-                        mip_rel_gap: K <= 2 ? 0.0035 : 0.005,
-                        mip_max_nodes: K <= 2 ? 28 : 20,
+                        mip_rel_gap: isLargeMicroRosterScreen ? (K <= 2 ? 0.005 : 0.006) : (K <= 2 ? 0.0035 : 0.005),
+                        mip_max_nodes: isLargeMicroRosterScreen ? (K <= 2 ? 16 : 12) : (K <= 2 ? 28 : 20),
                         mip_heuristic_effort: 0.15,
                         mip_pscost_minreliable: 2,
                         mip_heuristic_run_feasibility_jump: false,
                         mip_allow_cut_separation_at_nodes: false,
-                        mipIterations: K <= 2 ? 20000 : 14000,
+                        mipIterations: isLargeMicroRosterScreen ? (K <= 2 ? 12000 : 9000) : (K <= 2 ? 20000 : 14000),
                     };
                 let bestSweep = null;
                 let prevP0Obj = -Infinity;
@@ -5873,8 +6025,10 @@ async function refineStageWithMicromanagement({
             let effObj = mipSol.objective;
             let effProven = Boolean(mipSol.proven);
             if (isRoster || usesPairRelax(mipProb, mipSol.values)) {
-                // Skip exact work-post / pair-coverage repair if even the relaxed solution cannot beat baseNet.
-                if (Number.isFinite(mipSol.objective) && mipSol.objective * 86400 <= baseNet * 0.995) {
+                // Skip exact work-post / pair-coverage repair if even the relaxed solution cannot beat
+                // baseNet or the strict minCoinsNeeded floor (repair can only tighten, never raise, objective).
+                const repairFloor = Math.max(baseNet * 0.995, (minCoinsNeeded || 0) * 0.9999);
+                if (Number.isFinite(mipSol.objective) && mipSol.objective * 86400 <= repairFloor) {
                     break;
                 }
                 const rep = await repairRosterExact(mipStages, mipProb, mipSol, {
@@ -6156,10 +6310,11 @@ async function refineStageWithMicromanagement({
         const level2Fracs = hasProcessableStock
             ? (isRoster ? [[0.6, 0.2, 0.2], [0.2, 0.6, 0.2]] : [[0.6, 0.2, 0.2], [0.4, 0.4, 0.2], [0.2, 0.6, 0.2]])
             : [[0.6, 0.2, 0.2], [0.4, 0.4, 0.2]];
+        const minNeededFor2 = currentBest.coins + minGainPerMoment(currentBest.coins) * (2 - currentBest.moments);
         if (solveJointMip) {
-            for (const r of await runBatch(level2Fracs, { pruneOverride: pruneK3 })) recordCandidate(r);
+            for (const r of await runBatch(level2Fracs, { pruneOverride: pruneK3, minCoinsNeeded: minNeededFor2 })) recordCandidate(r);
         } else {
-            let bestL2Floor = reqFor2;
+            let bestL2Floor = minNeededFor2;
             for (const f of level2Fracs) {
                 const r = await solveScheduleCandidate(f, { pruneOverride: pruneK3, minCoinsNeeded: bestL2Floor });
                 if (r && r.coins > bestL2Floor) bestL2Floor = r.coins;
@@ -6175,7 +6330,8 @@ async function refineStageWithMicromanagement({
     const l2MarginalGain = currentBest.coins - (bestByMoments.get(1)?.coins ?? baseNet);
     const rosterStrongL2 = !isRoster || l2MarginalGain > minGainPerMoment(currentBest.coins) * 1.5;
     if (currentBest.moments >= 2 && rosterStrongL2 && lpCoins > refCoinsFor3 + minGainPerMoment(currentBest.coins)) {
-        for (const r of await runBatch([[0.4, 0.2, 0.2, 0.2]], { pruneOverride: pruneK3 })) recordCandidate(r);
+        const minNeededFor3 = currentBest.coins + minGainPerMoment(currentBest.coins) * (3 - currentBest.moments);
+        for (const r of await runBatch([[0.4, 0.2, 0.2, 0.2]], { pruneOverride: pruneK3, minCoinsNeeded: minNeededFor3 })) recordCandidate(r);
         currentBest = pickOptimalWithReduction(bestByMoments);
     }
 
@@ -6185,7 +6341,8 @@ async function refineStageWithMicromanagement({
     const l3MarginalGain = currentBest.coins - (bestByMoments.get(2)?.coins ?? bestByMoments.get(1)?.coins ?? baseNet);
     const rosterStrongL3 = !isRoster || l3MarginalGain > minGainPerMoment(currentBest.coins) * 3;
     if (currentBest.moments >= 3 && rosterStrongL3 && lpCoins > refCoinsFor4 + minGainPerMoment(currentBest.coins)) {
-        for (const r of await runBatch([[0.2, 0.2, 0.2, 0.2, 0.2]], { pruneOverride: pruneK3 })) recordCandidate(r);
+        const minNeededFor4 = currentBest.coins + minGainPerMoment(currentBest.coins) * (4 - currentBest.moments);
+        for (const r of await runBatch([[0.2, 0.2, 0.2, 0.2, 0.2]], { pruneOverride: pruneK3, minCoinsNeeded: minNeededFor4 })) recordCandidate(r);
         currentBest = pickOptimalWithReduction(bestByMoments);
     }
 
@@ -6642,7 +6799,7 @@ export async function planMultiStage({
         && typeof pkg?.exact_plan === 'function'
         && (useJointModel || !hasPrioritiesAfterCoins);
     const specStkOffByK = new Map();
-    if ((!includeProcessing || (useJointModel && isRosterPlan)) && !canFastStageSolve && solveParallel && Object.keys(currentStock).length === 0 && toRv - fromRv >= 2) {
+    if (!includeProcessing && !canFastStageSolve && solveParallel && Object.keys(currentStock).length === 0 && toRv - fromRv >= 2) {
         const stkOffPrios = useJointModel
             ? ['level_up', ...(coinsPosGlobal >= 0 ? nonLevelPriorities.slice(0, coinsPosGlobal + 1) : nonLevelPriorities)]
             : ['level_up', ...nonLevelPriorities];
@@ -7393,10 +7550,14 @@ export async function planMultiStage({
                                         const normInpJson = JSON.stringify(normInp);
                                         const normProb = JSON.parse(pkg.exact_priority_problem(normInpJson, JSON.stringify({ floors }), 'level_up'));
                                         if (!normProb?.lp) return null;
+                                        const minNormObj = 1 / (swDaysEff * 1.005);
                                         const normSol = solveLp(highs, normProb, {
                                             mip_rel_gap: isRosterPlan ? 0.005 : 0.0005,
                                             mip_max_nodes: 256,
                                             mip_heuristic_effort: isRosterPlan ? 0.15 : 0.4,
+                                            mip_pscost_minreliable: 2,
+                                            mip_heuristic_run_feasibility_jump: false,
+                                            minDual: minNormObj - 1e-9,
                                             mipIterations: 80000,
                                         });
                                         if (!normSol || !(normSol.objective > 1e-9) || (1 / normSol.objective) > swDaysEff * 1.005) return null;

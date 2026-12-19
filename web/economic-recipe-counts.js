@@ -153,7 +153,7 @@ async function workerPoolBoundsAsync(highs, problem, pools, parsed, evalPoolBoun
 // Solve the smaller material-balance and physical-capacity problem before
 // choosing the individual workers. A pattern is only a proposal for the full
 // planner, which still chooses staffing, routes and ingredient availability.
-function prepareEconomicRecipeCounts(highs, problem, {input,timeLimit=1.5,multiStageTight=false,allowContinuousWorkshops=false,includeInfra=false}={}) {
+function prepareEconomicRecipeCounts(highs, problem, {input,timeLimit=1.5,multiStageTight=false,allowContinuousWorkshops=false,includeInfra=false,speedSplit=null,includePower=false}={}) {
     if (!(timeLimit>0) || !problem.production_only || !problem.recipe_options?.length ||
         !Array.isArray(problem.integer_groups) || problem.variables!==problem.variable_keys?.length) return null;
     const parsed = parseLinearLp(problem.lp,problem.variables,false,false);
@@ -194,7 +194,9 @@ function prepareEconomicRecipeCounts(highs, problem, {input,timeLimit=1.5,multiS
         // Harvest workers with different speeds must share the available roster.
         // The grouped processor can choose its fastest worker in this search.
         const crew = (multiStageTight || source) && members ? variant.match(/__byowned:(\d+)#/) : null;
-        const key = JSON.stringify([stagePrefix,name,facility,electric,variant.includes('__uncovered'),source&&members?seconds:0,whole]);
+        const doSpeedSplit = Boolean(speedSplit);
+        const speedKey = ((doSpeedSplit || source) && members) ? seconds : 0;
+        const key = JSON.stringify([stagePrefix,name,facility,electric,variant.includes('__uncovered'),speedKey,whole]);
         let group = groups.get(key);
         if (!group) {
             const id = groups.size;
@@ -209,11 +211,19 @@ function prepareEconomicRecipeCounts(highs, problem, {input,timeLimit=1.5,multiS
     }
     const activeCols = new Map();
     const keepColRe = includeInfra
-        ? /^(?:(?:s\d+:)?(?:sold:|pace#|generators#|crop_variety#|active:|environment:|pair_relax:|env_alloc:|pair_alloc:|staff:)|inv\d+:|coin_inv\d+|proc_days)/
-        : /^(?:(?:s\d+:)?(?:sold:|pace#|generators#|crop_variety#|active:)|inv\d+:|coin_inv\d+|proc_days)/;
+        ? (includePower
+            ? /^(?:(?:s\d+:)?(?:sold:|pace#|generators#|powered_units#|crop_variety#|active:|environment:|pair_relax:|env_alloc:|pair_alloc:|staff:)|inv\d+:|coin_inv\d+|proc_days)/
+            : /^(?:(?:s\d+:)?(?:sold:|pace#|generators#|crop_variety#|active:|environment:|pair_relax:|env_alloc:|pair_alloc:|staff:)|inv\d+:|coin_inv\d+|proc_days)/)
+        : (includePower
+            ? /^(?:(?:s\d+:)?(?:sold:|pace#|generators#|powered_units#|crop_variety#|active:)|inv\d+:|coin_inv\d+|proc_days)/
+            : /^(?:(?:s\d+:)?(?:sold:|pace#|generators#|crop_variety#|active:)|inv\d+:|coin_inv\d+|proc_days)/);
     const activeIntRe = includeInfra
-        ? /^(?:s\d+:)?(?:active:|environment:|pair_relax:|staff:|generators#)/
-        : /^(?:s\d+:)?active:/;
+        ? (includePower
+            ? /^(?:s\d+:)?(?:active:|environment:|pair_relax:|staff:|generators#|powered_units#)/
+            : /^(?:s\d+:)?(?:active:|environment:|pair_relax:|staff:|generators#)/)
+        : (includePower
+            ? /^(?:s\d+:)?(?:active:|powered_units#)/
+            : /^(?:s\d+:)?active:/);
     for (const [v,key] of problem.variable_keys.entries()) {
         if (pooledSites.has(v)||keepColRe.test(key)) {
             assign(v,'s'+v,parsed.bounds[v]);
@@ -323,11 +333,11 @@ function prepareEconomicRecipeCounts(highs, problem, {input,timeLimit=1.5,multiS
         pools.push({stageIdx,columns:[[g.rate,g.seconds]],terms:original.get(g.rate).map(v=>[v,g.seconds])});
     }
     const allPools = [...pools, ...excessPools];
-    return { parsed, addRow, objective, rows, bounds, recipes, pools, pooledSites, activeCols, scale, excessPools, allPools };
+    return { parsed, problem, index, original, addRow, objective, rows, bounds, recipes, pools, pooledSites, activeCols, scale, excessPools, allPools };
 }
 
-function finishEconomicRecipeCounts(highs, prep, {maxNodes=256,lastStageOnly=false,lastStagesCount=null,mipHeuristicEffort=null,mipRelGap=0.0001,mipHeuristicRunRens=null,mipHeuristicRunRins=null,mipHeuristicRunFeasibilityJump=null,mipAllowCutSeparationAtNodes=null,mipPscostMinReliable=null,mipDetectSymmetry=null,randomSeed=null,mipMaxStartNodes=null,relaxedTolerance=false,mipIterations=null}={}) {
-    const { addRow, objective, rows, bounds, recipes, pools, pooledSites, activeCols, scale, excessPools } = prep;
+function finishEconomicRecipeCounts(highs, prep, {maxNodes=256,lastStageOnly=false,lastStagesCount=null,mipHeuristicEffort=null,mipRelGap=0.0001,mipHeuristicRunRens=null,mipHeuristicRunRins=null,mipHeuristicRunFeasibilityJump=null,mipAllowCutSeparationAtNodes=null,mipPscostMinReliable=null,mipDetectSymmetry=null,randomSeed=null,mipMaxStartNodes=null,relaxedTolerance=false,mipIterations=null,warmValues=null}={}) {
+    const { parsed, problem, index, original, addRow, objective, rows, bounds, recipes, pools, pooledSites, activeCols, scale, excessPools } = prep;
     if (excessPools.some(ep => !Number.isFinite(ep.upper))) return null;
     for (const pool of pools) if (Number.isFinite(pool.upper)) addRow(pool.columns,'<=',pool.upper);
     for (const g of recipes) addRow([[g.rate,g.seconds],[g.site,-1]],'<=',0);
@@ -343,12 +353,14 @@ function finishEconomicRecipeCounts(highs, prep, {maxNodes=256,lastStageOnly=fal
         sitesByRecipe.get(name).push(site);
     }
     const totals = new Map();
+    const totalSources = new Map();
     for (const [name,columns] of sitesByRecipe) {
         let total = columns[0];
         if (columns.length>1) {
             total = 't'+totals.size;
             addRow([...columns.map(site=>[site,1]),[total,-1]],'=',0);
             bounds.set(total,[0,Infinity]);
+            totalSources.set(total,columns);
         }
         totals.set(total,name);
     }
@@ -383,12 +395,79 @@ function finishEconomicRecipeCounts(highs, prep, {maxNodes=256,lastStageOnly=fal
         // The compact model can cheaply compare hundreds of building-count patterns.
         const effort = mipHeuristicEffort != null ? mipHeuristicEffort : (lastStageOnly ? 0 : null);
         model.options.set({mip_max_nodes:maxNodes,mip_rel_gap:mipRelGap,...(effort != null ? {mip_heuristic_effort:effort} : {}),...(mipHeuristicRunRens != null ? {mip_heuristic_run_rens:mipHeuristicRunRens} : {}),...(mipHeuristicRunRins != null ? {mip_heuristic_run_rins:mipHeuristicRunRins} : {}),...(mipHeuristicRunFeasibilityJump != null ? {mip_heuristic_run_feasibility_jump:mipHeuristicRunFeasibilityJump} : {}),...(mipAllowCutSeparationAtNodes != null ? {mip_allow_cut_separation_at_nodes:mipAllowCutSeparationAtNodes} : {}),...(mipPscostMinReliable != null ? {mip_pscost_minreliable:mipPscostMinReliable} : {}),...(mipDetectSymmetry != null ? {mip_detect_symmetry:mipDetectSymmetry} : {}),...(randomSeed != null ? {random_seed:randomSeed} : {}),...(mipMaxStartNodes != null ? {mip_max_start_nodes:mipMaxStartNodes} : {}),...(relaxedTolerance ? {primal_feasibility_tolerance:1e-7,dual_feasibility_tolerance:1e-7} : {})});
+        if (warmValues) {
+            try {
+                let warmArr = null;
+                if (Array.isArray(warmValues) && warmValues.length === problem.variables) {
+                    warmArr = Float64Array.from(warmValues);
+                } else if (Array.isArray(warmValues.pairs)) {
+                    warmArr = new Float64Array(problem.variables);
+                    for (const [k, val] of warmValues.pairs) {
+                        if (k.includes('powered_units#')) continue;
+                        const vi = index.get(k);
+                        if (vi != null) warmArr[vi] = val;
+                    }
+                    // Recompute powered_units# directly from full problem rows so pruned ordinals never mismatch.
+                    for (const { hi, coefficients } of parsed.rows) {
+                        if (hi > 1e-9) continue;
+                        let pVar = -1;
+                        let sumPos = 0;
+                        let ok = true;
+                        for (const [v, c] of coefficients) {
+                            const vk = problem.variable_keys[v] || '';
+                            if (c < -0.5 && vk.includes('powered_units#')) {
+                                if (pVar >= 0) { ok = false; break; }
+                                pVar = v;
+                            } else if (c > 0) {
+                                sumPos += c * (warmArr[v] || 0);
+                            } else {
+                                ok = false; break;
+                            }
+                        }
+                        if (ok && pVar >= 0 && sumPos > 1e-9) {
+                            warmArr[pVar] = Math.max(warmArr[pVar], Math.ceil(sumPos - 1e-7));
+                        }
+                    }
+                }
+                if (warmArr) {
+                    const generalSet = new Set(generalKeys);
+                    const wholeNSet = new Set(recipes.filter(g => g.whole).map(g => g.site));
+                    const colValMap = new Map();
+                    for (const [col, vars] of original) {
+                        let s = 0;
+                        for (const v of vars) s += warmArr[v] || 0;
+                        colValMap.set(col, (generalSet.has(col) || wholeNSet.has(col)) ? Math.round(s) : s);
+                    }
+                    for (const [tot, cols] of totalSources) {
+                        let s = 0;
+                        for (const c of cols) s += colValMap.get(c) || 0;
+                        colValMap.set(tot, Math.round(s));
+                    }
+                    const numCols = model.getDimensions().numCols;
+                    const colValue = new Array(numCols);
+                    for (let i = 0; i < numCols; i++) {
+                        colValue[i] = colValMap.get(model.getColName(i)) ?? 0;
+                    }
+                    model.setSolution({ colValue });
+                }
+            } catch (_) { /* ignore warm-start errors */ }
+        }
         if (mipIterations > 0) runPlanModel(model, highs, mipIterations);
         else model.run();
         if (model.getModelStatus()===highs.constants.modelStatus.infeasible) {
             return Object.assign(new Map(),{infeasible:true});
         }
-        if (model.info.get('primal_solution_status')!==highs.constants.solutionStatus.feasible) return null;
+        const excessUpper = excessPools.reduce((sum, ep) => sum + (ep.upper || 0), 0);
+        const dual = model.info.get('mip_dual_bound');
+        if (model.info.get('primal_solution_status')!==highs.constants.solutionStatus.feasible) {
+            if (Number.isFinite(dual) && dual < 1e25) {
+                const onlyBound = new Map();
+                onlyBound.upper = dual + excessUpper * scale + 1e-7;
+                onlyBound.proven = false;
+                return onlyBound;
+            }
+            return null;
+        }
         const values = model.getSolution().colValue;
         const selected = new Map();
         const rates = new Map(recipes.map(group=>[group.rate,group]));
@@ -411,9 +490,7 @@ function finishEconomicRecipeCounts(highs, prep, {maxNodes=256,lastStageOnly=fal
         // planner's recipe metadata. Merging columns relaxes every retained
         // row and every missing row is dropped. Only the resulting dual bound
         // can certify income. Its primal solution supplies site hints.
-        const dual = model.info.get('mip_dual_bound');
         const objVal = model.getObjectiveValue();
-        const excessUpper = excessPools.reduce((sum, ep) => sum + (ep.upper || 0), 0);
         if (Number.isFinite(objVal))
             selected.objective = objVal + excessUpper * scale;
         if (Number.isFinite(dual) && dual<1e25)

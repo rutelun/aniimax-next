@@ -558,7 +558,7 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
                     active_continuous_recipes:active,continuous_checked_recipes:trial.always_running_recipes,continuous_site_counts:counts,
                     comparison_seed:{keys:problem.variable_keys,values},comparison_scores:{crop_variety:stage.crop_variety},
                     comparison_goals:{currency,currency_value:rebuilt.rate_per_second,crop_variety:stage.crop_variety,
-                        pace:priorities.includes('level_up')&&pace>=0?values[pace]:null,
+                        pace:priorities.includes('level_up')?(pace>=0 && values[pace]>1e-9 ? values[pace] : (best.comparison_goals?.pace ?? null)):null,
                         floors:(rebuilt.priorities??[]).filter(p=>p.target!=='level_up').map(p=>[p.target,p.per_second])}};
                 if(plannedGens>(candidate.power_generators??0)){
                     candidate=sizeAutomaticGenerators(candidate,trial,plannedGens,candidate.power_used??0);
