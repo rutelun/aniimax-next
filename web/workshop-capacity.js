@@ -12,6 +12,7 @@ import {refineClimate} from './staffing-search.js';
 
 const DAY=86400;
 const options={mip_rel_gap:0,mip_abs_gap:0,mip_feasibility_tolerance:1e-7,primal_feasibility_tolerance:1e-10};
+const finishOptions={...options,mip_rel_gap:1e-4,mip_pscost_minreliable:2,mip_heuristic_run_feasibility_jump:false};
 const asMap=seed=>new Map(seed.keys.map((key,i)=>[key,seed.values[i]]));
 const expression=terms=>terms.map(([v,c])=>(c<0?'- ':'+ ')+Math.abs(c)+' x'+v).join(' ');
 const addRows=(lp,rows)=>lp.replace('\nBounds\n','\n'+rows.join('\n')+'\nBounds\n');
@@ -124,14 +125,6 @@ function prepareFitCapacity(pkg,trial,baseline,background,demand,moving,mode,sta
     for(const [v,key] of problem.variable_keys.entries()){
         if(/^(environment:|pair:|pair_relax:|staff:)/.test(key) && !key.startsWith('staff:Crackle Generator:')){
             rows.push(' fixed_post_'+v+': x'+v+' = '+Math.round(source.get(key)??0));
-        }else if(key.startsWith('post:facility:')){
-            const m=/^post:facility:([^:]+):/.exec(key);
-            if(m && !activeFacilities.has(m[1]))rows.push(' fixed_post_'+v+': x'+v+' = 0');
-        }else if(key.startsWith('post:')){
-            const m=/^post:(.+?):(?:owned|reserve):/.exec(key);
-            if(m && !movingRecipes.has(m[1].split('__')[0]) && !activeRecipeKeys.has(m[1])){
-                rows.push(' fixed_post_'+v+': x'+v+' = 0');
-            }
         }
     }
     if(mode!=='fixed'){
@@ -171,9 +164,9 @@ function finishFitCapacity(pkg,highs,prep,speedValues,trial,background,demand,mo
     const {payload,stageJson,problem,pace,rateColumns,lp,currency,priorities}=prep;
     const solvedOk=r=>['Optimal','Objective target reached','Gap target reached'].includes(r.Status);
     const run=(lpStr,seed)=>{
-        let result=solveWithIncumbent(highs,{...problem,lp:lpStr},options,seed,false);
+        let result=solveWithIncumbent(highs,{...problem,lp:lpStr},finishOptions,seed,false);
         if(result.Status==='Infeasible' && !(result.Nodes>0))
-            result=solveWithIncumbent(highs,{...problem,lp:lpStr},{...options,presolve:'off'},seed,false);
+            result=solveWithIncumbent(highs,{...problem,lp:lpStr},{...finishOptions,presolve:'off'},seed,false);
         return result;
     };
     const read=solution=>problem.variable_keys.map((_,v)=>solution.Columns['x'+v]?.Primal??0);
@@ -221,10 +214,7 @@ function fitCapacity(pkg,highs,trial,baseline,background,demand,moving,mode,stag
     const prep=prepareFitCapacity(pkg,trial,baseline,background,demand,moving,mode,stage,catalog,problem);
     if(!prep)return null;
     const hasFloor=Number.isFinite(minPace) && minPace>1e-9;
-    const fastestLp=hasFloor
-        ? addRows(prep.fastest,[` pace_floor: x${prep.pace} >= ${Math.max(0,minPace-1e-10)}`])
-        : prep.fastest;
-    const speedModel={...prep.problem,lp:fastestLp};
+    const speedModel={...prep.problem,lp:prep.fastest};
     const speedOpts={...options,...(hasFloor ? {minDual:minPace-1e-9} : {})};
     let speed=solveWithIncumbent(highs,speedModel,speedOpts,undefined,false);
     if(speed.Status==='Infeasible' && !(speed.Nodes>0))
@@ -318,7 +308,7 @@ async function minimizeClimate(pkg,solve,problem,payload,stageJson,plan,values,{
         const hasOwnedHF=pools.some(pool=>!pool.reserve && pool.anchors.some(v=>
             curProblem.variable_keys[v]?.startsWith('staff:Heat Furnace:')));
         if(tempModes.size>=3 || (reserveHF && hasOwnedCU) || (reserveCU && hasOwnedHF)){
-            const exactPayload=JSON.stringify({...JSON.parse(curPayload),relax_pair_coverage:false,relax_env_coverage:true});
+            const exactPayload=JSON.stringify({...JSON.parse(curPayload),relax_pair_coverage:false,...(!input.roster && !Object.values(input.season_crop_minimums||{}).some(c=>c>0) ? {relax_env_coverage:true} : {})});
             const exactP=JSON.parse(pkg.exact_problem(exactPayload,stageJson));
             if(exactP?.lp && exactP.variable_keys?.some(k=>k.startsWith('pair:'))){
                 const byKey=new Map(curProblem.variable_keys.map((k,i)=>[k,curValues[i]]));
@@ -643,7 +633,7 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
                         : rawReport;
                     const restricted=refinedLp!==problem.lp ? {...problem,lp:refinedLp} : problem;
                     const refined=await refineElectricStaffing(restricted,{values:best.comparison_seed.values},solve,
-                        {pkg,input:trial,report,fixedRecipes,highs});
+                        {pkg,input:trial,report,fixedRecipes,highs,evaluateSolve});
                     if(refined?.values && refined.values!==best.comparison_seed.values){
                         let nextValues=refined.values;
                         try{

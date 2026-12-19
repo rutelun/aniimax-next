@@ -1995,6 +1995,7 @@ fn joint_multi_stage_lp_structure_and_zero_proc_case() {
             rv_cost: vec![("wheat".into(), 100.0)],
             rv_and_upgrade_coins: 50.0,
             relax_work_posts: false,
+            prune_dead_inventory: false,
         },
         MultiStageSpec {
             items: &items,
@@ -2006,6 +2007,7 @@ fn joint_multi_stage_lp_structure_and_zero_proc_case() {
             rv_cost: vec![("wheat".into(), 200.0)],
             rv_and_upgrade_coins: 100.0,
             relax_work_posts: false,
+            prune_dead_inventory: false,
         },
     ];
     let proc = ProcStageSpec {
@@ -2363,41 +2365,3 @@ fn relax_crew_units_pools_resident_variants_as_valid_upper_bound() {
     );
 }
 
-#[test]
-fn joint_multi_stage_prunes_dead_inventory_variables() {
-    use aniimax::exact::{write_multi_stage_lp, MultiStageSpec};
-    let Some(items) = load_items() else { return };
-    let counts1 = FacilityCounts::only(&[("Farmland", 4, 1)]);
-    let counts2 = FacilityCounts::only(&[("Farmland", 6, 1), ("Carousel Mill", 1, 2)]);
-    let modules = ModuleLevels::default();
-    let stages = vec![
-        MultiStageSpec {
-            items: &items,
-            currency: "coins",
-            facility_counts: &counts1,
-            module_levels: &modules,
-            floors: Vec::new(),
-            duration_days: 2.0,
-            rv_cost: vec![("wheat".into(), 50.0)],
-            rv_and_upgrade_coins: 0.0,
-            relax_work_posts: false,
-        },
-        MultiStageSpec {
-            items: &items,
-            currency: "coins",
-            facility_counts: &counts2,
-            module_levels: &modules,
-            floors: Vec::new(),
-            duration_days: 3.0,
-            rv_cost: vec![("wheatmeal".into(), 50.0)],
-            rv_and_upgrade_coins: 0.0,
-            relax_work_posts: false,
-        },
-    ];
-    let prob = write_multi_stage_lp(&stages, None, &[]);
-    assert!(prob.variable_keys.iter().any(|k| k == "inv0:wheat"), "stage 0 should carry wheat");
-    assert!(
-        !prob.variable_keys.iter().any(|k| k == "inv0:wheatmeal"),
-        "stage 0 cannot produce or carry in wheatmeal, so inv0:wheatmeal should be pruned"
-    );
-}

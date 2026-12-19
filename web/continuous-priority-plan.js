@@ -401,20 +401,24 @@ export async function tryPriorityPlan(pkg,input,options={}) {
     const compactInput=collapsedInput.compact_dispatch ? collapsedInput : {...collapsedInput,compact_dispatch:true};
     let fastIncumbent=null;
     const prefixCache={};
-    if(!compactInput.relax_pair_coverage) {
+    const hasSeasonCrops=Object.values(compactInput.season_crop_minimums||{}).some(c=>c>0);
+    const allowRelaxEnv=!compactInput.roster && !hasSeasonCrops && compactInput.relax_env_coverage!==false;
+    if(!compactInput.relax_pair_coverage && (compactInput.roster || compactInput.level_up || compactInput.level_up_preview || !hasSeasonCrops)) {
         const meta={usedPairRelax:false,pairRelaxFailed:false};
-        const fast=await tryPriorityPlanOnce(pkg,{...compactInput,relax_pair_coverage:true},
+        const fast=await tryPriorityPlanOnce(pkg,{...compactInput,relax_pair_coverage:true,
+            ...(allowRelaxEnv ? {relax_env_coverage:true} : {})},
             {...baseOpts,onIncumbent:options.onIncumbent ? p=>{fastIncumbent=p;} : undefined},meta,prefixCache);
         if(fast)return expand(fast);
-        // Relaxed pair/env coverage now reconstructs exact PairOptions directly inside exact_plan.
-        // Only retry with 1,200+ explicit pair:* integers if reconstruction hit an unpackable hull gap.
-        if(!meta.pairRelaxFailed){
+        // Relaxed pair coverage is a strict relaxation of exact pair coverage.
+        // If no solve ever used a relaxed pair variable (pair_relax = 0),
+        // retrying with 400+ exact pair variables cannot succeed or tighten bounds.
+        if(!meta.usedPairRelax){
             if(fastIncumbent)options.onIncumbent?.(expand(fastIncumbent));
             return null;
         }
     }
     let exactIncumbent=null;
-    const exactPairInput=compactInput.relax_env_coverage===false ? compactInput : {...compactInput,relax_env_coverage:true};
+    const exactPairInput=allowRelaxEnv ? {...compactInput,relax_env_coverage:true} : compactInput;
     const exact=await tryPriorityPlanOnce(pkg,exactPairInput,
         {...baseOpts,onIncumbent:options.onIncumbent ? p=>{exactIncumbent=p;options.onIncumbent(expand(p));} : undefined},undefined,prefixCache);
     if(!exact && !exactIncumbent && fastIncumbent)options.onIncumbent?.(expand(fastIncumbent));
@@ -2415,6 +2419,37 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
     }
     if(!restored)return null;
     notePairRelax(restored.keys,restored.values);
+    if(usesPairRelax(restored.keys,restored.values)){
+        // Pass 1's dual bound from relax_pair_coverage=true is a valid global
+        // upper bound for exact pair coverage. Lift the primal shift directly
+        // onto the exact pair model to avoid repeating the bound loop.
+        const exactInput={...activeInput,relax_pair_coverage:false};
+        const exactFullPayload=JSON.stringify({...exactInput,always_running_recipes:undefined,restrict_to_checked_recipes:false});
+        const exactFullIncome=priority(exactFullPayload,currencyStage,currency);
+        const acceptExact=(actual)=>{
+            if(!actual?.values)return null;
+            const exactObj=sum(exactFullIncome.primary_objective,actual.values);
+            const compatible=ceilings.filter(ceiling=>ceiling>=exactObj-1e-7);
+            if(!compatible.length)return null;
+            const exactUpper=Math.max(exactObj,Math.min(...compatible));
+            if(!skipCoinProof && exactUpper>exactObj*stepBGapFactor)return null;
+            return {actual,exactObj,exactUpper};
+        };
+        let accepted=exactFullIncome?.lp?acceptExact(await restoreCatalogue(highs,solveModel,exactFullIncome,restored)):null;
+        if(!accepted && exactFullIncome?.lp){
+            accepted=acceptExact(await restoreCatalogue(highs,solveModel,exactFullIncome,restored,{fixRates:false}));
+        }
+        if(!accepted)return null;
+        const {actual:exactActual,exactObj,exactUpper}=accepted;
+        activeInput=exactInput;
+        payloadFor=(scope,restricted=false,counts)=>JSON.stringify({...activeInput,always_running_recipes:[...scope],
+            recipe_site_limits:counts && Object.fromEntries(counts),restrict_to_checked_recipes:restricted});
+        relaxed=payloadFor([]);
+        fullPayload=exactFullPayload;
+        fullIncome=exactFullIncome;
+        upper=exactUpper;
+        restored={keys:exactFullIncome.variable_keys,values:exactActual.values,objective:exactObj};
+    }
     best=restored;
     // The provisional map will be measured and solved again. On the final
     // map, compare the restored shift against this map's own income ceiling.
@@ -2632,7 +2667,8 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
                 plan=sPlan;
                 fastVerified=true;
             }else{
-                const exactScopedPayload=JSON.stringify({...JSON.parse(payload),relax_pair_coverage:false,relax_env_coverage:activeInput.relax_env_coverage??true});
+                const allowExactEnv=!activeInput.roster && activeInput.relax_env_coverage!==false && !Object.values(activeInput.season_crop_minimums||{}).some(c=>c>0);
+                const exactScopedPayload=JSON.stringify({...JSON.parse(payload),relax_pair_coverage:false,...(allowExactEnv ? {relax_env_coverage:true} : {})});
                 const exactScopedP=exact(exactScopedPayload,request);
                 if(exactScopedP?.lp && exactScopedP.variable_keys?.some(k=>k.startsWith('pair:'))){
                     const byKey=new Map(last.p.variable_keys.map((k,i)=>[k,last.r.values[i]]));
@@ -2767,7 +2803,8 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
     } else if(!plan.success&&refined!==r){final=r;plan=audit(final.values);}
     if((!plan.success || !Number.isFinite(plan.rate_per_second) || plan.rate_per_second+1e-7<minRate || plan.rate_per_second>upper+1e-7)
         && activeInput.relax_pair_coverage){
-        const exactPayload=JSON.stringify({...JSON.parse(finalPayload),relax_pair_coverage:false,relax_env_coverage:activeInput.relax_env_coverage??true});
+        const exactEnvOpt = !activeInput.roster && activeInput.relax_env_coverage!==false && !Object.values(activeInput.season_crop_minimums||{}).some(c=>c>0) ? {relax_env_coverage:true} : {};
+        const exactPayload=JSON.stringify({...JSON.parse(finalPayload),relax_pair_coverage:false,...exactEnvOpt});
         const exactP=exact(exactPayload,request);
         const exactLocal=exactP?.lp ? keepRawIncome(restrict(exactP,names),exact(exactPayload,currencyStage),minRate) : null;
         if(exactLocal){
@@ -2780,8 +2817,8 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
                     && exactPlan.rate_per_second+1e-7>=minRate && exactPlan.rate_per_second<=upper+1e-7){
                     p=exactP;
                     finalPayload=exactPayload;
-                    fullPayload=JSON.stringify({...JSON.parse(fullPayload),relax_pair_coverage:false,relax_env_coverage:activeInput.relax_env_coverage??true});
-                    payload=JSON.stringify({...JSON.parse(payload),relax_pair_coverage:false,relax_env_coverage:activeInput.relax_env_coverage??true});
+                    fullPayload=JSON.stringify({...JSON.parse(fullPayload),relax_pair_coverage:false,...exactEnvOpt});
+                    payload=JSON.stringify({...JSON.parse(payload),relax_pair_coverage:false,...exactEnvOpt});
                     final=exactLifted;
                     plan=exactPlan;
                 }
@@ -2829,7 +2866,8 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
         const hasOwnedHF = pools.some(pool => !pool.reserve && pool.anchors.some(v =>
             p.variable_keys[v]?.startsWith('staff:Heat Furnace:')));
         if (tempModes.size >= 3 || (reserveHF && hasOwnedCU) || (reserveCU && hasOwnedHF)) {
-            const exactPayload = JSON.stringify({ ...JSON.parse(finalPayload), relax_pair_coverage: false, relax_env_coverage: true });
+            const exactEnvOpt2 = !activeInput.roster && activeInput.relax_env_coverage!==false && !Object.values(activeInput.season_crop_minimums||{}).some(c=>c>0) ? {relax_env_coverage:true} : {};
+            const exactPayload = JSON.stringify({ ...JSON.parse(finalPayload), relax_pair_coverage: false, ...exactEnvOpt2 });
             const exactP = exact(exactPayload, request);
             if (exactP?.lp && exactP.variable_keys?.some(k => k.startsWith('pair:'))) {
                 const byKey = new Map(p.variable_keys.map((k, i) => [k, final.values[i]]));
@@ -2852,7 +2890,7 @@ async function searchPriorityPlan(pkg,input,{highs,solveModel,step=()=>{},first=
                         if (checked.success && keepsProduction(plan, checked)
                             && checked.rate_per_second >= minRate - 1e-7 && checked.rate_per_second <= upper + 1e-7) {
                             p = exactP;
-                            payload = JSON.stringify({ ...JSON.parse(payload), relax_pair_coverage: false, relax_env_coverage: activeInput.relax_env_coverage ?? true });
+                            payload = JSON.stringify({ ...JSON.parse(payload), relax_pair_coverage: false, ...exactEnvOpt2 });
                             final = cleaned;
                             plan = checked;
                         }

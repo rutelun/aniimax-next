@@ -297,31 +297,35 @@ async function exactPlanJsonOnce(pkg, payload, step = () => {}, first = () => {}
         && (parsed.priorities?.length ?? 0) > 1
         ? { prune_slower_electric: true }
         : {};
-    const useRelaxEnv = parsed.relax_env_coverage !== false && !comparison && !parsed.fixed_homeland;
+    const hasSeasonCrops = Object.values(parsed.season_crop_minimums || {}).some(c => c > 0);
+    const useRelaxEnv = parsed.relax_env_coverage !== false && !parsed.roster && !hasSeasonCrops && !comparison && !parsed.fixed_homeland;
     if (!parsed.relax_pair_coverage && useRelaxEnv) {
-        try {
-            return await exactPlanJsonCore(
-                pkg,
-                JSON.stringify({ ...parsed, ...pruneElec, relax_pair_coverage: true, relax_env_coverage: true }),
-                step,
-                first,
-                comparison,
-                deadline,
-                initialSeed,
-                true,
-            );
-        } catch (error) {
-            if (error !== PAIR_RELAX_RETRY) {
-                // On rare relaxed-env hull-gap failure, fall back to exact single-building env coverage.
-                if (!/climate|environment|covered|could not/i.test(String(error?.message || error))) throw error;
-                return exactPlanJsonCore(
+        if (!hasSeasonCrops) {
+            try {
+                return await exactPlanJsonCore(
                     pkg,
-                    JSON.stringify({ ...parsed, ...pruneElec, relax_pair_coverage: false, relax_env_coverage: false }),
-                    step, first, comparison, deadline, initialSeed, false,
+                    JSON.stringify({ ...parsed, ...pruneElec, relax_pair_coverage: true, relax_env_coverage: true }),
+                    step,
+                    first,
+                    comparison,
+                    deadline,
+                    initialSeed,
+                    true,
                 );
+            } catch (error) {
+                if (error !== PAIR_RELAX_RETRY) {
+                    // On rare relaxed-env hull-gap failure, fall back to exact single-building env coverage.
+                    if (!/climate|environment|covered|could not/i.test(String(error?.message || error))) throw error;
+                    return exactPlanJsonCore(
+                        pkg,
+                        JSON.stringify({ ...parsed, ...pruneElec, relax_pair_coverage: false, relax_env_coverage: false }),
+                        step, first, comparison, deadline, initialSeed, false,
+                    );
+                }
             }
         }
-        // Pair relaxation was active: retry with exact pair coverage while keeping convex-hull single-building env coverage.
+        // Retry (or start directly for seasonal multi-climate crops) with exact pair coverage
+        // while keeping convex-hull single-building env coverage.
         try {
             return await exactPlanJsonCore(
                 pkg,

@@ -53,7 +53,9 @@ async function solveDraftShift(model, settings, solve, warm, counts, workload, h
     let specCtrl = null, specWorkPromise = null;
     try {
         let usedPresolveOff = false;
-        const draftWorkGap = provisional ? { mip_abs_gap: 0.05 } : {};
+        const draftWorkGap = provisional
+            ? { mip_abs_gap: 0.05, mip_pscost_minreliable: 2, mip_heuristic_run_feasibility_jump: false }
+            : { mip_abs_gap: 0.01, mip_pscost_minreliable: 2, mip_heuristic_run_feasibility_jump: false };
         if (team == null) {
             if (evaluateSolve && validWarmTeam) {
                 specCtrl = new AbortController();
@@ -70,6 +72,15 @@ async function solveDraftShift(model, settings, solve, warm, counts, workload, h
             const aboveLower = lpLower != null ? team > lpLower : (validWarmTeam && team >= warmTeam);
             const shouldRetryPresolveOff = aboveLower && team > 0 && (hasManualGathering || (hasManualSwitch && validWarmTeam && team >= warmTeam));
             if (shouldRetryPresolveOff) {
+                if (specCtrl && team !== warmTeam) {
+                    specCtrl.abort();
+                    specCtrl = null;
+                    specWorkPromise = null;
+                }
+                if (evaluateSolve && !specWorkPromise) {
+                    specCtrl = new AbortController();
+                    specWorkPromise = evaluateSolve(makeWorkModel(team), { ...settings, ...draftWorkGap, rawOptions: true, warm: minimum.values, signal: specCtrl.signal });
+                }
                 // Only search strictly below the presolve='on' team size: if counts <= team - 1
                 // is infeasible under presolve='off', team is certified without re-proving it.
                 const improveModel = {
@@ -84,12 +95,17 @@ async function solveDraftShift(model, settings, solve, warm, counts, workload, h
                     team = retryTeam;
                     teamProven = Boolean(retry.proven) || (lpLower != null && team <= lpLower);
                     usedPresolveOff = true;
+                    if (specCtrl) {
+                        specCtrl.abort();
+                        specCtrl = null;
+                        specWorkPromise = null;
+                    }
                 }
             }
             if (!Number.isSafeInteger(team) || team < 0 || team >= headWeight
                 || Math.abs(team + minimum.objective) > 1e-7) return null;
             countWarm = minimum.values;
-            if (specCtrl && team !== warmTeam) {
+            if (specCtrl && !shouldRetryPresolveOff && team !== warmTeam) {
                 specCtrl.abort();
                 specCtrl = null;
                 specWorkPromise = null;

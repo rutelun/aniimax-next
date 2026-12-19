@@ -1,5 +1,6 @@
 import {parseLinearLp} from './highs-reuse.js';
 import {requiredRecipeSites} from './priority-ceilings.js';
+import {runPlanModel} from './highs-solve.js';
 
 const expression = terms => [...terms].map(([v,c]) => `${c<0?'-':'+'} ${Math.abs(c)} ${v}`).join(' ');
 
@@ -152,7 +153,7 @@ async function workerPoolBoundsAsync(highs, problem, pools, parsed, evalPoolBoun
 // Solve the smaller material-balance and physical-capacity problem before
 // choosing the individual workers. A pattern is only a proposal for the full
 // planner, which still chooses staffing, routes and ingredient availability.
-function prepareEconomicRecipeCounts(highs, problem, {input,timeLimit=1.5,multiStageTight=false,allowContinuousWorkshops=false}={}) {
+function prepareEconomicRecipeCounts(highs, problem, {input,timeLimit=1.5,multiStageTight=false,allowContinuousWorkshops=false,includeInfra=false}={}) {
     if (!(timeLimit>0) || !problem.production_only || !problem.recipe_options?.length ||
         !Array.isArray(problem.integer_groups) || problem.variables!==problem.variable_keys?.length) return null;
     const parsed = parseLinearLp(problem.lp,problem.variables,false,false);
@@ -207,10 +208,16 @@ function prepareEconomicRecipeCounts(highs, problem, {input,timeLimit=1.5,multiS
         assign(site,group.site,[0,Infinity]);
     }
     const activeCols = new Map();
+    const keepColRe = includeInfra
+        ? /^(?:(?:s\d+:)?(?:sold:|pace#|generators#|crop_variety#|active:|environment:|pair_relax:|env_alloc:|pair_alloc:|staff:)|inv\d+:|coin_inv\d+|proc_days)/
+        : /^(?:(?:s\d+:)?(?:sold:|pace#|generators#|crop_variety#|active:)|inv\d+:|coin_inv\d+|proc_days)/;
+    const activeIntRe = includeInfra
+        ? /^(?:s\d+:)?(?:active:|environment:|pair_relax:|staff:|generators#)/
+        : /^(?:s\d+:)?active:/;
     for (const [v,key] of problem.variable_keys.entries()) {
-        if (pooledSites.has(v)||/^(?:(?:s\d+:)?(?:sold:|pace#|generators#|crop_variety#|active:)|inv\d+:|coin_inv\d+|proc_days)/.test(key)) {
+        if (pooledSites.has(v)||keepColRe.test(key)) {
             assign(v,'s'+v,parsed.bounds[v]);
-            if (parsed.integers[v] && /^(?:s\d+:)?active:/.test(key)) activeCols.set('s'+v,key);
+            if (parsed.integers[v] && activeIntRe.test(key)) activeCols.set('s'+v,key);
         }
     }
     const rows = new Set(), objective = new Map();
@@ -319,7 +326,7 @@ function prepareEconomicRecipeCounts(highs, problem, {input,timeLimit=1.5,multiS
     return { parsed, addRow, objective, rows, bounds, recipes, pools, pooledSites, activeCols, scale, excessPools, allPools };
 }
 
-function finishEconomicRecipeCounts(highs, prep, {maxNodes=256,lastStageOnly=false,lastStagesCount=null,mipHeuristicEffort=null,mipRelGap=0.0001,mipHeuristicRunRens=null,mipHeuristicRunRins=null,mipHeuristicRunFeasibilityJump=null,mipAllowCutSeparationAtNodes=null,mipPscostMinReliable=null,mipDetectSymmetry=null,randomSeed=null,mipMaxStartNodes=null,relaxedTolerance=false}={}) {
+function finishEconomicRecipeCounts(highs, prep, {maxNodes=256,lastStageOnly=false,lastStagesCount=null,mipHeuristicEffort=null,mipRelGap=0.0001,mipHeuristicRunRens=null,mipHeuristicRunRins=null,mipHeuristicRunFeasibilityJump=null,mipAllowCutSeparationAtNodes=null,mipPscostMinReliable=null,mipDetectSymmetry=null,randomSeed=null,mipMaxStartNodes=null,relaxedTolerance=false,mipIterations=null}={}) {
     const { addRow, objective, rows, bounds, recipes, pools, pooledSites, activeCols, scale, excessPools } = prep;
     if (excessPools.some(ep => !Number.isFinite(ep.upper))) return null;
     for (const pool of pools) if (Number.isFinite(pool.upper)) addRow(pool.columns,'<=',pool.upper);
@@ -376,7 +383,8 @@ function finishEconomicRecipeCounts(highs, prep, {maxNodes=256,lastStageOnly=fal
         // The compact model can cheaply compare hundreds of building-count patterns.
         const effort = mipHeuristicEffort != null ? mipHeuristicEffort : (lastStageOnly ? 0 : null);
         model.options.set({mip_max_nodes:maxNodes,mip_rel_gap:mipRelGap,...(effort != null ? {mip_heuristic_effort:effort} : {}),...(mipHeuristicRunRens != null ? {mip_heuristic_run_rens:mipHeuristicRunRens} : {}),...(mipHeuristicRunRins != null ? {mip_heuristic_run_rins:mipHeuristicRunRins} : {}),...(mipHeuristicRunFeasibilityJump != null ? {mip_heuristic_run_feasibility_jump:mipHeuristicRunFeasibilityJump} : {}),...(mipAllowCutSeparationAtNodes != null ? {mip_allow_cut_separation_at_nodes:mipAllowCutSeparationAtNodes} : {}),...(mipPscostMinReliable != null ? {mip_pscost_minreliable:mipPscostMinReliable} : {}),...(mipDetectSymmetry != null ? {mip_detect_symmetry:mipDetectSymmetry} : {}),...(randomSeed != null ? {random_seed:randomSeed} : {}),...(mipMaxStartNodes != null ? {mip_max_start_nodes:mipMaxStartNodes} : {}),...(relaxedTolerance ? {primal_feasibility_tolerance:1e-7,dual_feasibility_tolerance:1e-7} : {})});
-        model.run();
+        if (mipIterations > 0) runPlanModel(model, highs, mipIterations);
+        else model.run();
         if (model.getModelStatus()===highs.constants.modelStatus.infeasible) {
             return Object.assign(new Map(),{infeasible:true});
         }

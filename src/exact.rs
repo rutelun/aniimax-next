@@ -1156,8 +1156,6 @@ fn add_movement_work<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem, us
     let mut posts = BTreeMap::<(String, usize), usize>::new();
     let mut local_work = BTreeMap::<usize, Vec<(usize, f64)>>::new();
     let mut turn_posts = BTreeMap::<String, Vec<(usize, f64)>>::new();
-    let mut has_crop_post = vec![false; crew.members.len()];
-    let mut deferred_projected: Vec<(&'a ProductionItem, usize, usize, f64, f64)> = Vec::new();
     for (&(recipe, rate), &(_, unit)) in rates.iter().zip(units) {
         for crop in work_groups(recipe, counts) {
             let ability = crop.as_ref().map_or("Production", |(ability, _)| ability.as_str());
@@ -1229,14 +1227,21 @@ fn add_movement_work<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem, us
                     && !counts.takes_turns(recipe)
                     && seconds > 0.0
                 {
-                    deferred_projected.push((recipe, rate, member, seconds, mobile_travel));
+                    // Exact Fourier-Motzkin projection for single-member by_worker recipes:
+                    // post = local * seconds, mobile = rate - local >= 0, and local * seconds <= rate * production_time <= unit.
+                    let ub = (counts.get_count(&recipe.facility).min(crew.members[member].count) as f64) / seconds;
+                    let local = model.add(0.0, (0.0, ub), false, VarKind::Extra);
+                    model.constrain(vec![(local, 1.0), (rate, -1.0)], ComparisonOp::Le, 0.0);
+                    anchored[member].push((local, seconds));
+                    busy[member].push((rate, seconds + mobile_travel));
+                    busy[member].push((local, -mobile_travel));
+                    model.tiebreak.push((local, 1e-9 * seconds));
+                    model.tiebreak.push((rate, 1e-8 * (seconds + mobile_travel)));
+                    model.tiebreak.push((local, -1e-8 * mobile_travel));
                     projected = true;
                     continue;
                 }
                 let key = (work_station(recipe), member);
-                if crop.is_some() {
-                    has_crop_post[member] = true;
-                }
                 let post = *posts.entry(key.clone()).or_insert_with(|| {
                     let post = model.add(0.0, (0.0, counts.get_count(&recipe.facility).min(crew.members[member].count) as f64),
                         !counts.relax_work_posts(),
@@ -1263,29 +1268,6 @@ fn add_movement_work<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem, us
             if !projected {
                 model.constrain(demand, ComparisonOp::Eq, 0.0);
             }
-        }
-    }
-    for (recipe, rate, member, seconds, mobile_travel) in deferred_projected {
-        if mobile_travel <= 0.0 {
-            busy[member].push((rate, seconds));
-            model.tiebreak.push((rate, 1e-8 * seconds));
-        } else if !has_crop_post[member] && seconds <= recipe.production_time + 1e-9 {
-            // Without crop posts, every continuous anchored term is bounded above by the same
-            // member's busy sum (residents/climate match 1:1, takes_turns continuous posts equal
-            // local_work <= busy), so setting local = rate is exact and eliminates the Extra var.
-            busy[member].push((rate, seconds));
-            model.tiebreak.push((rate, (1e-8 + 1e-9) * seconds));
-        } else {
-            // Exact Fourier-Motzkin projection when a member also has crop WorkPosts.
-            let ub = (counts.get_count(&recipe.facility).min(crew.members[member].count) as f64) / seconds;
-            let local = model.add(0.0, (0.0, ub), false, VarKind::Extra);
-            model.constrain(vec![(local, 1.0), (rate, -1.0)], ComparisonOp::Le, 0.0);
-            anchored[member].push((local, seconds));
-            busy[member].push((rate, seconds + mobile_travel));
-            busy[member].push((local, -mobile_travel));
-            model.tiebreak.push((local, 1e-9 * seconds));
-            model.tiebreak.push((rate, 1e-8 * (seconds + mobile_travel)));
-            model.tiebreak.push((local, -1e-8 * mobile_travel));
         }
     }
     for (post, mut terms) in local_work { terms.push((post, -1.0)); model.constrain(terms, ComparisonOp::Le, 0.0); }
@@ -1662,7 +1644,7 @@ fn build_model_inner<'a>(
     let mut dispatch_units = BTreeMap::<(&str, &str, Option<u32>, bool), Vec<(&ProductionItem, usize)>>::new();
     for &(recipe, unit) in &units_of {
         if facility_counts.dispatch_production(recipe) {
-            dispatch_units.entry((&recipe.facility, crate::models::base_item_name(&recipe.name), electric_level(&recipe.name), true)).or_default().push((recipe, unit));
+            dispatch_units.entry((&recipe.facility, crate::models::base_item_name(&recipe.name), None, true)).or_default().push((recipe, unit));
         } else if is_relaxed_crew_pool(recipe) {
             dispatch_units.entry((&recipe.facility, crate::models::base_item_name(&recipe.name), electric_level(&recipe.name), false)).or_default().push((recipe, unit));
         } else { physical_units.push((recipe, unit)); }
@@ -1674,10 +1656,14 @@ fn build_model_inner<'a>(
         } else if !dispatched {
             VarKind::PooledUnits(recipe)
         } else { VarKind::Extra };
-        let limit = variants.iter()
-            .map(|&(r, _)| facility_counts.recipe_site_limit(r))
-            .sum::<u32>()
-            .min(facility_counts.get_count(&recipe.facility));
+        let limit = if dispatched {
+            facility_counts.recipe_site_limit(recipe)
+        } else {
+            variants.iter()
+                .map(|&(r, _)| facility_counts.recipe_site_limit(r))
+                .sum::<u32>()
+                .min(facility_counts.get_count(&recipe.facility))
+        };
         let reserved = model.add(0.0, (0.0, limit as f64), true, kind);
         let mut terms: Vec<_> = variants.iter().map(|(_, unit)| (*unit, 1.0)).collect();
         terms.push((reserved, -1.0));
@@ -1749,12 +1735,6 @@ fn build_model_inner<'a>(
     for (&item_name, terms) in &mut balance {
         if let Some(&item) = all.get(item_name) {
             if item.earns(currency) > 0.0 || floor_currencies.iter().any(|&c| item.earns(c) > 0.0) {
-                if coupled
-                    && made_only.get(item_name).is_none_or(|v| v.is_empty())
-                    && facility_counts.quest_income().get(item_name).copied().unwrap_or(0.0) <= 0.0
-                {
-                    continue;
-                }
                 let sold = model.add(item.earns(currency), (0.0, f64::INFINITY), false, VarKind::Sold(item.name.as_str()));
                 sold_of.push((sold, item));
                 sold_var_for.insert(item_name, sold);
@@ -2127,6 +2107,7 @@ fn build_model_inner<'a>(
                         let pair = model.add(0.0, (0.0, most as f64), !coverage_relaxed(), kind);
                         usage.entry(first).or_default().push((pair, 1.0));
                         usage.entry(second).or_default().push((pair, 1.0));
+                        let track_pair_alloc = facility_counts.relax_env_coverage();
                         let mut allocs = [vec![None; types.len()], vec![None; types.len()], vec![None; types.len()]];
                         for (zone, mode) in zones {
                             let z = zone as usize;
@@ -2134,54 +2115,103 @@ fn build_model_inner<'a>(
                                 let cap = limits[z * types.len() + t];
                                 let max_zt = options.iter().map(|o| o.counts[z][t].min(cap)).max().unwrap_or(0);
                                 if max_zt == 0 { continue; }
-                                let alloc = model.add(0.0, (0.0, max_zt.saturating_mul(most) as f64), false,
-                                    VarKind::EnvironmentPairAlloc { buildings: (first, second), modes: (mode_a, mode_b), zone, facility });
+                                let alloc_kind = if track_pair_alloc {
+                                    VarKind::EnvironmentPairAlloc { buildings: (first, second), modes: (mode_a, mode_b), zone, facility }
+                                } else {
+                                    VarKind::Extra
+                                };
+                                let alloc = model.add(0.0, (0.0, max_zt.saturating_mul(most) as f64), false, alloc_kind);
                                 model.constrain(vec![(alloc, 1.0), (pair, -(max_zt as f64))], ComparisonOp::Le, 0.0);
                                 cover_terms.entry((footprint_key(facility).unwrap(), mode)).or_default().push((alloc, 1.0));
                                 allocs[z][t] = Some(alloc);
                             }
                         }
-                        let mut add_weighted_zone_cut = |weights: [f64; 3]| {
-                            let mut terms: Vec<(usize, f64)> = Vec::new();
-                            for z in 0..3 {
-                                if weights[z] <= 0.0 { continue; }
-                                for (t, a) in allocs[z].iter().enumerate() {
-                                    if let Some(v) = *a {
-                                        terms.push((v, weights[z] * areas[t]));
+                        if track_pair_alloc {
+                            let mut add_weighted_zone_cut = |weights: [f64; 3]| {
+                                let mut terms: Vec<(usize, f64)> = Vec::new();
+                                for z in 0..3 {
+                                    if weights[z] <= 0.0 { continue; }
+                                    for (t, a) in allocs[z].iter().enumerate() {
+                                        if let Some(v) = *a {
+                                            terms.push((v, weights[z] * areas[t]));
+                                        }
                                     }
                                 }
+                                if terms.len() > 1 {
+                                    let max_w = options.iter().map(|o| {
+                                        (0..3).filter(|&z| weights[z] > 0.0).map(|z| {
+                                            weights[z] * types.iter().enumerate().map(|(t, _)| {
+                                                let cap = limits[z * types.len() + t];
+                                                areas[t] * o.counts[z][t].min(cap) as f64
+                                            }).sum::<f64>()
+                                        }).sum::<f64>()
+                                    }).fold(0.0_f64, f64::max);
+                                    terms.push((pair, -max_w));
+                                    model.constrain(terms, ComparisonOp::Le, 0.0);
+                                }
+                            };
+                            for w in [
+                                [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
+                                [1.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 1.0],
+                                [1.0, 1.0, 1.0],
+                            ] {
+                                add_weighted_zone_cut(w);
                             }
-                            if terms.len() > 1 {
-                                let max_w = options.iter().map(|o| {
-                                    (0..3).filter(|&z| weights[z] > 0.0).map(|z| {
-                                        weights[z] * types.iter().enumerate().map(|(t, _)| {
+                            for (t, _) in types.iter().enumerate() {
+                                let mut terms: Vec<(usize, f64)> = (0..3)
+                                    .filter_map(|z| allocs[z][t].map(|v| (v, 1.0)))
+                                    .collect();
+                                if terms.len() > 1 {
+                                    let max_type = options.iter().map(|o| {
+                                        (0..3).map(|z| o.counts[z][t].min(limits[z * types.len() + t])).sum::<u32>()
+                                    }).max().unwrap_or(0);
+                                    terms.push((pair, -(max_type as f64)));
+                                    model.constrain(terms, ComparisonOp::Le, 0.0);
+                                }
+                            }
+                        } else {
+                            for (zone, _) in zones {
+                                let z = zone as usize;
+                                let mut terms: Vec<(usize, f64)> = allocs[z].iter().enumerate()
+                                    .filter_map(|(t, a)| a.map(|v| (v, areas[t]))).collect();
+                                if terms.len() > 1 {
+                                    let max_zone_area = options.iter().map(|o| {
+                                        types.iter().enumerate().map(|(t, _)| {
                                             let cap = limits[z * types.len() + t];
                                             areas[t] * o.counts[z][t].min(cap) as f64
                                         }).sum::<f64>()
-                                    }).sum::<f64>()
-                                }).fold(0.0_f64, f64::max);
-                                terms.push((pair, -max_w));
-                                model.constrain(terms, ComparisonOp::Le, 0.0);
+                                    }).fold(0.0_f64, f64::max);
+                                    terms.push((pair, -max_zone_area));
+                                    model.constrain(terms, ComparisonOp::Le, 0.0);
+                                }
                             }
-                        };
-                        // Per-zone, pairwise-zone, and total area valid inequalities.
-                        for w in [
-                            [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
-                            [1.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 1.0],
-                            [1.0, 1.0, 1.0],
-                        ] {
-                            add_weighted_zone_cut(w);
-                        }
-                        for (t, _) in types.iter().enumerate() {
-                            let mut terms: Vec<(usize, f64)> = (0..3)
-                                .filter_map(|z| allocs[z][t].map(|v| (v, 1.0)))
-                                .collect();
-                            if terms.len() > 1 {
-                                let max_type = options.iter().map(|o| {
-                                    (0..3).map(|z| o.counts[z][t].min(limits[z * types.len() + t])).sum::<u32>()
-                                }).max().unwrap_or(0);
-                                terms.push((pair, -(max_type as f64)));
-                                model.constrain(terms, ComparisonOp::Le, 0.0);
+                            for (t, _) in types.iter().enumerate() {
+                                let mut terms: Vec<(usize, f64)> = (0..3).filter_map(|z| allocs[z][t].map(|v| (v, 1.0))).collect();
+                                if terms.len() > 1 {
+                                    let max_type = options.iter().map(|o| {
+                                        (0..3).map(|z| o.counts[z][t].min(limits[z * types.len() + t])).sum::<u32>()
+                                    }).max().unwrap_or(0);
+                                    terms.push((pair, -(max_type as f64)));
+                                    model.constrain(terms, ComparisonOp::Le, 0.0);
+                                }
+                            }
+                            let mut total_terms: Vec<(usize, f64)> = Vec::new();
+                            for zone_allocs in &allocs {
+                                for (t, a) in zone_allocs.iter().enumerate() {
+                                    if let Some(v) = *a {
+                                        total_terms.push((v, areas[t]));
+                                    }
+                                }
+                            }
+                            if total_terms.len() > 1 {
+                                let max_total_area = options.iter().map(|o| {
+                                    (0..3).map(|z| types.iter().enumerate().map(|(t, _)| {
+                                        let cap = limits[z * types.len() + t];
+                                        areas[t] * o.counts[z][t].min(cap) as f64
+                                    }).sum::<f64>()).sum::<f64>()
+                                }).fold(0.0_f64, f64::max);
+                                total_terms.push((pair, -max_total_area));
+                                model.constrain(total_terms, ComparisonOp::Le, 0.0);
                             }
                         }
                     } else {
@@ -4819,7 +4849,11 @@ pub(crate) fn read_external_plan(
         }
     });
     if feasible {
-        if reconstruct_relaxed_climate(&model, &rounded).is_none() {
+        if facility_counts.relax_env_coverage() {
+            if reconstruct_relaxed_climate(&model, &rounded).is_none() {
+                return None;
+            }
+        } else if model.kinds.iter().zip(&rounded).any(|(k, &v)| matches!(k, VarKind::EnvironmentPairRelaxed { .. }) && v > 0.5) {
             return None;
         }
         let earnings: f64 = model.earnings.iter().zip(&rounded).map(|(c, v)| c * v).sum();
@@ -4841,7 +4875,11 @@ pub(crate) fn read_external_plan(
         })
         .collect();
     let (_, solved) = model.relax(&fixed)?;
-    if reconstruct_relaxed_climate(&model, &solved).is_none() {
+    if facility_counts.relax_env_coverage() {
+        if reconstruct_relaxed_climate(&model, &solved).is_none() {
+            return None;
+        }
+    } else if model.kinds.iter().zip(&solved).any(|(k, &v)| matches!(k, VarKind::EnvironmentPairRelaxed { .. }) && v > 0.5) {
         return None;
     }
     let earnings: f64 = model.earnings.iter().zip(&solved).map(|(c, v)| c * v).sum();
@@ -5670,6 +5708,7 @@ pub struct MultiStageSpec<'a> {
     pub rv_cost: Vec<(String, f64)>,
     pub rv_and_upgrade_coins: f64,
     pub relax_work_posts: bool,
+    pub prune_dead_inventory: bool,
 }
 
 pub struct ProcStageSpec<'a> {
@@ -5809,13 +5848,14 @@ fn build_joint_layout<'a>(
     };
 
     let init_map: HashMap<&str, f64> = initial_stock.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let prune_dead = stages.iter().any(|s| s.prune_dead_inventory);
 
-    // Precompute which items can actually be supplied by stage k and which are needed after stage k.
-    // Because sell_cap prevents selling carried-over inventory in later stages, an inventory variable
-    // inv<k>:<item> is only ever useful if the item can be supplied by stage k AND is consumed or
-    // required by rv_cost in some later stage (or proc).
+    // Precompute which items can be supplied by stage k and which can be used after stage k.
+    // An inventory variable inv<k>:<item> is only ever useful if the item can be supplied by
+    // stage k AND is consumed, required by rv_cost, or sellable without sell_cap in a later stage.
     let mut can_supply_by: Vec<std::collections::BTreeSet<String>> = vec![std::collections::BTreeSet::new(); stages.len()];
-    {
+    let mut future_needed: Vec<std::collections::BTreeSet<String>> = vec![std::collections::BTreeSet::new(); stages.len()];
+    if prune_dead {
         let mut cur = std::collections::BTreeSet::<String>::new();
         for (&name, &amt) in &init_map {
             if name != "coins" && amt > 0.0 {
@@ -5835,13 +5875,10 @@ fn build_joint_layout<'a>(
             }
             can_supply_by[k] = cur.clone();
         }
-    }
-    let mut future_needed: Vec<std::collections::BTreeSet<String>> = vec![std::collections::BTreeSet::new(); stages.len()];
-    {
         let mut needed = std::collections::BTreeSet::<String>::new();
         if let Some(pm) = &proc_model {
-            for (name, (bal_terms, _)) in &pm.item_balances {
-                if bal_terms.iter().any(|&(v, c)| c < 0.0 && !matches!(pm.model.kinds[v], VarKind::Sold(_))) {
+            for (name, (bal_terms, sell_cap)) in &pm.item_balances {
+                if bal_terms.iter().any(|&(v, c)| c < 0.0 && (sell_cap.is_none() || !matches!(pm.model.kinds[v], VarKind::Sold(_)))) {
                     needed.insert(name.clone());
                 }
             }
@@ -5854,8 +5891,8 @@ fn build_joint_layout<'a>(
                 }
             }
             let sm = &stage_models[k];
-            for (name, (bal_terms, _)) in &sm.item_balances {
-                if bal_terms.iter().any(|&(v, c)| c < 0.0 && !matches!(sm.model.kinds[v], VarKind::Sold(_))) {
+            for (name, (bal_terms, sell_cap)) in &sm.item_balances {
+                if bal_terms.iter().any(|&(v, c)| c < 0.0 && (sell_cap.is_none() || !matches!(sm.model.kinds[v], VarKind::Sold(_)))) {
                     needed.insert(name.clone());
                 }
             }
@@ -5910,6 +5947,35 @@ fn build_joint_layout<'a>(
         let mut cur_inv_vec = Vec::new();
         let mut cur_inv_rows = Vec::new();
         for name in &all_items {
+            if !prune_dead {
+                let inv_var = add_var(0.0, (0.0, f64::INFINITY), false, &mut objective, &mut bounds, &mut integer);
+                cur_inv.insert(name.clone(), inv_var);
+                cur_inv_vec.push((name.clone(), inv_var));
+
+                let mut terms = Vec::new();
+                let carry_const = if k == 0 {
+                    init_map.get(name.as_str()).copied().unwrap_or(0.0) / PACE_UNIT
+                } else {
+                    terms.push((prev_inv.as_ref().unwrap()[name], 1.0));
+                    0.0
+                };
+                if let Some((bal_terms, sell_cap)) = sm.item_balances.get(name) {
+                    for &(v, c) in bal_terms {
+                        terms.push((off + v, t_k * c));
+                    }
+                    if let Some(cap) = sell_cap {
+                        let quest = sm.quest_income.get(name).copied().unwrap_or(0.0);
+                        let cap_terms: Vec<(usize, f64)> = cap.iter().map(|&(v, c)| (off + v, c)).collect();
+                        push_con(cap_terms, ComparisonOp::Ge, -quest, &mut constraints);
+                    }
+                }
+                terms.push((inv_var, -1.0));
+                let rv_need = LevelUp::amount(&spec.rv_cost, name) / PACE_UNIT;
+                let quest = sm.quest_income.get(name).copied().unwrap_or(0.0);
+                cur_inv_rows.push((name.clone(), constraints.len()));
+                push_con(terms, ComparisonOp::Ge, rv_need - carry_const - t_k * quest, &mut constraints);
+                continue;
+            }
             let mut terms = Vec::new();
             let mut has_carry_in = false;
             let carry_const = if k == 0 {
@@ -5927,8 +5993,6 @@ fn build_joint_layout<'a>(
                 for &(v, c) in bal_terms {
                     terms.push((off + v, t_k * c));
                 }
-                // Without positive carry-in, `made - sold >= -quest` is already implied by
-                // `t_k * (made - used - sold + quest) - inv_out >= rv_need >= 0`.
                 if has_carry_in {
                     if let Some(cap) = sell_cap {
                         let quest = sm.quest_income.get(name).copied().unwrap_or(0.0);
@@ -6037,7 +6101,7 @@ fn build_joint_layout<'a>(
                 for &(v, c) in bal_terms {
                     terms.push((off_p + v, c));
                 }
-                if has_carry_in {
+                if !prune_dead || has_carry_in {
                     if let Some(cap) = sell_cap {
                         let quest = pm.quest_income.get(name).copied().unwrap_or(0.0);
                         let mut cap_terms: Vec<(usize, f64)> = cap.iter().map(|&(v, c)| (off_p + v, c)).collect();

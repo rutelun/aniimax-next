@@ -8,15 +8,14 @@ fn variable(model: &mut Model, integer: bool, maximum: f64) -> usize {
 
 /// Availability may fall below one only when the corresponding capacity is
 /// exhausted. `remaining` is supply minus consumption, BEFORE optional sales.
-/// Returns `(factor, depleted)`.
-fn availability(model: &mut Model, remaining: Vec<(usize, f64)>, constant: f64, maximum: f64) -> (usize, usize) {
+fn availability(model: &mut Model, remaining: Vec<(usize, f64)>, constant: f64, maximum: f64) -> usize {
     let factor = variable(model, false, 1.0);
     let depleted = variable(model, true, 1.0);
     model.constrain(vec![(factor, 1.0), (depleted, 1.0)], ComparisonOp::Ge, 1.0);
     let mut terms = remaining;
     terms.push((depleted, maximum));
     model.constrain(terms, ComparisonOp::Le, maximum - constant);
-    (factor, depleted)
+    factor
 }
 
 /// Exact binary expansion of integer capacity times a continuous availability.
@@ -106,15 +105,6 @@ fn pool_availability(model: &mut Model, mut factors: Vec<usize>, relax_reasons: 
     envelope.extend(factors.iter().map(|&factor|(factor,-1.0)));
     model.constrain(envelope,ComparisonOp::Le,0.0);
     let mut reasons=Vec::new();
-    if factors.len() == 2 && !relax_reasons {
-        let (f0, f1) = (factors[0], factors[1]);
-        model.constrain(vec![(maximum, 1.0), (f0, -1.0)], ComparisonOp::Ge, 0.0);
-        model.constrain(vec![(maximum, 1.0), (f1, -1.0)], ComparisonOp::Ge, 0.0);
-        let chosen = variable(model, true, 1.0);
-        model.constrain(vec![(maximum, 1.0), (f0, -1.0), (chosen, 1.0)], ComparisonOp::Le, 1.0);
-        model.constrain(vec![(maximum, 1.0), (f1, -1.0), (chosen, -1.0)], ComparisonOp::Le, 0.0);
-        return maximum;
-    }
     for factor in factors {
         model.constrain(vec![(maximum,1.0),(factor,-1.0)],ComparisonOp::Ge,0.0);
         if !relax_reasons {
@@ -142,61 +132,45 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
         .filter(|(recipe,_)| counts.checks_continuous_recipe(&recipe.name))
         .flat_map(|(r,_)| r.raw_materials.iter().flatten().map(String::as_str)).collect();
     let mut resources = BTreeMap::new();
-    let mut depleted_of = HashMap::<usize, usize>::new();
     for name in ingredients {
         let terms = balances.get(name).cloned().unwrap_or_default();
         let income = counts.quest_income().get(name).copied().unwrap_or(0.0);
         // Worker/electric variants share the same physical buildings, and OBBT
         // may tighten per-recipe site limits below the total facility count.
-        // Bound each facility's max production and consumption by greedily packing
-        // its highest rate-per-site recipes up to the facility count.
+        // Bound each facility's max production by greedily packing its highest
+        // rate-per-site recipes up to the facility count.
         let mut by_facility = HashMap::<&str, HashMap<&str, (f64, u32)>>::new();
-        let mut cons_by_facility = HashMap::<&str, HashMap<&str, (f64, u32)>>::new();
-        for (v,c) in terms.iter().filter(|(v,_)| model.bounds[*v].1 > 0.0) {
+        for (v,c) in terms.iter().filter(|(v,c)| *c > 0.0 && model.bounds[*v].1 > 0.0) {
             if let Some(recipe)=recipes.get(v) {
                 let limit = counts.recipe_site_limit(recipe);
                 if limit == 0 { continue; }
-                let rate_per_site = c.abs() / recipe.production_time;
+                let rate_per_site = c / recipe.production_time;
                 let base = crate::models::base_item_name(&recipe.name);
-                let target = if *c > 0.0 { &mut by_facility } else if *c < 0.0 { &mut cons_by_facility } else { continue };
-                let entry = target.entry(&recipe.facility).or_default()
+                let entry = by_facility.entry(&recipe.facility).or_default()
                     .entry(base).or_insert((0.0, limit));
                 if rate_per_site > entry.0 { entry.0 = rate_per_site; }
                 entry.1 = entry.1.max(limit);
             }
         }
-        let pack_max = |map: HashMap<&str, HashMap<&str, (f64, u32)>>| -> f64 {
-            let mut total = 0.0;
-            for (facility, recipes_map) in map {
-                let mut items: Vec<(f64, u32)> = recipes_map.into_values().collect();
-                items.sort_by(|a, b| b.0.total_cmp(&a.0));
-                let mut rem = counts.get_count(facility);
-                for (rate, limit) in items {
-                    if rem == 0 { break; }
-                    let take = rem.min(limit);
-                    total += rate * f64::from(take);
-                    rem -= take;
-                }
+        let mut max_prod = 0.0;
+        for (facility, recipes_map) in by_facility {
+            let mut items: Vec<(f64, u32)> = recipes_map.into_values().collect();
+            items.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut rem = counts.get_count(facility);
+            for (rate, limit) in items {
+                if rem == 0 { break; }
+                let take = rem.min(limit);
+                max_prod += rate * f64::from(take);
+                rem -= take;
             }
-            total
-        };
-        let max_cons = pack_max(cons_by_facility);
-        if income > max_cons + 1e-8 {
-            resources.insert(name, model.add(0.0, (1.0, 1.0), false, VarKind::Extra));
-            continue;
         }
-        let max_prod = pack_max(by_facility);
         let maximum = income + max_prod;
-        let (factor, depleted) = availability(model, terms, income, maximum.max(1e-9));
-        depleted_of.insert(factor, depleted);
-        resources.insert(name, factor);
+        resources.insert(name, availability(model, terms, income, maximum.max(1e-9)));
     }
     let uses_seeds = checked_sites.iter().any(|(r,_)| r.season.is_some_and(|s| s.seed_cost > 0.0));
     let season = (!switching || uses_seeds).then(|| season_budget(rates)).flatten().map(|(budget,spent)| {
         let per_second = budget / PACE_UNIT;
-        let (factor, depleted) = availability(model, spent.into_iter().map(|(v,c)|(v,-c)).collect(), per_second, per_second.max(1e-9));
-        depleted_of.insert(factor, depleted);
-        factor
+        availability(model, spent.into_iter().map(|(v,c)|(v,-c)).collect(), per_second, per_second.max(1e-9))
     });
     let mut workers = HashMap::new();
     if let Some(crew) = counts.crew() {
@@ -205,11 +179,7 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
             if terms.is_empty() || capacity == 0.0 { continue; }
             let factor=if workload_upper(model,terms,counts)<capacity-1e-8 {
                 model.add(0.0,(1.0,1.0),false,VarKind::Extra)
-            } else {
-                let (f, d) = availability(model, terms.iter().map(|(v,c)|(*v,-c)).collect(), capacity, capacity);
-                depleted_of.insert(f, d);
-                f
-            };
+            } else { availability(model, terms.iter().map(|(v,c)|(*v,-c)).collect(), capacity, capacity) };
             workers.insert(member,factor);
         }
     }
@@ -399,20 +369,8 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
                 let mut envelope=vec![(minimum,1.0)];
                 envelope.extend(factors.iter().map(|&factor|(factor,-1.0)));
                 model.constrain(envelope,ComparisonOp::Ge,1.0-factors.len() as f64);
-                if factors.len() == 2 && !relax_reasons {
-                    let (f0, f1) = (factors[0], factors[1]);
-                    model.constrain(vec![(minimum, 1.0), (f0, -1.0)], ComparisonOp::Le, 0.0);
-                    model.constrain(vec![(minimum, 1.0), (f1, -1.0)], ComparisonOp::Le, 0.0);
-                    let r = variable(model, true, 1.0);
-                    model.constrain(vec![(minimum, 1.0), (f0, -1.0), (r, -1.0)], ComparisonOp::Ge, -1.0);
-                    model.constrain(vec![(minimum, 1.0), (f1, -1.0), (r, 1.0)], ComparisonOp::Ge, 0.0);
-                    if let Some(&d0) = depleted_of.get(&f0) {
-                        model.constrain(vec![(r, 1.0), (d0, -1.0)], ComparisonOp::Le, 0.0);
-                    }
-                    return minimum;
-                }
                 let mut reasons=Vec::new();
-                for factor in factors.iter().copied() {
+                for factor in factors {
                     model.constrain(vec![(minimum,1.0),(factor,-1.0)],ComparisonOp::Le,0.0);
                     if !relax_reasons {
                         let reason=variable(model,true,1.0);reasons.push((reason,1.0));
@@ -441,33 +399,16 @@ pub(super) fn constrain<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem,
         let mut bits=Vec::new();
         let mut rem=max.round() as u32;
         let mut weight=1u32;
-        let mut last_shortfall: Option<(usize, u32)> = None;
         while rem > 0 {
             let w = weight.min(rem);
-            let b = variable(model,true,1.0);
-            bits.push((b, f64::from(w)));
-            if w < weight {
-                last_shortfall = Some((b, weight - w));
-            }
+            bits.push((variable(model,true,1.0), f64::from(w)));
             rem -= w;
             weight = weight.saturating_mul(2);
         }
-        // Break representation symmetry when max != 2^k - 1: the trailing capped bit
-        // may turn on only when the lower powers-of-two sum to at least (2^k - w_last),
-        // making every integer in 0..=max uniquely represented.
-        if let Some((last_b, req)) = last_shortfall {
-            if bits.len() >= 2 {
-                let mut uniq: Vec<(usize, f64)> = bits[..bits.len() - 1].to_vec();
-                uniq.push((last_b, -(req as f64)));
-                model.constrain(uniq, ComparisonOp::Ge, 0.0);
-                // When req equals the full lower sum (e.g. max = 2^k), every lower bit
-                // must be 1 whenever last_b = 1.
-                let lower_sum: u32 = bits[..bits.len() - 1].iter().map(|&(_, w)| w as u32).sum();
-                if req == lower_sum {
-                    for &(b, _) in &bits[..bits.len() - 1] {
-                        model.constrain(vec![(b, 1.0), (last_b, -1.0)], ComparisonOp::Ge, 0.0);
-                    }
-                }
+        bits.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for pair in bits.windows(2) {
+            if (pair[0].1 - pair[1].1).abs() < 1e-9 {
+                model.constrain(vec![(pair[0].0, 1.0), (pair[1].0, -1.0)], ComparisonOp::Ge, 0.0);
             }
         }
         let mut capacity=bits.clone();capacity.push((units,-1.0));

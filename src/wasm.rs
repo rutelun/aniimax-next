@@ -2235,6 +2235,8 @@ struct JsMultiStageInput {
     initial_stock: Vec<(String, f64)>,
     #[serde(default)]
     relax_work_posts: bool,
+    #[serde(default)]
+    prune_dead_inventory: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -2294,6 +2296,7 @@ pub fn exact_multi_stage_problem(input_json: &str) -> String {
             rv_cost: s.rv_cost.clone(),
             rv_and_upgrade_coins: s.rv_and_upgrade_coins,
             relax_work_posts: parsed.relax_work_posts,
+            prune_dead_inventory: parsed.prune_dead_inventory,
         })
         .collect();
     let proc_spec = parsed.proc_stage.as_ref().zip(proc_prep.as_ref()).map(|(ps, pp)| {
@@ -2333,6 +2336,7 @@ pub fn exact_multi_stage_problem_csr(input_json: &str) -> Vec<u8> {
             rv_cost: s.rv_cost.clone(),
             rv_and_upgrade_coins: s.rv_and_upgrade_coins,
             relax_work_posts: parsed.relax_work_posts,
+            prune_dead_inventory: parsed.prune_dead_inventory,
         })
         .collect();
     let proc_spec = parsed.proc_stage.as_ref().zip(proc_prep.as_ref()).map(|(ps, pp)| {
@@ -2389,6 +2393,7 @@ pub fn exact_multi_stage_plans(input_json: &str, solution_json: &str) -> String 
             rv_cost: s.rv_cost.clone(),
             rv_and_upgrade_coins: s.rv_and_upgrade_coins,
             relax_work_posts: parsed.relax_work_posts,
+            prune_dead_inventory: parsed.prune_dead_inventory,
         })
         .collect();
     let proc_spec = parsed.proc_stage.as_ref().zip(proc_prep.as_ref()).map(|(ps, pp)| {
@@ -2693,7 +2698,7 @@ impl PreparedInput {
         facility_counts.set_recipe_switching_facilities(input.recipe_switching_facilities.clone());
         facility_counts.set_recipe_switching_max_electric_one(input.recipe_switching_max_electric_one.clone());
         facility_counts.set_relax_pair_coverage(input.relax_pair_coverage);
-        facility_counts.set_relax_env_coverage(input.relax_env_coverage.unwrap_or(input.relax_pair_coverage));
+        facility_counts.set_relax_env_coverage(input.relax_env_coverage.unwrap_or(false));
         facility_counts.set_relax_work_posts(input.relax_work_posts);
         facility_counts.set_relax_crew_units(input.relax_crew_units);
         facility_counts.set_prune_slower_electric(input.prune_slower_electric);
