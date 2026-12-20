@@ -72,9 +72,12 @@ export function solveEconomicBound(highs, problem, {seed, scope = [], timeLimit 
         const {numCols} = model.getDimensions();
         const indices = Array.from({length:numCols}, (_, i) => Number(model.getColName(i).slice(1)));
         if (indices.some(v => !Number.isInteger(v) || v < 0 || v >= keys.length)) return null;
-        const useRelaxedTol = useFloor || relaxedTolerance || keys.some(k => k.startsWith('environment:') && k.includes(':relaxed#'));
+        // solveEconomicBound supplies dual upper bounds and candidate proposals (which
+        // are always audited at 1e-9 on the full model). HiGHS's 1e-7 feasibility
+        // tolerances remain a valid upper-bound relaxation and prevent 1e-9 cut/presolve
+        // numerical over-pruning on big-M always_running models.
         const precision = {mip_abs_gap:0, mip_rel_gap:exactGap || (certifyIncome && !exact) ? 0 : relativeGap,
-            primal_feasibility_tolerance:useRelaxedTol||discovery?1e-7:1e-9, mip_feasibility_tolerance:useRelaxedTol?1e-7:discovery?1e-8:1e-9,
+            primal_feasibility_tolerance:1e-7, mip_feasibility_tolerance:1e-7,
             ...(useFloor ? {presolve:'off'} : {})};
         const {incumbentIterations,mipIterations,...nativeOptions} = exact ? precision : planSearchOptions({time_limit:timeLimit,...precision});
         if (discovery) nativeOptions.mip_max_nodes = Math.ceil(128*timeLimit);

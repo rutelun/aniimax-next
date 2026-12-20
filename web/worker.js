@@ -115,7 +115,7 @@ async function solveModel(problem, options = SOLVE_OPTIONS, infeasibleMessage, i
         const {solveWithIncumbent:run,planSearchOptions} = await incumbentSolver;
         if (!timed) options = planSearchOptions(options);
         result = run(highs, problem, options, incumbent);
-        if (result.Status === 'Infeasible' && !(result.Nodes > 0) && options.presolve !== 'off') {
+        if (result.Status === 'Infeasible' && (result.Nodes ?? 0) <= 1 && options.presolve !== 'off') {
             // Presolve can call a tightly constrained model infeasible when it isn't.
             // Keep 1-node heuristic retries bounded so genuinely infeasible local models
             // cannot stall in unpresolved root cuts without an incumbent.
@@ -297,48 +297,45 @@ async function exactPlanJsonOnce(pkg, payload, step = () => {}, first = () => {}
         && (parsed.priorities?.length ?? 0) > 1
         ? { prune_slower_electric: true }
         : {};
-    const hasSeasonCrops = Object.values(parsed.season_crop_minimums || {}).some(c => c > 0);
-    const useRelaxEnv = parsed.relax_env_coverage !== false && !parsed.roster && !hasSeasonCrops && !comparison && !parsed.fixed_homeland;
-    if (!parsed.relax_pair_coverage && useRelaxEnv) {
-        if (!hasSeasonCrops) {
-            try {
-                return await exactPlanJsonCore(
-                    pkg,
-                    JSON.stringify({ ...parsed, ...pruneElec, relax_pair_coverage: true, relax_env_coverage: true }),
-                    step,
-                    first,
-                    comparison,
-                    deadline,
-                    initialSeed,
-                    true,
-                );
-            } catch (error) {
-                if (error !== PAIR_RELAX_RETRY) {
-                    // On rare relaxed-env hull-gap failure, fall back to exact single-building env coverage.
-                    if (!/climate|environment|covered|could not/i.test(String(error?.message || error))) throw error;
-                    return exactPlanJsonCore(
-                        pkg,
-                        JSON.stringify({ ...parsed, ...pruneElec, relax_pair_coverage: false, relax_env_coverage: false }),
-                        step, first, comparison, deadline, initialSeed, false,
-                    );
-                }
-            }
-        }
-        // Retry (or start directly for seasonal multi-climate crops) with exact pair coverage
-        // while keeping convex-hull single-building env coverage.
+    const useRelaxEnv = parsed.relax_env_coverage !== false && !parsed.roster && !comparison && !parsed.fixed_homeland;
+    if (!parsed.relax_pair_coverage) {
         try {
             return await exactPlanJsonCore(
                 pkg,
-                JSON.stringify({ ...parsed, ...pruneElec, relax_pair_coverage: false, relax_env_coverage: true }),
+                JSON.stringify({ ...parsed, ...pruneElec, relax_pair_coverage: true, ...(useRelaxEnv ? { relax_env_coverage: true } : {}) }),
                 step,
                 first,
                 comparison,
                 deadline,
                 initialSeed,
-                false,
+                true,
             );
         } catch (error) {
-            if (!/climate|environment|covered|could not/i.test(String(error?.message || error))) throw error;
+            if (error !== PAIR_RELAX_RETRY) {
+                if (!useRelaxEnv || !/climate|environment|covered|could not/i.test(String(error?.message || error))) throw error;
+                return exactPlanJsonCore(
+                    pkg,
+                    JSON.stringify({ ...parsed, ...pruneElec, relax_pair_coverage: false, relax_env_coverage: false }),
+                    step, first, comparison, deadline, initialSeed, false,
+                );
+            }
+        }
+        // Retry with exact pair coverage while keeping convex-hull single-building env coverage.
+        if (useRelaxEnv) {
+            try {
+                return await exactPlanJsonCore(
+                    pkg,
+                    JSON.stringify({ ...parsed, ...pruneElec, relax_pair_coverage: false, relax_env_coverage: true }),
+                    step,
+                    first,
+                    comparison,
+                    deadline,
+                    initialSeed,
+                    false,
+                );
+            } catch (error) {
+                if (!/climate|environment|covered|could not/i.test(String(error?.message || error))) throw error;
+            }
         }
     }
     const finalPayload = Object.keys(pruneElec).length ? JSON.stringify({ ...parsed, ...pruneElec }) : payload;

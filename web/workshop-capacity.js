@@ -354,7 +354,7 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
     const solve=async(model,settings,_,warm)=>{
         const opts=planSearchOptions(settings??{});
         let r=solveWithIncumbent(highs,model,opts,warm,false);
-        if(r.Status==='Infeasible' && opts.presolve!=='off' && !(r.Nodes>0)){
+        if(r.Status==='Infeasible' && opts.presolve!=='off' && (r.Nodes??0)<=1){
             const retryOpts=opts.mip_max_nodes<=1 && opts.mipIterations==null
                 ? {...opts,presolve:'off',mipIterations:opts.incumbentIterations??6000}
                 : {...opts,presolve:'off'};

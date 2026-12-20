@@ -195,7 +195,7 @@ function solveBoundedMax(highs,problem,cutoff,{stopOnFeasible=false}={}) {
             }});
         };
         runMip();
-        if(model.getModelStatus()===statuses.infeasible && !(model.info.get('mip_node_count')>0)){
+        if(model.getModelStatus()===statuses.infeasible && (model.info.get('mip_node_count')??0)<=1){
             model.options.set({presolve:'off'});
             runMip();
         }
@@ -334,9 +334,13 @@ function findWorkshopSourcePace(pkg,highs,input,base,catalog){
             }
             // Level 2 upper-bound screen (roster): keep whole per-member units but project
             // WorkPosts (strict relaxation, drops ~1,200 WorkPost integers & ~3,600 rows).
+            // Keep exact climate coverage on non-roster coin screens so relaxed climate
+            // does not let a dominated shift slip past the tight coin threshold.
             const screenInput=sourceInput.roster && !trialInput.relax_work_posts
                 ? {...trialInput,relax_work_posts:true,...(scope!=null?{relax_min_reasons:true}:{})}
-                : (scope==null ? trialInput : {...trialInput,relax_min_reasons:true});
+                : (scope==null
+                    ? {...trialInput,relax_env_coverage:false}
+                    : {...trialInput,relax_min_reasons:true,relax_env_coverage:false});
             const screenPayload=JSON.stringify(screenInput);
             const screenProblem=productionObjective(JSON.parse(pkg.exact_priority_problem(screenPayload,JSON.stringify(flipStage),'coins')));
             if(screenProblem.lp){

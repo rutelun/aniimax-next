@@ -401,9 +401,8 @@ export async function tryPriorityPlan(pkg,input,options={}) {
     const compactInput=collapsedInput.compact_dispatch ? collapsedInput : {...collapsedInput,compact_dispatch:true};
     let fastIncumbent=null;
     const prefixCache={};
-    const hasSeasonCrops=Object.values(compactInput.season_crop_minimums||{}).some(c=>c>0);
-    const allowRelaxEnv=!compactInput.roster && !hasSeasonCrops && compactInput.relax_env_coverage!==false;
-    if(!compactInput.relax_pair_coverage && (compactInput.roster || compactInput.level_up || compactInput.level_up_preview || !hasSeasonCrops)) {
+    const allowRelaxEnv=!compactInput.roster && compactInput.relax_env_coverage!==false;
+    if(!compactInput.relax_pair_coverage) {
         const meta={usedPairRelax:false,pairRelaxFailed:false};
         const fast=await tryPriorityPlanOnce(pkg,{...compactInput,relax_pair_coverage:true,
             ...(allowRelaxEnv ? {relax_env_coverage:true} : {})},
