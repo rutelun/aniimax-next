@@ -27,7 +27,8 @@ export async function searchMaterials(problem, incumbent, solve, options) {
             return { ...seed, proven: true };
         }
     }
-    const full = await solve(problem, options, undefined, seed?.values || incumbent);
+    const fullOpts = (options.mip_rel_gap ?? 0) < 1e-5 ? { ...options, mip_rel_gap: 1e-5 } : options;
+    const full = await solve(problem, fullOpts, undefined, seed?.values || incumbent);
     // A restricted optimum is only an incumbent for the unrestricted model.
     const best = seed && (!full || (!full.proven && score(seed) > score(full) + 1e-9))
         ? { ...seed, proven: false } : full;

@@ -243,23 +243,174 @@ fn pack_single_options(options: &[CoverageOption], count: u32, need: &[u32]) -> 
     Some(grouped.into_iter().collect())
 }
 
-/// Reconstructs exact `ExactEnvironment` choices for all active `VarKind::EnvironmentRelaxed`
-/// variables in `values`. Returns `None` if any active relaxed group lands on a convex-hull
-/// gap point that cannot be packed into `count` exact single-building options.
-fn reconstruct_relaxed_environments(model: &Model<'_>, values: &[f64]) -> Option<Vec<ExactEnvironment>> {
-    let has_relaxed = model.kinds.iter().zip(values).any(|(k, &v)| {
+/// Exact packing check for overlapping building pairs: find `count` `PairOption`s from `options`
+/// whose componentwise 3-zone counts cover `need` (`3 * dim` flattened).
+fn pack_pair_options(options: &[PairOption], count: u32, need: &[u32], dim: usize) -> Option<Vec<(usize, u32)>> {
+    if count == 0 {
+        return need.iter().all(|&d| d == 0).then_some(Vec::new());
+    }
+    if options.is_empty() || dim == 0 {
+        return None;
+    }
+    if need.iter().all(|&d| d == 0) {
+        return Some(vec![(0, count)]);
+    }
+    let flat_len = 3 * dim;
+    let covers_need = |o: &PairOption, req: &[u32]| -> bool {
+        for z in 0..3 {
+            for t in 0..dim {
+                if o.counts[z].get(t).copied().unwrap_or(0) < req[z * dim + t] {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    if count == 1 {
+        return options.iter().position(|o| covers_need(o, need)).map(|idx| vec![(idx, 1)]);
+    }
+    // Keep only options making positive progress on at least one needed slot,
+    // ordered by total clipped progress descending so DFS finds a packing immediately.
+    let mut useful: Vec<(usize, u32)> = options.iter().enumerate().filter_map(|(idx, o)| {
+        let mut score = 0u32;
+        for z in 0..3 {
+            for t in 0..dim {
+                let req = need[z * dim + t];
+                if req > 0 {
+                    score += o.counts[z].get(t).copied().unwrap_or(0).min(req);
+                }
+            }
+        }
+        (score > 0).then_some((idx, score))
+    }).collect();
+    if useful.is_empty() {
+        return None;
+    }
+    useful.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let cand_indices: Vec<usize> = useful.into_iter().map(|(idx, _)| idx).collect();
+    let mut max_dim = vec![0u32; flat_len];
+    for &idx in &cand_indices {
+        let o = &options[idx];
+        for z in 0..3 {
+            for t in 0..dim {
+                let c = o.counts[z].get(t).copied().unwrap_or(0);
+                if c > max_dim[z * dim + t] {
+                    max_dim[z * dim + t] = c;
+                }
+            }
+        }
+    }
+    fn dfs(
+        options: &[PairOption],
+        cand: &[usize],
+        max_dim: &[u32],
+        dim: usize,
+        start: usize,
+        rem: u32,
+        need: &[u32],
+        chosen: &mut Vec<usize>,
+        budget: &mut usize,
+    ) -> bool {
+        if need.iter().all(|&d| d == 0) {
+            for _ in 0..rem {
+                chosen.push(cand[0]);
+            }
+            return true;
+        }
+        if rem == 0 || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        for i in 0..need.len() {
+            if need[i] > rem.saturating_mul(max_dim[i]) {
+                return false;
+            }
+        }
+        if rem == 1 {
+            for &idx in &cand[start..] {
+                let o = &options[idx];
+                let mut ok = true;
+                for z in 0..3 {
+                    for t in 0..dim {
+                        if o.counts[z].get(t).copied().unwrap_or(0) < need[z * dim + t] {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok { break; }
+                }
+                if ok {
+                    chosen.push(idx);
+                    return true;
+                }
+            }
+            return false;
+        }
+        let mut next = vec![0u32; need.len()];
+        for pos in start..cand.len() {
+            let idx = cand[pos];
+            let o = &options[idx];
+            let mut progress = false;
+            for z in 0..3 {
+                for t in 0..dim {
+                    let i = z * dim + t;
+                    let c = o.counts[z].get(t).copied().unwrap_or(0);
+                    if need[i] > 0 && c > 0 { progress = true; }
+                    next[i] = need[i].saturating_sub(c);
+                }
+            }
+            if !progress { continue; }
+            chosen.push(idx);
+            if dfs(options, cand, max_dim, dim, pos, rem - 1, &next, chosen, budget) {
+                return true;
+            }
+            chosen.pop();
+            if *budget == 0 { return false; }
+        }
+        false
+    }
+    let mut chosen = Vec::with_capacity(count as usize);
+    let mut budget = 50_000usize;
+    if !dfs(options, &cand_indices, &max_dim, dim, 0, count, need, &mut chosen, &mut budget) {
+        return None;
+    }
+    let mut grouped = BTreeMap::<usize, u32>::new();
+    for idx in chosen {
+        *grouped.entry(idx).or_default() += 1;
+    }
+    Some(grouped.into_iter().collect())
+}
+
+/// Reconstructs exact `ExactPair` and `ExactEnvironment` choices for all active
+/// `VarKind::EnvironmentPairRelaxed` and `VarKind::EnvironmentRelaxed` variables in `values`.
+/// Returns `None` if any active relaxed group lands on a convex-hull gap point that cannot
+/// be packed into exact physical placements covering all plot demand.
+fn reconstruct_relaxed_climate(model: &Model<'_>, values: &[f64]) -> Option<(Vec<ExactPair>, Vec<ExactEnvironment>)> {
+    let has_relaxed_env = model.kinds.iter().zip(values).any(|(k, &v)| {
         matches!(k, VarKind::EnvironmentRelaxed { .. }) && v > 0.5
     });
-    if !has_relaxed {
-        return Some(Vec::new());
+    let has_relaxed_pair = model.kinds.iter().zip(values).any(|(k, &v)| {
+        matches!(k, VarKind::EnvironmentPairRelaxed { .. }) && v > 0.5
+    });
+    if !has_relaxed_env && !has_relaxed_pair {
+        return Some((Vec::new(), Vec::new()));
     }
     let mut demand = BTreeMap::<(u64, &str), f64>::new();
+    let mut pooled_or_dispatched = std::collections::HashSet::<(&str, &str)>::new();
+    for kind in &model.kinds {
+        match kind {
+            VarKind::ContinuousSite { recipe, .. } | VarKind::PooledUnits(recipe) => {
+                pooled_or_dispatched.insert((&recipe.facility, crate::models::base_item_name(&recipe.name)));
+            }
+            _ => {}
+        }
+    }
     for (idx, (kind, &v)) in model.kinds.iter().zip(values).enumerate() {
         if v <= 1e-7 { continue; }
         let recipe = match kind {
             VarKind::Units(r) if model.integer[idx] => Some(*r),
-            VarKind::Units(r) => Some(*r),
-            VarKind::ContinuousSite { recipe, .. } => Some(*recipe),
+            VarKind::Units(r) if !pooled_or_dispatched.contains(&(&r.facility, crate::models::base_item_name(&r.name))) => Some(*r),
+            VarKind::ContinuousSite { recipe, .. } | VarKind::PooledUnits(recipe) => Some(*recipe),
             _ => None,
         };
         if let Some(recipe) = recipe {
@@ -308,7 +459,146 @@ fn reconstruct_relaxed_environments(model: &Model<'_>, values: &[f64]) -> Option
             _ => {}
         }
     }
-    let mut out = Vec::new();
+
+    let mut out_pairs = Vec::new();
+    if has_relaxed_pair {
+        // Collect pair_alloc values keyed by (buildings, modes, zone_idx, facility).
+        let mut alloc_vals = BTreeMap::<((&str, &str), (&str, &str), usize, &str), f64>::new();
+        for (kind, &v) in model.kinds.iter().zip(values) {
+            if let VarKind::EnvironmentPairAlloc { buildings, modes, zone, facility } = kind {
+                if v > 1e-7 {
+                    *alloc_vals.entry((*buildings, *modes, *zone as usize, *facility)).or_default() += v;
+                }
+            }
+        }
+        // Track which (fp, mode) keys also have active single-building relaxed coverage,
+        // so fractional pair allocations can fall back to floor when single buildings absorb the rest.
+        let mut single_relaxed_modes = std::collections::BTreeSet::<&str>::new();
+        for (kind, &v) in model.kinds.iter().zip(values) {
+            if let VarKind::EnvironmentRelaxed { mode, .. } = kind {
+                if v > 0.5 {
+                    single_relaxed_modes.insert(*mode);
+                }
+            }
+        }
+        for (kind, &v) in model.kinds.iter().zip(values) {
+            let VarKind::EnvironmentPairRelaxed { buildings, modes, types } = kind else { continue };
+            if v <= 0.5 { continue; }
+            let count = v.round() as u32;
+            let dim = types.len();
+            let middle = mode_temperature(modes.0)
+                .zip(mode_temperature(modes.1))
+                .and_then(|(a, b)| temperature_mode(a + b));
+            let zone_modes = [Some(modes.0), middle, Some(modes.1)];
+            let mut raw = vec![0.0_f64; 3 * dim];
+            let mut need = vec![0u32; 3 * dim];
+            let mut frac_slots = Vec::new();
+            for z in 0..3 {
+                let Some(zmode) = zone_modes[z] else { continue };
+                for (t, &fac) in types.iter().enumerate() {
+                    let a = alloc_vals.get(&(*buildings, *modes, z, fac)).copied().unwrap_or(0.0);
+                    let fp = facility_footprint(fac).map(f64::to_bits).unwrap_or(0);
+                    let rem = demand.get(&(fp, zmode)).copied().unwrap_or(0.0);
+                    let eff = a.min(rem);
+                    raw[z * dim + t] = eff;
+                    let c = if eff <= 1e-6 { 0 } else { (eff - 1e-6).ceil() as u32 };
+                    need[z * dim + t] = c;
+                    if c > 0 && (eff - eff.floor()) > 1e-5 && (eff.ceil() - eff) > 1e-5 && single_relaxed_modes.contains(zmode) {
+                        frac_slots.push((z * dim + t, eff.ceil() - eff));
+                    }
+                }
+            }
+            let options = pair_options_over_offsets(PairSizes::of(buildings.0, buildings.1), types);
+            let mut packed = pack_pair_options(&options, count, &need, dim);
+            if packed.is_none() && !frac_slots.is_empty() {
+                // Sort fractional slots by largest upward rounding gap and try flooring them
+                // one by one (the single-building reconstruction below verifies total demand).
+                frac_slots.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let mut trial = need.clone();
+                for &(slot, _) in &frac_slots {
+                    if trial[slot] > 0 {
+                        trial[slot] -= 1;
+                        if let Some(p) = pack_pair_options(&options, count, &trial, dim) {
+                            packed = Some(p);
+                            break;
+                        }
+                    }
+                }
+            }
+            if packed.is_none() && count == 1 {
+                // Offload demand on modes that also have active single-building relaxed coverage:
+                // require exact satisfaction only on modes with NO single-building fallback,
+                // and pick the PairOption covering the most total remaining demand.
+                let mut strict_need = vec![0u32; 3 * dim];
+                for z in 0..3 {
+                    let Some(zmode) = zone_modes[z] else { continue };
+                    if !single_relaxed_modes.contains(zmode) {
+                        for t in 0..dim {
+                            strict_need[z * dim + t] = need[z * dim + t];
+                        }
+                    }
+                }
+                let mut best_opt: Option<(usize, u32)> = None;
+                for (opt_idx, o) in options.iter().enumerate() {
+                    let mut ok = true;
+                    let mut covered = 0u32;
+                    for z in 0..3 {
+                        for t in 0..dim {
+                            let c = o.counts[z].get(t).copied().unwrap_or(0);
+                            if c < strict_need[z * dim + t] {
+                                ok = false;
+                                break;
+                            }
+                            covered += c.min(need[z * dim + t]);
+                        }
+                        if !ok { break; }
+                    }
+                    if ok && best_opt.is_none_or(|(_, s)| covered > s) {
+                        best_opt = Some((opt_idx, covered));
+                    }
+                }
+                if let Some((opt_idx, _)) = best_opt {
+                    packed = Some(vec![(opt_idx, 1)]);
+                }
+            }
+            let packed = packed?;
+            for (opt_idx, mult) in packed {
+                let option = &options[opt_idx];
+                for (z, zmode) in zone_modes.into_iter().enumerate() {
+                    let Some(mode) = zmode else { continue };
+                    for (t, &fac) in types.iter().enumerate() {
+                        if option.counts[z][t] > 0 {
+                            if let Some(fp) = facility_footprint(fac).map(f64::to_bits) {
+                                if let Some(rem) = demand.get_mut(&(fp, mode)) {
+                                    *rem = (*rem - f64::from(mult) * f64::from(option.counts[z][t])).max(0.0);
+                                }
+                            }
+                        }
+                    }
+                }
+                let covers = |z: Zone| {
+                    types.iter().zip(&option.counts[z as usize])
+                        .filter(|(_, c)| **c > 0)
+                        .map(|(t, c)| ((*t).to_string(), *c))
+                        .collect()
+                };
+                out_pairs.push(ExactPair {
+                    buildings: (buildings.0.to_string(), buildings.1.to_string()),
+                    modes: (modes.0.to_string(), modes.1.to_string()),
+                    offset: option.offset,
+                    count: mult,
+                    zone_modes: [
+                        Some(modes.0.to_string()),
+                        middle.map(str::to_string),
+                        Some(modes.1.to_string()),
+                    ],
+                    zone_covers: [covers(Zone::First), covers(Zone::Both), covers(Zone::Second)],
+                });
+            }
+        }
+    }
+
+    let mut out_envs = Vec::new();
     for (kind, &v) in model.kinds.iter().zip(values) {
         let VarKind::EnvironmentRelaxed { building, mode, types } = kind else { continue };
         if v <= 0.5 { continue; }
@@ -322,7 +612,16 @@ fn reconstruct_relaxed_environments(model: &Model<'_>, values: &[f64]) -> Option
         let packed = pack_single_options(&options, count, &need)?;
         for (opt_idx, mult) in packed {
             let option = &options[opt_idx];
-            out.push(ExactEnvironment {
+            for (t, &fac) in types.iter().enumerate() {
+                if option.counts[t] > 0 {
+                    if let Some(fp) = facility_footprint(fac).map(f64::to_bits) {
+                        if let Some(rem) = demand.get_mut(&(fp, *mode)) {
+                            *rem = (*rem - f64::from(mult) * f64::from(option.counts[t])).max(0.0);
+                        }
+                    }
+                }
+            }
+            out_envs.push(ExactEnvironment {
                 building: (*building).to_string(),
                 mode: (*mode).to_string(),
                 count: mult,
@@ -334,7 +633,10 @@ fn reconstruct_relaxed_environments(model: &Model<'_>, values: &[f64]) -> Option
             });
         }
     }
-    Some(out)
+    if demand.values().any(|&rem| rem > 1e-5) {
+        return None;
+    }
+    Some((out_pairs, out_envs))
 }
 
 /// Environment buildings and the modes each can run.
@@ -578,9 +880,18 @@ enum VarKind<'a> {
         option: PairOption,
     },
     /// Relaxed aggregate over all overlapping-pair options for a building/mode pair.
+    /// Reconstructed into exact `PairOption`s in `plan_from_values` (falling back if unpackable).
     EnvironmentPairRelaxed {
         buildings: (&'a str, &'a str),
         modes: (&'a str, &'a str),
+        types: Vec<&'a str>,
+    },
+    /// Continuous coverage allocation for one `(zone, footprint)` inside an `EnvironmentPairRelaxed`.
+    EnvironmentPairAlloc {
+        buildings: (&'a str, &'a str),
+        modes: (&'a str, &'a str),
+        zone: Zone,
+        facility: &'a str,
     },
     /// How much of a roster member's day goes to staffing environment buildings of one kind
     /// (see [`crate::models::Crew`]).
@@ -932,7 +1243,8 @@ fn add_movement_work<'a>(model: &mut Model<'a>, rates: &[(&'a ProductionItem, us
                 }
                 let key = (work_station(recipe), member);
                 let post = *posts.entry(key.clone()).or_insert_with(|| {
-                    let post = model.add(0.0, (0.0, counts.get_count(&recipe.facility).min(crew.members[member].count) as f64), true,
+                    let post = model.add(0.0, (0.0, counts.get_count(&recipe.facility).min(crew.members[member].count) as f64),
+                        !counts.relax_work_posts(),
                         VarKind::WorkPost { station: key.0.clone(), member });
                     anchored[member].push((post, 1.0));
                     if counts.takes_turns(recipe) { turn_posts.entry(recipe.facility.clone()).or_default().push((post, 1.0)); }
@@ -1293,11 +1605,10 @@ fn build_model_inner<'a>(
     let is_relaxed_crew_pool = |recipe: &ProductionItem| -> bool {
         facility_counts.relax_crew_units()
             && recipe.crew.is_some()
-            && crate::power::electric_level(&recipe.name).is_none()
             && !facility_counts.takes_turns(recipe)
             && !facility_counts.dispatch_production(recipe)
             && !(facility_counts.always_running() && facility_counts.checks_continuous_recipe(&recipe.name))
-            && !facility_counts.crew().is_some_and(|c| c.residents.contains(&recipe.facility))
+            && !facility_counts.season_crop_minimums().contains_key(crate::models::base_item_name(&recipe.name))
     };
     for &recipe in eligible_recipes.iter().filter(|recipe| facility_counts.includes_candidate_recipe(&recipe.name)) {
         // Dispatch gives an unassigned processor zero batches. Its staffed
@@ -1330,22 +1641,30 @@ fn build_model_inner<'a>(
     // variants (or relaxed crew-unit pool). Different recipes retain separate
     // whole-building reservations.
     let mut physical_units = Vec::new();
-    let mut dispatch_units = BTreeMap::<(&str, &str, bool), Vec<(&ProductionItem, usize)>>::new();
+    let mut dispatch_units = BTreeMap::<(&str, &str, Option<u32>, bool), Vec<(&ProductionItem, usize)>>::new();
     for &(recipe, unit) in &units_of {
         if facility_counts.dispatch_production(recipe) {
-            dispatch_units.entry((&recipe.facility, crate::models::base_item_name(&recipe.name), true)).or_default().push((recipe, unit));
+            dispatch_units.entry((&recipe.facility, crate::models::base_item_name(&recipe.name), None, true)).or_default().push((recipe, unit));
         } else if is_relaxed_crew_pool(recipe) {
-            dispatch_units.entry((&recipe.facility, crate::models::base_item_name(&recipe.name), false)).or_default().push((recipe, unit));
+            dispatch_units.entry((&recipe.facility, crate::models::base_item_name(&recipe.name), electric_level(&recipe.name), false)).or_default().push((recipe, unit));
         } else { physical_units.push((recipe, unit)); }
     }
-    for (&(_, _, dispatched), variants) in &dispatch_units {
+    for (&(_, _, _, dispatched), variants) in &dispatch_units {
         let recipe = variants[0].0;
         let kind = if dispatched && facility_counts.always_running() {
             VarKind::ContinuousSite { key: format!("{}|{}", recipe.facility, crate::models::base_item_name(&recipe.name)), recipe }
         } else if !dispatched {
             VarKind::PooledUnits(recipe)
         } else { VarKind::Extra };
-        let reserved = model.add(0.0, (0.0, facility_counts.recipe_site_limit(recipe) as f64), true, kind);
+        let limit = if dispatched {
+            facility_counts.recipe_site_limit(recipe)
+        } else {
+            variants.iter()
+                .map(|&(r, _)| facility_counts.recipe_site_limit(r))
+                .sum::<u32>()
+                .min(facility_counts.get_count(&recipe.facility))
+        };
+        let reserved = model.add(0.0, (0.0, limit as f64), true, kind);
         let mut terms: Vec<_> = variants.iter().map(|(_, unit)| (*unit, 1.0)).collect();
         terms.push((reserved, -1.0));
         model.constrain(terms, ComparisonOp::Le, 0.0);
@@ -1784,10 +2103,11 @@ fn build_model_inner<'a>(
                     });
                     if facility_counts.relax_pair_coverage() && options.len() > 1 {
                         let areas: Vec<f64> = types.iter().map(|&f| facility_footprint(f).unwrap_or(1.0)).collect();
-                        let kind = VarKind::EnvironmentPairRelaxed { buildings: (first, second), modes: (mode_a, mode_b) };
+                        let kind = VarKind::EnvironmentPairRelaxed { buildings: (first, second), modes: (mode_a, mode_b), types: types.clone() };
                         let pair = model.add(0.0, (0.0, most as f64), !coverage_relaxed(), kind);
                         usage.entry(first).or_default().push((pair, 1.0));
                         usage.entry(second).or_default().push((pair, 1.0));
+                        let track_pair_alloc = facility_counts.relax_env_coverage();
                         let mut allocs = [vec![None; types.len()], vec![None; types.len()], vec![None; types.len()]];
                         for (zone, mode) in zones {
                             let z = zone as usize;
@@ -1795,54 +2115,104 @@ fn build_model_inner<'a>(
                                 let cap = limits[z * types.len() + t];
                                 let max_zt = options.iter().map(|o| o.counts[z][t].min(cap)).max().unwrap_or(0);
                                 if max_zt == 0 { continue; }
-                                let alloc = model.add(0.0, (0.0, max_zt.saturating_mul(most) as f64), false, VarKind::Extra);
+                                let alloc_kind = if track_pair_alloc {
+                                    VarKind::EnvironmentPairAlloc { buildings: (first, second), modes: (mode_a, mode_b), zone, facility }
+                                } else {
+                                    VarKind::Extra
+                                };
+                                let alloc = model.add(0.0, (0.0, max_zt.saturating_mul(most) as f64), false, alloc_kind);
                                 model.constrain(vec![(alloc, 1.0), (pair, -(max_zt as f64))], ComparisonOp::Le, 0.0);
                                 cover_terms.entry((footprint_key(facility).unwrap(), mode)).or_default().push((alloc, 1.0));
                                 allocs[z][t] = Some(alloc);
                             }
                         }
-                        for (zone, _) in zones {
-                            let z = zone as usize;
-                            let mut terms: Vec<(usize, f64)> = allocs[z].iter().enumerate()
-                                .filter_map(|(t, a)| a.map(|v| (v, areas[t]))).collect();
-                            if terms.len() > 1 {
-                                let max_zone_area = options.iter().map(|o| {
-                                    types.iter().enumerate().map(|(t, _)| {
-                                        let cap = limits[z * types.len() + t];
-                                        areas[t] * o.counts[z][t].min(cap) as f64
-                                    }).sum::<f64>()
-                                }).fold(0.0_f64, f64::max);
-                                terms.push((pair, -max_zone_area));
-                                model.constrain(terms, ComparisonOp::Le, 0.0);
+                        if track_pair_alloc {
+                            let mut add_weighted_zone_cut = |weights: [f64; 3]| {
+                                let mut terms: Vec<(usize, f64)> = Vec::new();
+                                for z in 0..3 {
+                                    if weights[z] <= 0.0 { continue; }
+                                    for (t, a) in allocs[z].iter().enumerate() {
+                                        if let Some(v) = *a {
+                                            terms.push((v, weights[z] * areas[t]));
+                                        }
+                                    }
+                                }
+                                if terms.len() > 1 {
+                                    let max_w = options.iter().map(|o| {
+                                        (0..3).filter(|&z| weights[z] > 0.0).map(|z| {
+                                            weights[z] * types.iter().enumerate().map(|(t, _)| {
+                                                let cap = limits[z * types.len() + t];
+                                                areas[t] * o.counts[z][t].min(cap) as f64
+                                            }).sum::<f64>()
+                                        }).sum::<f64>()
+                                    }).fold(0.0_f64, f64::max);
+                                    terms.push((pair, -max_w));
+                                    model.constrain(terms, ComparisonOp::Le, 0.0);
+                                }
+                            };
+                            for w in [
+                                [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
+                                [1.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 1.0],
+                                [1.0, 1.0, 1.0],
+                            ] {
+                                add_weighted_zone_cut(w);
                             }
-                        }
-                        for (t, _) in types.iter().enumerate() {
-                            let mut terms: Vec<(usize, f64)> = (0..3).filter_map(|z| allocs[z][t].map(|v| (v, 1.0))).collect();
-                            if terms.len() > 1 {
-                                let max_type = options.iter().map(|o| {
-                                    (0..3).map(|z| o.counts[z][t].min(limits[z * types.len() + t])).sum::<u32>()
-                                }).max().unwrap_or(0);
-                                terms.push((pair, -(max_type as f64)));
-                                model.constrain(terms, ComparisonOp::Le, 0.0);
-                            }
-                        }
-                        let mut total_terms: Vec<(usize, f64)> = Vec::new();
-                        for zone_allocs in &allocs {
-                            for (t, a) in zone_allocs.iter().enumerate() {
-                                if let Some(v) = *a {
-                                    total_terms.push((v, areas[t]));
+                            for (t, _) in types.iter().enumerate() {
+                                let mut terms: Vec<(usize, f64)> = (0..3)
+                                    .filter_map(|z| allocs[z][t].map(|v| (v, 1.0)))
+                                    .collect();
+                                if terms.len() > 1 {
+                                    let max_type = options.iter().map(|o| {
+                                        (0..3).map(|z| o.counts[z][t].min(limits[z * types.len() + t])).sum::<u32>()
+                                    }).max().unwrap_or(0);
+                                    terms.push((pair, -(max_type as f64)));
+                                    model.constrain(terms, ComparisonOp::Le, 0.0);
                                 }
                             }
-                        }
-                        if total_terms.len() > 1 {
-                            let max_total_area = options.iter().map(|o| {
-                                (0..3).map(|z| types.iter().enumerate().map(|(t, _)| {
-                                    let cap = limits[z * types.len() + t];
-                                    areas[t] * o.counts[z][t].min(cap) as f64
-                                }).sum::<f64>()).sum::<f64>()
-                            }).fold(0.0_f64, f64::max);
-                            total_terms.push((pair, -max_total_area));
-                            model.constrain(total_terms, ComparisonOp::Le, 0.0);
+                        } else {
+                            for (zone, _) in zones {
+                                let z = zone as usize;
+                                let mut terms: Vec<(usize, f64)> = allocs[z].iter().enumerate()
+                                    .filter_map(|(t, a)| a.map(|v| (v, areas[t]))).collect();
+                                if terms.len() > 1 {
+                                    let max_zone_area = options.iter().map(|o| {
+                                        types.iter().enumerate().map(|(t, _)| {
+                                            let cap = limits[z * types.len() + t];
+                                            areas[t] * o.counts[z][t].min(cap) as f64
+                                        }).sum::<f64>()
+                                    }).fold(0.0_f64, f64::max);
+                                    terms.push((pair, -max_zone_area));
+                                    model.constrain(terms, ComparisonOp::Le, 0.0);
+                                }
+                            }
+                            for (t, _) in types.iter().enumerate() {
+                                let mut terms: Vec<(usize, f64)> = (0..3).filter_map(|z| allocs[z][t].map(|v| (v, 1.0))).collect();
+                                if terms.len() > 1 {
+                                    let max_type = options.iter().map(|o| {
+                                        (0..3).map(|z| o.counts[z][t].min(limits[z * types.len() + t])).sum::<u32>()
+                                    }).max().unwrap_or(0);
+                                    terms.push((pair, -(max_type as f64)));
+                                    model.constrain(terms, ComparisonOp::Le, 0.0);
+                                }
+                            }
+                            let mut total_terms: Vec<(usize, f64)> = Vec::new();
+                            for zone_allocs in &allocs {
+                                for (t, a) in zone_allocs.iter().enumerate() {
+                                    if let Some(v) = *a {
+                                        total_terms.push((v, areas[t]));
+                                    }
+                                }
+                            }
+                            if total_terms.len() > 1 {
+                                let max_total_area = options.iter().map(|o| {
+                                    (0..3).map(|z| types.iter().enumerate().map(|(t, _)| {
+                                        let cap = limits[z * types.len() + t];
+                                        areas[t] * o.counts[z][t].min(cap) as f64
+                                    }).sum::<f64>()).sum::<f64>()
+                                }).fold(0.0_f64, f64::max);
+                                total_terms.push((pair, -max_total_area));
+                                model.constrain(total_terms, ComparisonOp::Le, 0.0);
+                            }
                         }
                     } else {
                         for option in options {
@@ -1957,7 +2327,7 @@ fn build_model_inner<'a>(
                 VarKind::Environment { building, mode, .. }
                 | VarKind::EnvironmentRelaxed { building, mode, .. } => vec![(building, mode)],
                 VarKind::EnvironmentPair { buildings: (a, b), modes: (ma, mb), .. }
-                | VarKind::EnvironmentPairRelaxed { buildings: (a, b), modes: (ma, mb) } => vec![(a, ma), (b, mb)],
+                | VarKind::EnvironmentPairRelaxed { buildings: (a, b), modes: (ma, mb), .. } => vec![(a, ma), (b, mb)],
                 _ => Vec::new(),
             };
             for (building, mode) in modes {
@@ -2904,8 +3274,9 @@ fn plan_from(model: &Model, upper_bound: f64, proven_optimal: bool, nodes: u32, 
             _ => {}
         }
     }
-    if let Some(reconstructed) = reconstruct_relaxed_environments(model, values) {
-        environment.extend(reconstructed);
+    if let Some((reconstructed_pairs, reconstructed_envs)) = reconstruct_relaxed_climate(model, values) {
+        pairs.extend(reconstructed_pairs);
+        environment.extend(reconstructed_envs);
     }
     for d in &model.dispatched_hauling {
         let v = values[d.rate] * d.share;
@@ -4128,8 +4499,10 @@ fn warm_start_keys(model: &Model<'_>, items: &[ProductionItem], counts: &Facilit
                 format!("env_alloc:{building}:{mode}:{facility}"),
             VarKind::EnvironmentPair { buildings, modes, types, option } =>
                 format!("pair:{buildings:?}:{modes:?}:{types:?}:{option:?}"),
-            VarKind::EnvironmentPairRelaxed { buildings, modes } =>
+            VarKind::EnvironmentPairRelaxed { buildings, modes, .. } =>
                 format!("pair_relax:{buildings:?}:{modes:?}"),
+            VarKind::EnvironmentPairAlloc { buildings, modes, zone, facility } =>
+                format!("pair_alloc:{buildings:?}:{modes:?}:{}:{facility}", *zone as usize),
             VarKind::Staff { building, member } => format!("staff:{building}:{}", member_key(*member)),
             VarKind::CropStaff { facility, ability, level, member } => match facility {
                 Some(fac) => format!("crop:{fac}:{ability}:{level}:{}", member_key(*member)),
@@ -4289,7 +4662,7 @@ fn lp_problem_from_model(
                     }
                     continue;
                 }
-                VarKind::Units(_) | VarKind::Extra | VarKind::EnvironmentAlloc { .. } | VarKind::WorkRoute { .. } | VarKind::CropStaff { .. }
+                VarKind::Units(_) | VarKind::Extra | VarKind::EnvironmentAlloc { .. } | VarKind::EnvironmentPairAlloc { .. } | VarKind::WorkRoute { .. } | VarKind::CropStaff { .. }
                 | VarKind::WorkPost { .. } | VarKind::HaulingStaff { .. } | VarKind::HaulingLevel { .. }
                 | VarKind::HaulingCommonLevel { .. } | VarKind::HaulingPoolMember { .. } | VarKind::ActiveAniimo { .. } => continue,
                 _ => {
@@ -4476,9 +4849,11 @@ pub(crate) fn read_external_plan(
         }
     });
     if feasible {
-        if model.kinds.iter().zip(&rounded).any(|(k, &v)| matches!(k, VarKind::EnvironmentPairRelaxed { .. }) && v > 0.5)
-            || reconstruct_relaxed_environments(&model, &rounded).is_none()
-        {
+        if facility_counts.relax_env_coverage() {
+            if reconstruct_relaxed_climate(&model, &rounded).is_none() {
+                return None;
+            }
+        } else if model.kinds.iter().zip(&rounded).any(|(k, &v)| matches!(k, VarKind::EnvironmentPairRelaxed { .. }) && v > 0.5) {
             return None;
         }
         let earnings: f64 = model.earnings.iter().zip(&rounded).map(|(c, v)| c * v).sum();
@@ -4500,9 +4875,11 @@ pub(crate) fn read_external_plan(
         })
         .collect();
     let (_, solved) = model.relax(&fixed)?;
-    if model.kinds.iter().zip(&solved).any(|(k, &v)| matches!(k, VarKind::EnvironmentPairRelaxed { .. }) && v > 0.5)
-        || reconstruct_relaxed_environments(&model, &solved).is_none()
-    {
+    if facility_counts.relax_env_coverage() {
+        if reconstruct_relaxed_climate(&model, &solved).is_none() {
+            return None;
+        }
+    } else if model.kinds.iter().zip(&solved).any(|(k, &v)| matches!(k, VarKind::EnvironmentPairRelaxed { .. }) && v > 0.5) {
         return None;
     }
     let earnings: f64 = model.earnings.iter().zip(&solved).map(|(c, v)| c * v).sum();
@@ -5331,6 +5708,7 @@ pub struct MultiStageSpec<'a> {
     pub rv_cost: Vec<(String, f64)>,
     pub rv_and_upgrade_coins: f64,
     pub relax_work_posts: bool,
+    pub prune_dead_inventory: bool,
 }
 
 pub struct ProcStageSpec<'a> {
@@ -5470,6 +5848,56 @@ fn build_joint_layout<'a>(
     };
 
     let init_map: HashMap<&str, f64> = initial_stock.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let prune_dead = stages.iter().any(|s| s.prune_dead_inventory);
+
+    // Precompute which items can be supplied by stage k and which can be used after stage k.
+    // An inventory variable inv<k>:<item> is only ever useful if the item can be supplied by
+    // stage k AND is consumed, required by rv_cost, or sellable without sell_cap in a later stage.
+    let mut can_supply_by: Vec<std::collections::BTreeSet<String>> = vec![std::collections::BTreeSet::new(); stages.len()];
+    let mut future_needed: Vec<std::collections::BTreeSet<String>> = vec![std::collections::BTreeSet::new(); stages.len()];
+    if prune_dead {
+        let mut cur = std::collections::BTreeSet::<String>::new();
+        for (&name, &amt) in &init_map {
+            if name != "coins" && amt > 0.0 {
+                cur.insert(name.to_string());
+            }
+        }
+        for (k, sm) in stage_models.iter().enumerate() {
+            for (name, (bal_terms, _)) in &sm.item_balances {
+                if bal_terms.iter().any(|&(_, c)| c > 0.0) {
+                    cur.insert(name.clone());
+                }
+            }
+            for (name, &q) in &sm.quest_income {
+                if q > 0.0 {
+                    cur.insert(name.clone());
+                }
+            }
+            can_supply_by[k] = cur.clone();
+        }
+        let mut needed = std::collections::BTreeSet::<String>::new();
+        if let Some(pm) = &proc_model {
+            for (name, (bal_terms, sell_cap)) in &pm.item_balances {
+                if bal_terms.iter().any(|&(v, c)| c < 0.0 && (sell_cap.is_none() || !matches!(pm.model.kinds[v], VarKind::Sold(_)))) {
+                    needed.insert(name.clone());
+                }
+            }
+        }
+        for k in (0..stages.len()).rev() {
+            future_needed[k] = needed.clone();
+            for (name, amt) in &stages[k].rv_cost {
+                if name != "coins" && *amt > 0.0 {
+                    needed.insert(name.clone());
+                }
+            }
+            let sm = &stage_models[k];
+            for (name, (bal_terms, sell_cap)) in &sm.item_balances {
+                if bal_terms.iter().any(|&(v, c)| c < 0.0 && (sell_cap.is_none() || !matches!(sm.model.kinds[v], VarKind::Sold(_)))) {
+                    needed.insert(name.clone());
+                }
+            }
+        }
+    }
 
     let mut stage_var_ranges = Vec::with_capacity(stages.len());
     let mut inventory_vars = Vec::with_capacity(stages.len());
@@ -5519,32 +5947,73 @@ fn build_joint_layout<'a>(
         let mut cur_inv_vec = Vec::new();
         let mut cur_inv_rows = Vec::new();
         for name in &all_items {
-            let inv_var = add_var(0.0, (0.0, f64::INFINITY), false, &mut objective, &mut bounds, &mut integer);
-            cur_inv.insert(name.clone(), inv_var);
-            cur_inv_vec.push((name.clone(), inv_var));
+            if !prune_dead {
+                let inv_var = add_var(0.0, (0.0, f64::INFINITY), false, &mut objective, &mut bounds, &mut integer);
+                cur_inv.insert(name.clone(), inv_var);
+                cur_inv_vec.push((name.clone(), inv_var));
 
+                let mut terms = Vec::new();
+                let carry_const = if k == 0 {
+                    init_map.get(name.as_str()).copied().unwrap_or(0.0) / PACE_UNIT
+                } else {
+                    terms.push((prev_inv.as_ref().unwrap()[name], 1.0));
+                    0.0
+                };
+                if let Some((bal_terms, sell_cap)) = sm.item_balances.get(name) {
+                    for &(v, c) in bal_terms {
+                        terms.push((off + v, t_k * c));
+                    }
+                    if let Some(cap) = sell_cap {
+                        let quest = sm.quest_income.get(name).copied().unwrap_or(0.0);
+                        let cap_terms: Vec<(usize, f64)> = cap.iter().map(|&(v, c)| (off + v, c)).collect();
+                        push_con(cap_terms, ComparisonOp::Ge, -quest, &mut constraints);
+                    }
+                }
+                terms.push((inv_var, -1.0));
+                let rv_need = LevelUp::amount(&spec.rv_cost, name) / PACE_UNIT;
+                let quest = sm.quest_income.get(name).copied().unwrap_or(0.0);
+                cur_inv_rows.push((name.clone(), constraints.len()));
+                push_con(terms, ComparisonOp::Ge, rv_need - carry_const - t_k * quest, &mut constraints);
+                continue;
+            }
             let mut terms = Vec::new();
+            let mut has_carry_in = false;
             let carry_const = if k == 0 {
-                init_map.get(name.as_str()).copied().unwrap_or(0.0) / PACE_UNIT
+                let c = init_map.get(name.as_str()).copied().unwrap_or(0.0) / PACE_UNIT;
+                if c > 0.0 { has_carry_in = true; }
+                c
+            } else if let Some(&p_var) = prev_inv.as_ref().and_then(|m| m.get(name)) {
+                terms.push((p_var, 1.0));
+                has_carry_in = true;
+                0.0
             } else {
-                terms.push((prev_inv.as_ref().unwrap()[name], 1.0));
                 0.0
             };
             if let Some((bal_terms, sell_cap)) = sm.item_balances.get(name) {
                 for &(v, c) in bal_terms {
                     terms.push((off + v, t_k * c));
                 }
-                if let Some(cap) = sell_cap {
-                    let quest = sm.quest_income.get(name).copied().unwrap_or(0.0);
-                    let cap_terms: Vec<(usize, f64)> = cap.iter().map(|&(v, c)| (off + v, c)).collect();
-                    push_con(cap_terms, ComparisonOp::Ge, -quest, &mut constraints);
+                if has_carry_in {
+                    if let Some(cap) = sell_cap {
+                        let quest = sm.quest_income.get(name).copied().unwrap_or(0.0);
+                        let cap_terms: Vec<(usize, f64)> = cap.iter().map(|&(v, c)| (off + v, c)).collect();
+                        push_con(cap_terms, ComparisonOp::Ge, -quest, &mut constraints);
+                    }
                 }
             }
-            terms.push((inv_var, -1.0));
+            if future_needed[k].contains(name) && can_supply_by[k].contains(name) {
+                let inv_var = add_var(0.0, (0.0, f64::INFINITY), false, &mut objective, &mut bounds, &mut integer);
+                cur_inv.insert(name.clone(), inv_var);
+                cur_inv_vec.push((name.clone(), inv_var));
+                terms.push((inv_var, -1.0));
+            }
             let rv_need = LevelUp::amount(&spec.rv_cost, name) / PACE_UNIT;
             let quest = sm.quest_income.get(name).copied().unwrap_or(0.0);
-            cur_inv_rows.push((name.clone(), constraints.len()));
-            push_con(terms, ComparisonOp::Ge, rv_need - carry_const - t_k * quest, &mut constraints);
+            let rhs = rv_need - carry_const - t_k * quest;
+            if !terms.is_empty() || rhs > 0.0 {
+                cur_inv_rows.push((name.clone(), constraints.len()));
+                push_con(terms, ComparisonOp::Ge, rhs, &mut constraints);
+            }
         }
 
         let coin_inv_var = add_var(0.0, (0.0, f64::INFINITY), false, &mut objective, &mut bounds, &mut integer);
@@ -5616,23 +6085,31 @@ fn build_joint_layout<'a>(
         }
         for name in &all_items {
             let mut terms = Vec::new();
+            let mut has_carry_in = false;
             let carry_const = if let Some(pinv) = &prev_inv {
-                terms.push((pinv[name], 1.0));
+                if let Some(&p_var) = pinv.get(name) {
+                    terms.push((p_var, 1.0));
+                    has_carry_in = true;
+                }
                 0.0
             } else {
-                init_map.get(name.as_str()).copied().unwrap_or(0.0) / PACE_UNIT
+                let c = init_map.get(name.as_str()).copied().unwrap_or(0.0) / PACE_UNIT;
+                if c > 0.0 { has_carry_in = true; }
+                c
             };
             if let Some((bal_terms, sell_cap)) = pm.item_balances.get(name) {
                 for &(v, c) in bal_terms {
                     terms.push((off_p + v, c));
                 }
-                if let Some(cap) = sell_cap {
-                    let quest = pm.quest_income.get(name).copied().unwrap_or(0.0);
-                    let mut cap_terms: Vec<(usize, f64)> = cap.iter().map(|&(v, c)| (off_p + v, c)).collect();
-                    if quest != 0.0 {
-                        cap_terms.push((t_var, quest));
+                if !prune_dead || has_carry_in {
+                    if let Some(cap) = sell_cap {
+                        let quest = pm.quest_income.get(name).copied().unwrap_or(0.0);
+                        let mut cap_terms: Vec<(usize, f64)> = cap.iter().map(|&(v, c)| (off_p + v, c)).collect();
+                        if quest != 0.0 {
+                            cap_terms.push((t_var, quest));
+                        }
+                        push_con(cap_terms, ComparisonOp::Ge, 0.0, &mut constraints);
                     }
-                    push_con(cap_terms, ComparisonOp::Ge, 0.0, &mut constraints);
                 }
             }
             let quest = pm.quest_income.get(name).copied().unwrap_or(0.0);

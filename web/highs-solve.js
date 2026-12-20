@@ -97,7 +97,8 @@ export function solveWithIncumbent(highs, problem, options, incumbent, reuseMode
                         const pureLp = problem.lp.slice(0, bndIdx + 8) + bndLines.join('\n') + '\nEnd\n';
                         const repModel = highs.createModel({ format: 'lp', data: pureLp });
                         try {
-                            repModel.options.set({ primal_feasibility_tolerance: 1e-9, dual_feasibility_tolerance: 1e-9 });
+                            const repTol = Math.max(1e-9, nativeOptions.primal_feasibility_tolerance ?? 1e-7);
+                            repModel.options.set({ primal_feasibility_tolerance: repTol, dual_feasibility_tolerance: repTol });
                             repModel.run();
                             if (repModel.getModelStatus() === highs.constants.modelStatus.optimal
                                 && repModel.info.get('primal_solution_status') === highs.constants.solutionStatus.feasible) {
@@ -116,7 +117,10 @@ export function solveWithIncumbent(highs, problem, options, incumbent, reuseMode
                     }
                 }
             }
-            const repairWarm = Boolean(!warmSet && reuseModel && integerModel && hasExtra && (options.mip_rel_gap ?? 0) > 0 && (options.mip_max_nodes ?? Infinity) <= 512);
+            const repairWarm = Boolean(!warmSet && reuseModel && integerModel
+                && keys?.length === problem.variables
+                && ((hasExtra && allExtraZero) || tryExactPureLp)
+                && (options.mip_rel_gap ?? 0) > 0 && (options.mip_max_nodes ?? Infinity) <= 512);
             if (warmSet) {
                 // Seeded with exact feasible solution from pure LP completion.
             } else if (repairWarm) {
@@ -125,36 +129,43 @@ export function solveWithIncumbent(highs, problem, options, incumbent, reuseMode
                 const parts = problem.lp.split('\nBounds\n');
                 const genIdx = (parts[1] || '').indexOf('\nGeneral\n');
                 const bndLines = (genIdx >= 0 ? parts[1].slice(0, genIdx) : parts[1] || '').split('\n');
-                const tail = genIdx >= 0 ? parts[1].slice(genIdx) : '';
                 const bndMap = new Map();
                 for (let bi = 0; bi < bndLines.length; bi++) {
                     const bm = bndLines[bi].match(/\bx(\d+)\b/);
                     if (bm) bndMap.set(Number(bm[1]), bi);
                 }
+                const fixedInts = new Set();
                 for (const v of ints) {
                     if (!keys[v]?.includes(':units:')) continue;
                     const val = incumbent[v];
                     if (Number.isFinite(val) && Math.abs(val - Math.round(val)) < 1e-5) {
                         const rVal = Math.round(val);
                         const bi = bndMap.get(v);
-                        if (bi != null) bndLines[bi] = ` ${rVal} <= x${v} <= ${rVal}`;
-                    }
-                }
-                const repLp = parts[0] + '\nBounds\n' + bndLines.join('\n') + tail;
-                const repModel = highs.createModel({ format: 'lp', data: repLp });
-                try {
-                    repModel.options.set({ mip_max_nodes: 16, mip_rel_gap: 1e-4 });
-                    repModel.run();
-                    if (repModel.info.get('primal_solution_status') === highs.constants.solutionStatus.feasible) {
-                        const repSol = repModel.getSolution().colValue;
-                        if (repSol?.length === names.length) {
-                            const repByName = new Map();
-                            for (let ri = 0; ri < repSol.length; ri++) repByName.set(repModel.getColName(ri), repSol[ri]);
-                            const aligned = names.map(nm => repByName.get(nm) ?? 0);
-                            if (aligned.every(Number.isFinite)) model.setSolution({ colValue: aligned });
+                        if (bi != null) {
+                            bndLines[bi] = ` ${rVal} <= x${v} <= ${rVal}`;
+                            fixedInts.add(v);
                         }
                     }
-                } catch (_) { /* skip warm start */ } finally { repModel.dispose(); }
+                }
+                if (fixedInts.size > 0) {
+                    const remInts = [...ints].filter(v => !fixedInts.has(v));
+                    const repTail = remInts.length ? '\nGeneral\n ' + remInts.map(v => 'x' + v).join(' ') + '\nEnd\n' : '\nEnd\n';
+                    const repLp = parts[0] + '\nBounds\n' + bndLines.join('\n') + repTail;
+                    const repModel = highs.createModel({ format: 'lp', data: repLp });
+                    try {
+                        repModel.options.set({ mip_max_nodes: 16, mip_rel_gap: 1e-4, mip_heuristic_effort: 0.1, mip_pscost_minreliable: 2 });
+                        runPlanModel(repModel, highs, 4000);
+                        if (repModel.info.get('primal_solution_status') === highs.constants.solutionStatus.feasible) {
+                            const repSol = repModel.getSolution().colValue;
+                            if (repSol?.length === names.length) {
+                                const repByName = new Map();
+                                for (let ri = 0; ri < repSol.length; ri++) repByName.set(repModel.getColName(ri), repSol[ri]);
+                                const aligned = names.map(nm => repByName.get(nm) ?? 0);
+                                if (aligned.every(Number.isFinite)) model.setSolution({ colValue: aligned });
+                            }
+                        }
+                    } catch (_) { /* skip warm start */ } finally { repModel.dispose(); }
+                }
             } else if (hasExtra && allExtraZero) {
                 // Aligned incumbents from another model zero out extra# binaries,
                 // which is infeasible as a full start. For bounded primal heuristics,
@@ -193,7 +204,9 @@ export function solveWithIncumbent(highs, problem, options, incumbent, reuseMode
         runPlanModel(model,highs,mipIterations,reachesCeiling,integerModel ? incumbentIterations : undefined,integerModel ? minDual : undefined);
         const status = model.getModelStatus();
         const statuses = highs.constants.modelStatus;
-        if (status === statuses.infeasible) return { Status: 'Infeasible' };
+        if (status === statuses.infeasible) {
+            return { Status: 'Infeasible', Nodes: integerModel ? (model.info.get('mip_node_count') ?? 0) : 0 };
+        }
         const reachedTarget = (Number.isFinite(options.objective_target) && status === statuses.objectiveTarget)
             || (primaryAttained && status === statuses.interrupted);
         if (status !== statuses.optimal && !reachedTarget && !searchStopped(status,statuses)) return { Status: 'No solution' };

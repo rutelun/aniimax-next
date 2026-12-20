@@ -8,6 +8,7 @@ import { comparePlans } from './opportunity-comparison.js';
 import { economicRecipeUse } from './economic-bound.js';
 import { collapseRosterInput, expandRosterPlan } from './roster-collapse.js';
 import { decodeCsrProblem } from './csr-decode.js';
+import { resourceBoundsFromFloor } from './resource-bounds.js';
 
 const MODULE_KEY_TO_NAME = {
     ecological_module: 'Ecological Module',
@@ -101,7 +102,7 @@ function solveLp(highs, problem, options = SOLVE_OPTIONS, incumbent = undefined,
     if (!problem?.lp) return null;
     const opts = timed ? options : planSearchOptions(options);
     let result = solveWithIncumbent(highs, problem, opts, incumbent);
-    if (result.Status === 'Infeasible' && opts.presolve !== 'off') {
+    if (result.Status === 'Infeasible' && !(result.Nodes > 0) && opts.presolve !== 'off') {
         result = solveWithIncumbent(highs, problem, { ...opts, presolve: 'off' }, incumbent);
     }
     const proven = result.Status === 'Optimal';
@@ -2011,6 +2012,7 @@ async function solveJointMilpContinuous({
                 max_days: PROC_MAX_DAYS,
             } : null,
             initial_stock: stockToPairs(initialStock),
+            ...(isRoster && (cleanBase.roster?.members?.length ?? 0) >= 30 ? { prune_dead_inventory: true } : {}),
         };
         if (isRoster && includeProcessing && evalLpProbe && typeof pkg?.exact_multi_stage_problem_csr === 'function') {
             exactLpProbePromise = evalLpProbe(lpProbeInput);
@@ -2073,7 +2075,7 @@ async function solveJointMilpContinuous({
     const byBaseItem = new Map();
     if (itemsByName) {
         for (const it of itemsByName.values()) {
-            const base = it.name.split('#')[0];
+            const base = it.name.replace(/^quick_/, '').split('#')[0];
             if (!byBaseItem.has(base)) byBaseItem.set(base, []);
             byBaseItem.get(base).push(it);
         }
@@ -2122,8 +2124,10 @@ async function solveJointMilpContinuous({
         }
         candidates.sort((a, b) => b[1] - a[1]);
         const seenExtraBases = new Set();
-        for (let i = 0; i < candidates.length && seenExtraBases.size < extraCount; i++) {
-            const [candName] = candidates[i];
+        for (let i = 0; i < candidates.length; i++) {
+            const [candName, candDual] = candidates[i];
+            const isDegenerateOpt = !isRoster && extraCount > 0 && candDual >= -1e-4;
+            if (seenExtraBases.size >= extraCount && (!isDegenerateOpt || seenExtraBases.size >= extraCount + 24)) break;
             const base = candName.split('__')[0];
             if (seenExtraBases.has(base)) continue;
             seenExtraBases.add(base);
@@ -2131,6 +2135,9 @@ async function solveJointMilpContinuous({
         }
         while (queue.length > 0 && itemsByName) {
             const cur = queue.shift();
+            if (!isRoster && extraCount > 20) {
+                for (const alt of byBaseItem.get(cur.replace(/^quick_/, '').split('#')[0]) || []) addRecipe(alt.name);
+            }
             const clean = cur.replace(/__by\d+$|__electric$|__uncovered$/g, '');
             const itemObj = itemsByName.get(cur) || itemsByName.get(clean);
             if (!itemObj?.raw_materials) continue;
@@ -2138,7 +2145,7 @@ async function solveJointMilpContinuous({
             for (const mat of mats) {
                 if (itemsByName.has(mat)) addRecipe(mat);
                 if (!isRoster && extraCount > 20) {
-                    for (const alt of byBaseItem.get(mat.split('#')[0]) || []) addRecipe(alt.name);
+                    for (const alt of byBaseItem.get(mat.replace(/^quick_/, '').split('#')[0]) || []) addRecipe(alt.name);
                 }
             }
         }
@@ -2466,6 +2473,7 @@ async function solveJointMilpContinuous({
             stages: buildJointTrialStages(stagesList, extraCount, maxWorkersPerRecipe, includeBaseline),
             proc_stage: null,
             initial_stock: stockToPairs(initialStock),
+            ...(isRoster && (cleanBase.roster?.members?.length ?? 0) >= 30 ? { prune_dead_inventory: true } : {}),
         };
         if (isRoster) {
             lastP2StagePrune = trialInput.stages.map(s => ({
@@ -2474,7 +2482,7 @@ async function solveJointMilpContinuous({
             }));
         }
         const exactTrialJson = JSON.stringify(trialInput);
-        const usePairRelax = true;
+        const usePairRelax = isRoster || (!isRoster && extraCount > 12);
         const trialJson = usePairRelax
             ? JSON.stringify({
                 ...trialInput,
@@ -2822,8 +2830,23 @@ async function solveJointMilpContinuous({
     let fullJointProb = null;
     let fullExactTrialJson = null;
     let ercJointHitNodeLimit = false;
+    let ercFastPromise = null;
+    let ercBgPromise = null;
+    let ercBgDone = false;
+    let ercBgResult = null;
+    let ercPrimalPromise = null;
+    let ercPrimalDone = false;
+    let ercPrimalResult = null;
+    let ercInfraOpts = null;
+    const rushDaysTotalForPath = stageSpecs.reduce((s, st) => s + (st.days || 0), 0);
+    const rosterMembersList = cleanBase.roster?.members;
+    const hasSuggestedReserves = Boolean(Array.isArray(rosterMembersList) && rosterMembersList.some(m => m?.suggested));
+    const useParallelInfraErc = Boolean(
+        isRoster && hasProcStage && jointStages.length >= 3 && evaluateCounts
+        && (rosterMembersList?.length ?? 0) >= 30 && rushDaysTotalForPath > 60,
+    );
     if (isRoster) {
-        const buildAndRunErcJoint = async () => {
+        const buildFullJointProb = () => {
             const fullExactObj = {
                 stages: jointStages.map(s => ({
                     ...s,
@@ -2839,14 +2862,40 @@ async function solveJointMilpContinuous({
             const fullTrialJson = JSON.stringify({
                 ...fullExactObj,
                 relax_work_posts: true,
+                ...(useParallelInfraErc ? { prune_dead_inventory: true } : {}),
                 stages: fullExactObj.stages.map(s => ({
                     ...s,
-                    input: { ...s.input, relax_pair_coverage: true, ...(!isRoster ? { prune_slower_electric: true } : {}) },
+                    input: {
+                        ...s.input,
+                        relax_pair_coverage: true,
+                        ...(useParallelInfraErc ? { relax_env_coverage: true } : {}),
+                        ...(!isRoster ? { prune_slower_electric: true } : {}),
+                    },
                 })),
             });
             fullJointProb = JSON.parse(pkg.exact_multi_stage_problem(fullTrialJson));
+        };
+        const buildAndRunErcJoint = async () => {
+            buildFullJointProb();
             const rushDaysTotal = stageSpecs.reduce((s, st) => s + (st.days || 0), 0);
             const skipLastOnly = hasProcStage && rushDaysTotal > LONG_HORIZON_DAYS;
+            if (useParallelInfraErc) {
+                ercInfraOpts = {
+                    input: cleanBase,
+                    maxNodes: 128,
+                    multiStageTight: true,
+                    includeInfra: true,
+                    lastStageOnly: false,
+                    lastStagesCount: jointStages.length,
+                    mipHeuristicEffort: 0.02,
+                    mipRelGap: 0.004,
+                    mipPscostMinReliable: 2,
+                    mipHeuristicRunFeasibilityJump: false,
+                    mipIterations: 120000,
+                    allowContinuousWorkshops: true,
+                };
+                return { ercJoint: null, skipLastOnly };
+            }
             const ercBaseOpts = {
                 input: cleanBase,
                 maxNodes: 256,
@@ -2946,6 +2995,86 @@ async function solveJointMilpContinuous({
                         : Infinity;
                 }
             }
+            if (useParallelInfraErc && fullJointProb?.lp && ercInfraOpts) {
+                if (evaluateCounts) {
+                    const ercFastOpts = {
+                        ...ercInfraOpts,
+                        speedSplit: false,
+                        includeInfra: true,
+                        includePower: false,
+                        maxNodes: 12,
+                        mipHeuristicEffort: 0.05,
+                        mipRelGap: 0.01,
+                        mipIterations: 45000,
+                    };
+                    const ercProbSnap = { ...fullJointProb, production_only: true };
+                    ercFastPromise = evaluateCounts(ercProbSnap, ercFastOpts)
+                        .catch(() => null);
+                    ercBgDone = false;
+                    ercBgResult = null;
+                    const ercInfraSnap = {
+                        ...ercInfraOpts,
+                        speedSplit: true,
+                        includeInfra: true,
+                        includePower: false,
+                        maxNodes: jointStages.length >= 5 ? 256 : 384,
+                        mipHeuristicEffort: 0,
+                        mipRelGap: 0.0005,
+                        mipIterations: 150000,
+                    };
+                    const ercNoInfraSnap = {
+                        ...ercInfraOpts,
+                        speedSplit: true,
+                        includeInfra: false,
+                        includePower: true,
+                        maxNodes: 512,
+                        mipHeuristicEffort: 0,
+                        mipRelGap: 0.0005,
+                        mipIterations: 180000,
+                    };
+                    const ercPrimalPowerSnap = {
+                        ...ercInfraOpts,
+                        speedSplit: false,
+                        includeInfra: false,
+                        includePower: true,
+                        maxNodes: 128,
+                        mipHeuristicEffort: 0.15,
+                        mipRelGap: 0.0005,
+                        mipIterations: 60000,
+                    };
+                    const pInfra = evaluateCounts(ercProbSnap, ercInfraSnap).catch(() => null);
+                    const pNoInfra = evaluateCounts(ercProbSnap, ercNoInfraSnap).catch(() => null);
+                    ercPrimalDone = false;
+                    ercPrimalResult = null;
+                    ercPrimalPromise = (jointStages.length >= 5
+                        ? evaluateCounts(ercProbSnap, ercPrimalPowerSnap).catch(() => null)
+                        : ercFastPromise.then(() =>
+                            evaluateCounts(ercProbSnap, ercPrimalPowerSnap).catch(() => null)
+                        )
+                    ).then(r => {
+                        ercPrimalDone = true;
+                        ercPrimalResult = r;
+                        return r;
+                    });
+                    ercBgPromise = Promise.all([pInfra, pNoInfra]).then(([r1, r2]) => {
+                        const u1 = Number.isFinite(r1?.upper) ? r1.upper : Infinity;
+                        const u2 = Number.isFinite(r2?.upper) ? r2.upper : Infinity;
+                        let best = u2 < u1 ? r2 : r1;
+                        if (!best) best = r1 || r2 || null;
+                        if (best && Number.isFinite(Math.min(u1, u2))) best.upper = Math.min(u1, u2);
+                        if (best) best.candidates = [r1, r2].filter(r => r?.size > 0 && Number.isFinite(r.objective));
+                        ercBgDone = true;
+                        ercBgResult = best;
+                        return best;
+                    });
+                } else {
+                    ercJoint = await economicRecipeCountsAsync(
+                        highs,
+                        { ...fullJointProb, production_only: true },
+                        { ...ercInfraOpts, evalPoolBounds },
+                    );
+                }
+            }
             const ercInternalGap = (Number.isFinite(ercJoint?.upper) && Number.isFinite(ercJoint?.objective) && ercJoint.upper > 1)
                 ? (ercJoint.upper - ercJoint.objective) / ercJoint.upper
                 : 1;
@@ -2987,11 +3116,11 @@ async function solveJointMilpContinuous({
         const realized = dec.objective_coins - procPenalty;
         const ub = dec.upper_bound_coins - procPenalty;
         if (ub > 1 && (ub - realized) / ub >= 0.001) return true;
-        if (Number.isFinite(zLpCoins) && zLpCoins > 1 && (zLpCoins - realized) / zLpCoins >= 0.03) return true;
+        if (Number.isFinite(zLpCoins) && zLpCoins > 1 && (zLpCoins - realized) / zLpCoins >= 0.005) return true;
         return false;
     };
     if (!isRoster && checkGapOpen(decoded)) {
-        const dec3 = await solveJointStages(jointStages, 16, 2048, 0, true, 250000, null, decoded?._warm || null);
+        const dec3 = await solveJointStages(jointStages, 24, 2048, 0, true, 250000, null, decoded?._warm || null);
         if (dec3 && (!decoded
             || dec3.objective_coins > decoded.objective_coins + 1e-3
             || (Math.abs(dec3.objective_coins - decoded.objective_coins) <= 1e-3 && dec3.upper_bound_coins < decoded.upper_bound_coins))) {
@@ -3211,7 +3340,7 @@ async function solveJointMilpContinuous({
         return bestLagUb;
     };
 
-    if (isRoster && rosterLagUb == null && lpProbeSol?.Status === 'Optimal') {
+    if (isRoster && rosterLagUb == null && !ercBgPromise && lpProbeSol?.Status === 'Optimal') {
         try {
             rosterLagUb = computeRosterLagUb(decoded ? decoded.objective_coins - procPenalty : 0);
         } catch (_) { /* ignore */ }
@@ -3499,23 +3628,867 @@ async function solveJointMilpContinuous({
             for (let s = fullM >= 2 ? fullM - 2 : fullM - 1; s >= 0; s--) sweep1Order.push(s);
             if (fullM >= 2) sweep1Order.push(fullM - 1);
             let stoppedEarly = false;
+            let usedPooledSeed = false;
             let earlySolvedSet = null, earlySolvedGap = Infinity;
             let usedBand0 = false, band0Obj = NaN;
-            if (useBackwardRelax) {
+            // Fast high-quality primal + parallel ERC (infrastructure-aware global UB) path
+            // for 3+ stage custom rosters: solves the LP+baseline-pruned joint MIP with
+            // inactive suggested reserves zeroed (preserving member indices) and sequential
+            // 2-stage LNS while ERC(includeInfra) proves a tight global upper bound in parallel.
+            if (useParallelInfraErc && fullM >= 3 && fullExactTrialJson && lpProbeProb?.stage_recipe_vars) {
+                try {
+                    const origMembers = cleanBase.roster?.members;
+                    const inactiveSuggested = new Set();
+                    if (Array.isArray(origMembers) && origMembers.some(m => m?.suggested)) {
+                        const activeMembers = new Set();
+                        const markFromKey = (k) => {
+                            let m;
+                            if ((m = /(?:^|:)owned:(\d+)$/.exec(k))) activeMembers.add(Number(m[1]));
+                            if ((m = /__byowned:(\d+)#/.exec(k))) activeMembers.add(Number(m[1]));
+                            if ((m = /:post:[^:]+:(\d+)$/.exec(k))) activeMembers.add(Number(m[1]));
+                            if ((m = /:route:.*:(\d+)$/.exec(k))) activeMembers.add(Number(m[1]));
+                            if ((m = /(?:^|:)active:(\d+)$/.exec(k))) activeMembers.add(Number(m[1]));
+                        };
+                        for (let v = 0; v < (lpProbeProb.variable_keys?.length || 0); v++) {
+                            if (lpColPrimal(v) > 1e-8) markFromKey(lpProbeProb.variable_keys[v] || '');
+                        }
+                        let allSeedsHaveKeys = true;
+                        for (const p of [...(baselinePlans || []), finalPlan]) {
+                            if (!p) continue;
+                            if (p.comparison_seed?.keys?.length && p.comparison_seed?.values?.length) {
+                                for (let i = 0; i < p.comparison_seed.keys.length; i++) {
+                                    if ((p.comparison_seed.values[i] ?? 0) > 1e-8) markFromKey(p.comparison_seed.keys[i] || '');
+                                }
+                            } else {
+                                allSeedsHaveKeys = false;
+                            }
+                        }
+                        if (allSeedsHaveKeys && activeMembers.size > 0) {
+                            for (let i = 0; i < origMembers.length; i++) {
+                                if (origMembers[i]?.suggested && !activeMembers.has(i)) inactiveSuggested.add(i);
+                            }
+                        }
+                    }
+
+                    const zeroInactiveRoster = (inp) => {
+                        if (!inactiveSuggested.size || !Array.isArray(inp?.roster?.members)) return inp;
+                        return {
+                            ...inp,
+                            roster: {
+                                ...inp.roster,
+                                members: inp.roster.members.map((m, idx) => (inactiveSuggested.has(idx) ? { ...m, count: 0 } : m)),
+                            },
+                        };
+                    };
+
+                    const extractStageRecipes = (prob, vals) => {
+                        if (!prob?.stage_var_ranges?.length || !vals?.length) return null;
+                        return prob.stage_var_ranges.map(([lo, hi]) => {
+                            const s = new Set();
+                            for (let v = lo; v < hi; v++) {
+                                if ((vals[v] ?? 0) <= 1e-8) continue;
+                                const vk = prob.variable_keys?.[v];
+                                if (!vk) continue;
+                                const m = /^s\d+:(?:units|rate):(.+)$/.exec(vk);
+                                if (!m) continue;
+                                const base = m[1].replace(/#\d+$/, '').split('__')[0];
+                                if (base) s.add(base);
+                            }
+                            return s;
+                        });
+                    };
+
+                    const mapValsByKey = (srcProb, srcVals, dstProb) => {
+                        const byKey = new Map();
+                        for (let i = 0; i < (srcProb?.variable_keys?.length || 0); i++) {
+                            const k = srcProb.variable_keys[i];
+                            if (k) byKey.set(k, srcVals[i] ?? 0);
+                        }
+                        return (dstProb?.variable_keys || []).map(k => (k && byKey.has(k) ? byKey.get(k) : 0));
+                    };
+
+                    const buildPrunedJointProb = (extra = 16, extraStageRecipes = null) => {
+                        const stages = buildJointTrialStages(jointStages, extra, 0, true);
+                        if (extraStageRecipes?.length) {
+                            for (let k = 0; k < stages.length; k++) {
+                                const addSet = extraStageRecipes[k];
+                                if (!addSet?.size) continue;
+                                const recs = new Set(stages[k].input.include_recipes || []);
+                                for (const r of addSet) recs.add(r);
+                                const q = [...recs];
+                                while (q.length && itemsByName) {
+                                    const cur = q.shift();
+                                    if (cur.startsWith('quick_')) {
+                                        const b = cur.slice(6);
+                                        if (b && !recs.has(b)) { recs.add(b); q.push(b); }
+                                    }
+                                    const mats = itemsByName.get(cur)?.raw_materials;
+                                    const matList = Array.isArray(mats) ? mats : (mats ? Object.keys(mats) : []);
+                                    for (const m of matList) {
+                                        const b = m.split('#')[0];
+                                        if (b && !recs.has(b)) { recs.add(b); q.push(b); }
+                                    }
+                                }
+                                stages[k] = { ...stages[k], input: { ...stages[k].input, include_recipes: [...recs] } };
+                            }
+                        }
+                        const trialInput = {
+                            stages,
+                            proc_stage: null,
+                            initial_stock: stockToPairs(initialStock),
+                            prune_dead_inventory: true,
+                        };
+                        const exactTrialJson = JSON.stringify(trialInput);
+                        const relaxedTrialJson = JSON.stringify({
+                            ...trialInput,
+                            relax_work_posts: true,
+                            stages: trialInput.stages.map(s => ({
+                                ...s,
+                                input: {
+                                    ...zeroInactiveRoster(s.input),
+                                    relax_pair_coverage: true,
+                                    relax_env_coverage: true,
+                                },
+                            })),
+                        });
+                        const prob = JSON.parse(pkg.exact_multi_stage_problem(relaxedTrialJson));
+                        if (!prob?.lp || prob.variable_keys?.length !== prob.variables) return null;
+                        const origLp = prob.lp;
+                        if (hasProcStage && finalWorkshopRecipes.size > 0) {
+                            const procIdx = stageSpecs.length;
+                            const groupByKey = new Map((prob.integer_groups || []).map(g => [g[0], g[1]]));
+                            const unitLines = [];
+                            let wsIdx = 0;
+                            for (const [baseItem, { count }] of finalWorkshopRecipes.entries()) {
+                                const terms = groupByKey.get(`s${procIdx}:${baseItem}`);
+                                if (terms?.length) {
+                                    const expr = terms.map(([v, c]) => `${c < 0 ? '-' : '+'} ${Math.abs(c)} x${v}`).join(' ');
+                                    unitLines.push(` keep_ws_u_${wsIdx}: ${expr} >= ${count}`);
+                                    wsIdx++;
+                                }
+                            }
+                            if (unitLines.length) {
+                                const splitIdx = prob.lp.indexOf('\nBounds\n');
+                                if (splitIdx >= 0) {
+                                    prob.lp = prob.lp.slice(0, splitIdx) + '\n' + unitLines.join('\n') + prob.lp.slice(splitIdx);
+                                }
+                            }
+                        }
+                        return { prob, origLp, exactTrialJson, stageRecipes: trialInput.stages.map(s => new Set(s.input.include_recipes || [])) };
+                    };
+
+                    const runLns = async (prob, curVals, bestObj, maxRounds, ubCoins, nodesCap = 48, iterCap = 35000) => {
+                        const intSet = new Set(Array.from((prob.lp.split('\nGeneral\n')[1] || '').matchAll(/\bx(\d+)\b/g), m => Number(m[1])));
+                        const lpParts = prob.lp.split('\nBounds\n');
+                        const genSplit = (lpParts[1] || '').split('\nGeneral\n');
+                        const boundLines = genSplit[0].split('\n');
+                        const lpTail = genSplit.length > 1 ? '\nGeneral\n' + genSplit.slice(1).join('\nGeneral\n') : '';
+                        const boundLineIdx = new Map();
+                        for (let i = 0; i < boundLines.length; i++) {
+                            const m = boundLines[i].match(/\bx(\d+)\b/);
+                            if (m) boundLineIdx.set(Number(m[1]), i);
+                        }
+                        const M = prob.stage_var_ranges.length;
+                        const windows = [];
+                        for (let k = M - 2; k >= 0; k--) windows.push([k, k + 1]);
+                        const fixStagesLp = (freeSet, vals) => {
+                            const lines = boundLines.slice();
+                            for (let k = 0; k < M; k++) {
+                                if (freeSet.has(k)) continue;
+                                const [lo, hi] = prob.stage_var_ranges[k];
+                                for (let v = lo; v < hi; v++) {
+                                    if (!intSet.has(v)) continue;
+                                    const vKey = prob.variable_keys?.[v];
+                                    if (vKey && (vKey.includes(':extra#') || vKey.endsWith(':extra'))) continue;
+                                    const idx = boundLineIdx.get(v);
+                                    if (idx != null) {
+                                        const val = Math.round(vals[v] ?? 0);
+                                        lines[idx] = ` ${val} <= x${v} <= ${val}`;
+                                    }
+                                }
+                            }
+                            return { ...prob, lp: lpParts[0] + '\nBounds\n' + lines.join('\n') + lpTail };
+                        };
+                        const tryMergeDisjoint = (improvingCands) => {
+                            if (improvingCands.length < 2) return null;
+                            const lines = boundLines.slice();
+                            const mergedInts = new Map();
+                            for (const { win, cand } of improvingCands) {
+                                for (const k of win) {
+                                    const [lo, hi] = prob.stage_var_ranges[k];
+                                    for (let v = lo; v < hi; v++) {
+                                        if (intSet.has(v)) mergedInts.set(v, Math.round(cand.values[v] ?? 0));
+                                    }
+                                }
+                            }
+                            const freeExtra = [];
+                            for (const v of intSet) {
+                                const vKey = prob.variable_keys?.[v];
+                                if (vKey && (vKey.includes(':extra#') || vKey.endsWith(':extra'))) {
+                                    freeExtra.push(v);
+                                    continue;
+                                }
+                                const idx = boundLineIdx.get(v);
+                                if (idx != null) {
+                                    const val = mergedInts.has(v) ? mergedInts.get(v) : Math.round(curVals[v] ?? 0);
+                                    lines[idx] = ` ${val} <= x${v} <= ${val}`;
+                                }
+                            }
+                            const mergeTail = freeExtra.length
+                                ? '\nGeneral\n ' + freeExtra.map(v => 'x' + v).join(' ') + '\nEnd\n'
+                                : '\nEnd\n';
+                            const mergeProb = { ...prob, lp: lpParts[0] + '\nBounds\n' + lines.join('\n') + mergeTail };
+                            const r = solveWithIncumbent(highs, mergeProb, {
+                                mip_rel_gap: 0.001,
+                                mip_max_nodes: 8,
+                                mip_heuristic_effort: 0.05,
+                                mipIterations: 4000,
+                            }, null, false);
+                            if (r.Columns && Number.isFinite(r.ObjectiveValue)) {
+                                return { objective: r.ObjectiveValue, values: columnValues(prob, r) };
+                            }
+                            return null;
+                        };
+                        const lnsOpts = {
+                            mip_rel_gap: 0.001,
+                            mip_max_nodes: nodesCap,
+                            mip_heuristic_effort: 0.2,
+                            mip_pscost_minreliable: 2,
+                            mip_heuristic_run_feasibility_jump: false,
+                            mipIterations: iterCap,
+                        };
+                        // Partition windows into 2 disjoint-stage parity batches so parallel solves
+                        // both run concurrently AND chain improvements across overlapping bridges.
+                        const evenWins = windows.filter((_, idx) => idx % 2 === 0);
+                        const oddWins = windows.filter((_, idx) => idx % 2 === 1);
+                        const batches = oddWins.length ? [evenWins, oddWins] : [evenWins];
+                        for (let round = 0; round < maxRounds; round++) {
+                            const roundStartObj = bestObj;
+                            let improved = false;
+                            if (solveJointMip && windows.length >= 2) {
+                                for (const batch of batches) {
+                                    if (!batch.length) continue;
+                                    const subProbs = batch.map(win => fixStagesLp(new Set(win), curVals));
+                                    const workerPromises = subProbs.slice(1).map(sp => solveJointMip(sp, lnsOpts, curVals).catch(() => null));
+                                    const r0 = solveWithIncumbent(highs, subProbs[0], lnsOpts, curVals, false);
+                                    const cand0 = (r0.Columns && Number.isFinite(r0.ObjectiveValue))
+                                        ? { objective: r0.ObjectiveValue, values: columnValues(prob, r0) }
+                                        : null;
+                                    const workerRes = await Promise.all(workerPromises);
+                                    const allCands = [cand0, ...workerRes];
+                                    const improving = [];
+                                    let winner = null;
+                                    for (let ci = 0; ci < allCands.length; ci++) {
+                                        const cand = allCands[ci];
+                                        if (cand?.values?.length === prob.variables && Number.isFinite(cand.objective)
+                                            && cand.objective > bestObj + 1e-4) {
+                                            improving.push({ win: batch[ci], cand });
+                                            if (!winner || cand.objective > winner.objective + 1e-4) winner = cand;
+                                        }
+                                    }
+                                    if (improving.length >= 2) {
+                                        const merged = tryMergeDisjoint(improving);
+                                        if (merged && merged.objective > (winner?.objective ?? bestObj) + 1e-4) {
+                                            winner = merged;
+                                        }
+                                    }
+                                    if (winner) {
+                                        bestObj = winner.objective;
+                                        curVals = winner.values;
+                                        improved = true;
+                                        if (Number.isFinite(ubCoins) && ubCoins > 1 && (ubCoins - (bestObj * 86400 - penalty)) / ubCoins <= 0.0095) {
+                                            return { curVals, bestObj };
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (const win of windows) {
+                                    const subProb = fixStagesLp(new Set(win), curVals);
+                                    const r = solveWithIncumbent(highs, subProb, lnsOpts, curVals, false);
+                                    if (r.Columns && Number.isFinite(r.ObjectiveValue) && r.ObjectiveValue > bestObj + 1e-4) {
+                                        bestObj = r.ObjectiveValue;
+                                        curVals = columnValues(prob, r);
+                                        improved = true;
+                                        if (Number.isFinite(ubCoins) && ubCoins > 1 && (ubCoins - (bestObj * 86400 - penalty)) / ubCoins <= 0.0095) {
+                                            return { curVals, bestObj };
+                                        }
+                                    }
+                                }
+                            }
+                            const gain = (bestObj - roundStartObj) / Math.max(1, Math.abs(bestObj));
+                            if (!improved || gain < 0.0005) break;
+                        }
+                        return { curVals, bestObj };
+                    };
+
+                    const ercPrimalCandidates = [];
+                    const absorbErc = (ercRes) => {
+                        if (ercRes?.candidates?.length) {
+                            for (const c of ercRes.candidates) ercPrimalCandidates.push(c);
+                        } else if (ercRes?.size > 0 && Number.isFinite(ercRes.objective)) {
+                            ercPrimalCandidates.push(ercRes);
+                        }
+                        if (ercRes?.size) {
+                            ercCountsMap = new Map(ercRes);
+                            if (!ercSeedsByStage) {
+                                ercSeedsByStage = Array.from({ length: jointStages.length }, () => []);
+                            }
+                            for (const [name, cnt] of ercRes) {
+                                if (!(cnt > 0)) continue;
+                                const m = /^s(\d+):(.+)$/.exec(name);
+                                if (m && ercSeedsByStage[Number(m[1])] && !ercSeedsByStage[Number(m[1])].includes(m[2])) {
+                                    ercSeedsByStage[Number(m[1])].push(m[2]);
+                                }
+                            }
+                        }
+                        if (Number.isFinite(ercRes?.upper)) {
+                            const ercUbCoins = ercRes.upper * 86400 - penalty;
+                            rosterLagUb = Math.min(rosterLagUb ?? Infinity, zLpCoins, ercUbCoins);
+                            curUb = Math.min(curUb, rosterLagUb);
+                        }
+                    };
+
+                    const runStarGlobalLns = async (prob, curVals, bestObj, nodesCap = 28, iterCap = 20000) => {
+                        const ranges = prob.stage_var_ranges || [];
+                        const M = ranges.length;
+                        if (M < 3 || !solveJointMip) return { curVals, bestObj };
+                        const intSet = new Set(Array.from((prob.lp.split('\nGeneral\n')[1] || '').matchAll(/\bx(\d+)\b/g), m => Number(m[1])));
+                        const lpParts = prob.lp.split('\nBounds\n');
+                        const genIdx = lpParts[1].indexOf('\nGeneral\n');
+                        const boundLines = (genIdx >= 0 ? lpParts[1].slice(0, genIdx) : lpParts[1].replace(/\nEnd[\s\S]*$/, '')).split('\n');
+                        const boundLineIdx = new Map();
+                        for (let li = 0; li < boundLines.length; li++) {
+                            const m = /\bx(\d+)\b/.exec(boundLines[li]);
+                            if (m) boundLineIdx.set(Number(m[1]), li);
+                        }
+                        const fixStagesLp = (freeStages, vals) => {
+                            const lines = boundLines.slice();
+                            const fixedInts = new Set();
+                            for (let sk = 0; sk < M; sk++) {
+                                if (freeStages.has(sk)) continue;
+                                const [lo, hi] = ranges[sk];
+                                for (let v = lo; v < hi; v++) {
+                                    if (!intSet.has(v)) continue;
+                                    const idx = boundLineIdx.get(v);
+                                    if (idx != null) {
+                                        const val = Math.round(vals[v] ?? 0);
+                                        lines[idx] = ` ${val} <= x${v} <= ${val}`;
+                                        fixedInts.add(v);
+                                    }
+                                }
+                            }
+                            const remInts = [...intSet].filter(v => !fixedInts.has(v));
+                            const tail = remInts.length ? '\nGeneral\n ' + remInts.map(v => 'x' + v).join(' ') + '\nEnd\n' : '\nEnd\n';
+                            return { ...prob, lp: lpParts[0] + '\nBounds\n' + lines.join('\n') + tail };
+                        };
+                        const fixInfraOnlyLp = (vals) => {
+                            const lines = boundLines.slice();
+                            const fixedInts = new Set();
+                            for (const v of intSet) {
+                                const vKey = prob.variable_keys?.[v];
+                                if (!vKey || vKey.includes(':units:') || vKey.includes(':active:') || vKey.includes(':extra#') || vKey.endsWith(':extra')) {
+                                    continue;
+                                }
+                                const idx = boundLineIdx.get(v);
+                                if (idx != null) {
+                                    const val = Math.round(vals[v] ?? 0);
+                                    lines[idx] = ` ${val} <= x${v} <= ${val}`;
+                                    fixedInts.add(v);
+                                }
+                            }
+                            const remInts = [...intSet].filter(v => !fixedInts.has(v));
+                            const tail = remInts.length ? '\nGeneral\n ' + remInts.map(v => 'x' + v).join(' ') + '\nEnd\n' : '\nEnd\n';
+                            return { ...prob, lp: lpParts[0] + '\nBounds\n' + lines.join('\n') + tail };
+                        };
+                        const crossOpts = {
+                            mip_rel_gap: 0.001,
+                            mip_max_nodes: nodesCap,
+                            mip_heuristic_effort: 0.15,
+                            mip_pscost_minreliable: 2,
+                            mip_heuristic_run_feasibility_jump: false,
+                            mipIterations: iterCap,
+                        };
+                        const starWins = [];
+                        for (let k = M - 3; k >= 0; k--) starWins.push([k, M - 1]);
+                        const starPromises = starWins.map(win => solveJointMip(fixStagesLp(new Set(win), curVals), crossOpts, curVals).catch(() => null));
+                        const rInf = solveWithIncumbent(highs, fixInfraOnlyLp(curVals), crossOpts, curVals, false);
+                        const candInf = (rInf.Columns && Number.isFinite(rInf.ObjectiveValue))
+                            ? { objective: rInf.ObjectiveValue, values: columnValues(prob, rInf) }
+                            : null;
+                        const starRes = await Promise.all(starPromises);
+                        let winner = null;
+                        for (const cand of [candInf, ...starRes]) {
+                            if (cand?.values?.length === prob.variables && Number.isFinite(cand.objective)
+                                && cand.objective > bestObj + 1e-4
+                                && (!winner || cand.objective > winner.objective + 1e-4)) {
+                                winner = cand;
+                            }
+                        }
+                        if (winner) return { curVals: winner.values, bestObj: winner.objective };
+                        return { curVals, bestObj };
+                    };
+
+                    const initOpts = {
+                        mip_rel_gap: 0.004,
+                        mip_max_nodes: 32,
+                        mip_heuristic_effort: 0.15,
+                        mip_pscost_minreliable: 2,
+                        mip_heuristic_run_feasibility_jump: false,
+                        mipIterations: 28000,
+                    };
+                    const solveCold = (b) => {
+                        let r = solveWithIncumbent(highs, b.prob, initOpts, null, false);
+                        if ((!r.Columns || !Number.isFinite(r.ObjectiveValue)) && b.prob.lp !== b.origLp) {
+                            b.prob.lp = b.origLp;
+                            r = solveWithIncumbent(highs, b.prob, initOpts, null, false);
+                        }
+                        return (r.Columns && Number.isFinite(r.ObjectiveValue))
+                            ? { vals: columnValues(b.prob, r), obj: r.ObjectiveValue }
+                            : null;
+                    };
+
+                    let built1 = buildPrunedJointProb(16);
+                    let built0 = solveJointMip ? buildPrunedJointProb(0) : null;
+                    const built0Promise = (built0 && solveJointMip)
+                        ? solveJointMip(built0.prob, initOpts, null).catch(() => null)
+                        : null;
+                    const cold1 = built1 ? solveCold(built1) : null;
+                    const cold0Raw = built0Promise ? await built0Promise : null;
+                    const cold0 = (cold0Raw?.values?.length === built0?.prob?.variables && Number.isFinite(cold0Raw.objective))
+                        ? { vals: cold0Raw.values, obj: cold0Raw.objective }
+                        : null;
+
+                    if (ercFastPromise) {
+                        absorbErc(await ercFastPromise);
+                        ercFastPromise = null;
+                    }
+                    if (ercPrimalPromise && (ercPrimalDone || jointStages.length >= 5)) {
+                        absorbErc(await ercPrimalPromise);
+                        ercPrimalPromise = null;
+                    }
+                    if (ercBgPromise && ercBgDone) {
+                        absorbErc(ercBgResult);
+                        ercBgPromise = null;
+                    }
+
+                    let bestBuilt = null, bestVals = null, bestObj = -Infinity;
+                    if (cold1 && cold1.obj > bestObj) { bestBuilt = built1; bestVals = cold1.vals; bestObj = cold1.obj; }
+                    if (cold0 && cold0.obj > bestObj) { bestBuilt = built0; bestVals = cold0.vals; bestObj = cold0.obj; }
+
+                    const hasNewErcRecipes = Boolean(ercSeedsByStage?.some((seeds, k) =>
+                        seeds.some(name => !bestBuilt?.stageRecipes?.[k]?.has(name.split('#')[0]))
+                    ));
+                    if (hasNewErcRecipes || !bestBuilt || bestBuilt === built0) {
+                        const activeRecs = bestBuilt && bestVals ? extractStageRecipes(bestBuilt.prob, bestVals) : null;
+                        const builtUnion = buildPrunedJointProb(10, activeRecs);
+                        if (builtUnion) {
+                            const unionSeedVals = (bestBuilt && bestVals)
+                                ? mapValsByKey(bestBuilt.prob, bestVals, builtUnion.prob)
+                                : null;
+                            if (unionSeedVals) {
+                                bestBuilt = builtUnion;
+                                bestVals = unionSeedVals;
+                            }
+                            const b2WarmOpts = { ...initOpts, mip_max_nodes: 36, mipIterations: 32000 };
+                            if (bestBuilt === builtUnion && bestVals && solveJointMip) {
+                                const b2WarmPromise = solveJointMip(builtUnion.prob, b2WarmOpts, bestVals).catch(() => null);
+                                const [starRes, b2WarmRaw] = await Promise.all([
+                                    runStarGlobalLns(builtUnion.prob, bestVals, bestObj, 28, 20000),
+                                    b2WarmPromise,
+                                ]);
+                                if (starRes.bestObj > bestObj + 1e-4) {
+                                    bestVals = starRes.curVals;
+                                    bestObj = starRes.bestObj;
+                                }
+                                if (b2WarmRaw?.values?.length === builtUnion.prob.variables && Number.isFinite(b2WarmRaw.objective)
+                                    && b2WarmRaw.objective > bestObj + 1e-4) {
+                                    bestVals = b2WarmRaw.values;
+                                    bestObj = b2WarmRaw.objective;
+                                }
+                            } else {
+                                const cold2 = solveCold(builtUnion);
+                                if (cold2 && cold2.obj > bestObj + 1e-4) {
+                                    bestBuilt = builtUnion;
+                                    bestVals = cold2.vals;
+                                    bestObj = cold2.obj;
+                                }
+                            }
+                        }
+                    } else if (bestBuilt && bestVals && solveJointMip) {
+                        ({ curVals: bestVals, bestObj } = await runStarGlobalLns(bestBuilt.prob, bestVals, bestObj, 28, 20000));
+                    }
+
+                    if (bestBuilt && bestVals) {
+                        if (ercBgPromise && ercBgDone) {
+                            absorbErc(ercBgResult);
+                            ercBgPromise = null;
+                        }
+                        const effUb0 = Number.isFinite(rosterLagUb)
+                            ? Math.min(curUb, rosterLagUb)
+                            : (Number.isFinite(curUb) ? curUb : zLpCoins);
+                        ({ curVals: bestVals, bestObj } = await runLns(bestBuilt.prob, bestVals, bestObj, 2, effUb0, 28, 20000));
+
+                        if (ercBgPromise && ercBgDone) {
+                            absorbErc(ercBgResult);
+                            ercBgPromise = null;
+                        }
+                        let effUbNow = Number.isFinite(rosterLagUb)
+                            ? Math.min(curUb, rosterLagUb)
+                            : (Number.isFinite(curUb) ? curUb : zLpCoins);
+                        const causalLuDaysOf = (decPlan) => {
+                            if (!decPlan?.stages?.length) return Infinity;
+                            let tot = 0;
+                            for (let k = 0; k < stageSpecs.length; k++) {
+                                const spec = stageSpecs[k];
+                                const stPlan = decPlan.stages[k];
+                                if (!stPlan) return Infinity;
+                                const { switches } = computeStageSwitchesAndInitial(
+                                    stPlan, spec.days, spec.useWorkshopSwitching, itemsByName, spec.stageInput?.facilities,
+                                );
+                                const maxC = switches.reduce((m, sw) => Math.max(m, sw.causalDoneDays || 0), spec.days);
+                                tot += Math.max(spec.days, maxC);
+                            }
+                            return tot;
+                        };
+                        const realizeErcCounts = (ercMap, ubForRepair, minObjSec) => {
+                            if (!ercMap?.size) return null;
+                            const stageRecs = Array.from({ length: jointStages.length }, () => new Set());
+                            const requiredByStage = Array.from({ length: jointStages.length }, () => new Set());
+                            for (const [key, cnt] of ercMap) {
+                                if (!(cnt > 0)) continue;
+                                const m = /^s(\d+):(.+)$/.exec(key);
+                                if (m && stageRecs[Number(m[1])]) stageRecs[Number(m[1])].add(m[2].split('#')[0]);
+                            }
+                            for (let k = 0; k < jointStages.length; k++) {
+                                const st = jointStages[k];
+                                const recs = stageRecs[k];
+                                const req = requiredByStage[k];
+                                for (const [it] of st.rv_cost || []) { const b = it.split('#')[0]; recs.add(b); req.add(b); }
+                                for (const [it] of st.floors || []) { const b = it.split('#')[0]; recs.add(b); req.add(b); }
+                                for (const it of Object.keys(st.input?.season_crop_minimums || {})) { const b = it.split('#')[0]; recs.add(b); req.add(b); }
+                                for (const swFac of st.input?.recipe_switching_facilities || []) {
+                                    if (itemsByName) {
+                                        for (const it of itemsByName.values()) {
+                                            if (it.facility === swFac) recs.add(it.name);
+                                        }
+                                    }
+                                }
+                                if (hasProcStage && k === stageSpecs.length) {
+                                    for (const wName of finalWorkshopRecipes.keys()) { recs.add(wName); req.add(wName); }
+                                }
+                                const q = [...recs];
+                                while (q.length && itemsByName) {
+                                    const cur = q.shift();
+                                    if (cur.startsWith('quick_')) {
+                                        const b = cur.slice(6);
+                                        if (b && !recs.has(b)) { recs.add(b); q.push(b); }
+                                    }
+                                    const mats = itemsByName.get(cur)?.raw_materials;
+                                    const matList = Array.isArray(mats) ? mats : (mats ? Object.keys(mats) : []);
+                                    for (const mat of matList) {
+                                        const b = mat.split('#')[0];
+                                        if (b && !recs.has(b)) { recs.add(b); q.push(b); }
+                                    }
+                                }
+                            }
+                            const trialStages = jointStages.map((s, k) => ({
+                                ...s,
+                                input: {
+                                    ...s.input,
+                                    always_running_recipes: [],
+                                    restrict_to_checked_recipes: false,
+                                    include_recipes: [...stageRecs[k]],
+                                },
+                            }));
+                            const trialInput = {
+                                stages: trialStages,
+                                proc_stage: null,
+                                initial_stock: stockToPairs(initialStock),
+                                prune_dead_inventory: true,
+                            };
+                            const exactTrialJson = JSON.stringify(trialInput);
+                            const relaxedTrialJson = JSON.stringify({
+                                ...trialInput,
+                                relax_work_posts: true,
+                                stages: trialInput.stages.map(s => ({
+                                    ...s,
+                                    input: {
+                                        ...s.input,
+                                        relax_pair_coverage: true,
+                                        relax_env_coverage: false,
+                                    },
+                                })),
+                            });
+                            const eProb = JSON.parse(pkg.exact_multi_stage_problem(relaxedTrialJson));
+                            if (!eProb?.lp || eProb.variable_keys?.length !== eProb.variables) return null;
+                            let baseLp = eProb.lp;
+                            if (hasProcStage && finalWorkshopRecipes.size > 0) {
+                                const procIdx = stageSpecs.length;
+                                const procPrefix = `s${procIdx}:`;
+                                const wsRows = [];
+                                for (const [recipeName, { count, minRate }] of finalWorkshopRecipes) {
+                                    const rVars = [];
+                                    for (let v = 0; v < eProb.variable_keys.length; v++) {
+                                        const vk = eProb.variable_keys[v];
+                                        if (!vk?.startsWith(procPrefix + 'rate:')) continue;
+                                        const bn = vk.slice(procPrefix.length + 5).replace(/#\d+$/, '').split('__')[0];
+                                        if (bn === recipeName) rVars.push(v);
+                                    }
+                                    if (rVars.length) {
+                                        wsRows.push(` proc_ws_${wsRows.length}: ${rVars.map(v => `x${v}`).join(' + ')} >= ${minRate}`);
+                                    }
+                                }
+                                if (wsRows.length) baseLp = baseLp.replace('\nBounds\n', '\n' + wsRows.join('\n') + '\nBounds\n');
+                            }
+                            for (const elasticBudget of [0, 2]) {
+                                const capRows = [];
+                                const slackBounds = [];
+                                const slackVars = [];
+                                let nextVar = eProb.variables;
+                                for (let gi = 0; gi < (eProb.integer_groups?.length || 0); gi++) {
+                                    const [gName, terms] = eProb.integer_groups[gi];
+                                    if (!terms?.length) continue;
+                                    const hasCount = ercMap.has(gName);
+                                    const m = /^s(\d+):(.+)$/.exec(gName);
+                                    const isReq = m && requiredByStage[Number(m[1])]?.has(m[2].split('#')[0]);
+                                    if (!hasCount && isReq) continue;
+                                    const cap = hasCount ? (ercMap.get(gName) || 0) : 0;
+                                    const lhs = terms.map(([v, c]) => `${c === 1 ? '' : c + ' '}x${v}`).join(' + ');
+                                    if (elasticBudget > 0) {
+                                        const sv = nextVar++;
+                                        slackVars.push(`x${sv}`);
+                                        slackBounds.push(` 0 <= x${sv} <= 1`);
+                                        capRows.push(` erc_cap_${gi}: ${lhs} - x${sv} <= ${cap}`);
+                                    } else {
+                                        capRows.push(` erc_cap_${gi}: ${lhs} <= ${cap}`);
+                                    }
+                                }
+                                if (elasticBudget > 0 && slackVars.length) {
+                                    capRows.push(` erc_slack_tot: ${slackVars.join(' + ')} <= ${elasticBudget}`);
+                                }
+                                let cappedLp = capRows.length
+                                    ? baseLp.replace('\nBounds\n', '\n' + capRows.join('\n') + '\nBounds\n')
+                                    : baseLp;
+                                if (slackBounds.length) {
+                                    cappedLp = cappedLp.replace('\nGeneral\n', '\n' + slackBounds.join('\n') + '\nGeneral\n');
+                                }
+                                const r = solveWithIncumbent(highs, { ...eProb, variables: nextVar, lp: cappedLp }, {
+                                    mip_rel_gap: 0.0005,
+                                    mip_max_nodes: 24,
+                                    mip_heuristic_effort: 0.2,
+                                    mip_pscost_minreliable: 2,
+                                    mip_heuristic_run_feasibility_jump: false,
+                                    mipIterations: elasticBudget === 0 ? 25000 : 20000,
+                                }, null, false);
+                                if (r.Columns && Number.isFinite(r.ObjectiveValue) && r.ObjectiveValue > minObjSec + 1e-4) {
+                                    const vals = columnValues(eProb, r);
+                                    const decCand = repairExactUnits(exactTrialJson, eProb, vals, ubForRepair, jointStages.length, true, r.ObjectiveValue);
+                                    if (decCand && decCand.objective_coins > minObjSec * 86400 + 1) {
+                                        return { dec: decCand, obj: r.ObjectiveValue };
+                                    }
+                                    return null;
+                                }
+                                if (r.Status !== 'Infeasible') break;
+                            }
+                            return null;
+                        };
+
+                        let dec = null;
+                        let decLu = Infinity;
+                        const triedErcCands = new Set();
+                        const tryRealizeErcCands = () => {
+                            if (!ercPrimalCandidates.length) return;
+                            const sortedCands = [...ercPrimalCandidates]
+                                .filter(c => !triedErcCands.has(c))
+                                .sort((a, b) => (b.objective || 0) - (a.objective || 0));
+                            let tried = 0;
+                            for (const candMap of sortedCands) {
+                                if (tried >= 2) break;
+                                const curObjSec = dec ? Math.max(bestObj, dec.objective_coins / 86400) : bestObj;
+                                if (!(candMap.objective > curObjSec + 1e-4)) break;
+                                triedErcCands.add(candMap);
+                                tried++;
+                                const ubForReal = Number.isFinite(effUbNow) ? (effUbNow + penalty) / 86400 : Infinity;
+                                const realized = realizeErcCounts(candMap, ubForReal, curObjSec);
+                                if (realized?.dec) {
+                                    const rLu = causalLuDaysOf(realized.dec);
+                                    const maxAllowedLu = Number.isFinite(decLu)
+                                        ? Math.max(rushDaysTotalForPath + 1.0, decLu + 0.5)
+                                        : (rushDaysTotalForPath + 2.0);
+                                    if (rLu <= maxAllowedLu && (!dec || realized.dec.objective_coins > dec.objective_coins + 1)) {
+                                        dec = realized.dec;
+                                        decLu = rLu;
+                                        bestObj = Math.max(bestObj, realized.obj);
+                                    }
+                                }
+                            }
+                        };
+
+                        // Realize fast ERC primal counts right after LNS1 (typically ~0.6s) so strong
+                        // ERC primals can drop gap below 2.8% and skip LNS2 + coldEscape completely.
+                        if (ercPrimalPromise && ercPrimalDone) {
+                            absorbErc(ercPrimalResult);
+                            ercPrimalPromise = null;
+                            effUbNow = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
+                        }
+                        tryRealizeErcCands();
+                        const bestCoinsAfterLns1 = Math.max(bestObj * 86400, dec ? dec.objective_coins : 0);
+                        const gapAfterLns = Number.isFinite(effUbNow) && effUbNow > 1
+                            ? (effUbNow - (bestCoinsAfterLns1 - penalty)) / effUbNow
+                            : 1;
+                        if (gapAfterLns > 0.028) {
+                            ({ curVals: bestVals, bestObj } = await runStarGlobalLns(bestBuilt.prob, bestVals, bestObj, 28, 20000));
+                            ({ curVals: bestVals, bestObj } = await runLns(bestBuilt.prob, bestVals, bestObj, 1, effUbNow, 48, 35000));
+                        }
+                        if (ercPrimalPromise && (ercPrimalDone || gapAfterLns > 0.028)) {
+                            absorbErc(await ercPrimalPromise);
+                            ercPrimalPromise = null;
+                            effUbNow = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
+                        }
+                        if (ercBgPromise && ercBgDone) {
+                            absorbErc(ercBgResult);
+                            ercBgPromise = null;
+                            effUbNow = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
+                        }
+                        if (!dec || bestObj * 86400 > dec.objective_coins + 1) {
+                            const ubBoundInit = Number.isFinite(effUbNow) ? (effUbNow + penalty) / 86400 : Infinity;
+                            const decLns = repairExactUnits(bestBuilt.exactTrialJson, bestBuilt.prob, bestVals, ubBoundInit, jointStages.length, true, bestObj);
+                            if (decLns && (!dec || decLns.objective_coins > dec.objective_coins + 1)) {
+                                dec = decLns;
+                                decLu = causalLuDaysOf(decLns);
+                            }
+                        }
+                        tryRealizeErcCands();
+
+                        const gapBeforeEscape = Number.isFinite(effUbNow) && effUbNow > 1
+                            ? (effUbNow - ((dec ? dec.objective_coins : bestObj * 86400) - penalty)) / effUbNow
+                            : 1;
+                        if (gapBeforeEscape > 0.045 && solveJointMip) {
+                            // Local LNS stalled with >4.5% gap: run fresh cold solves (different seeds)
+                            // on bestBuilt (rebuilt if ERC added new seeds) to escape a suboptimal basin, guarding LU days.
+                            let escBuilt = bestBuilt;
+                            const hasExtraSeedsForEsc = Boolean(ercSeedsByStage?.some((seeds, k) =>
+                                seeds.some(name => !bestBuilt?.stageRecipes?.[k]?.has(name.split('#')[0]))
+                            ));
+                            if (hasExtraSeedsForEsc) {
+                                const rebuiltEsc = buildPrunedJointProb(10, extractStageRecipes(bestBuilt.prob, bestVals));
+                                if (rebuiltEsc) escBuilt = rebuiltEsc;
+                            }
+                            const escOpts1 = { ...initOpts, mip_max_nodes: 96, mip_heuristic_effort: 0.3, mipIterations: 75000 };
+                            const escOpts2 = { ...escOpts1, random_seed: 1 };
+                            const [esc1, esc2] = await Promise.all([
+                                solveJointMip(escBuilt.prob, escOpts1, null).catch(() => null),
+                                solveJointMip(escBuilt.prob, escOpts2, null).catch(() => null),
+                            ]);
+                            let bestEsc = null;
+                            for (const cand of [esc1, esc2]) {
+                                if (cand?.values?.length === escBuilt.prob.variables && Number.isFinite(cand.objective)
+                                    && (!bestEsc || cand.objective > bestEsc.objective)) {
+                                    bestEsc = cand;
+                                }
+                            }
+                            if (bestEsc) {
+                                const escPolished = await runLns(escBuilt.prob, bestEsc.values, bestEsc.objective, 2, effUbNow, 48, 35000);
+                                if (escPolished.bestObj > bestObj + 1e-4) {
+                                    const ubBoundEsc = Number.isFinite(effUbNow) ? (effUbNow + penalty) / 86400 : Infinity;
+                                    const decEsc = repairExactUnits(escBuilt.exactTrialJson, escBuilt.prob, escPolished.curVals, ubBoundEsc, jointStages.length, true, escPolished.bestObj);
+                                    const escLu = decEsc ? causalLuDaysOf(decEsc) : Infinity;
+                                    const maxAllowedLu = Number.isFinite(decLu)
+                                        ? Math.max(rushDaysTotalForPath + 0.5, decLu + 0.25)
+                                        : Infinity;
+                                    if (decEsc && (!dec || (escLu <= maxAllowedLu && decEsc.objective_coins > dec.objective_coins + 1))) {
+                                        bestBuilt = escBuilt;
+                                        bestVals = escPolished.curVals;
+                                        bestObj = escPolished.bestObj;
+                                        dec = decEsc;
+                                        decLu = escLu;
+                                    }
+                                }
+                            }
+                        }
+                        const curGapAfterEscape = (dec && Number.isFinite(effUbNow) && effUbNow > 1)
+                            ? (effUbNow - (dec.objective_coins - penalty)) / effUbNow
+                            : 1;
+                        if (ercPrimalPromise && (ercPrimalDone || curGapAfterEscape > 0.012)) {
+                            absorbErc(await ercPrimalPromise);
+                            ercPrimalPromise = null;
+                            effUbNow = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
+                            tryRealizeErcCands();
+                        }
+                        if (ercBgPromise && (ercBgDone || curGapAfterEscape > 0.012)) {
+                            absorbErc(await ercBgPromise);
+                            ercBgPromise = null;
+                            effUbNow = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
+                            tryRealizeErcCands();
+                        }
+
+                        const baseFloorCoins = (baselinePlans || []).reduce((s, p, i) => s + (p?.rate_per_second || 0) * 86400 * stageSpecs[i].days, 0);
+                        if (dec && (dec.objective_coins - penalty) >= baseFloorCoins - 1) {
+                            decoded = dec;
+                            const decRealized = dec.objective_coins - penalty;
+                            const decGap = Number.isFinite(effUbNow) && effUbNow > 1 ? (effUbNow - decRealized) / effUbNow : 1;
+                            if (decGap <= 0.06) {
+                                stoppedEarly = true;
+                                hasFullIncumbent = false;
+                            } else {
+                                if (ercBgPromise) {
+                                    absorbErc(await ercBgPromise);
+                                    ercBgPromise = null;
+                                }
+                                const effUbAfter = Number.isFinite(rosterLagUb) ? Math.min(curUb, rosterLagUb) : effUbNow;
+                                const decGapAfter = Number.isFinite(effUbAfter) && effUbAfter > 1 ? (effUbAfter - decRealized) / effUbAfter : 1;
+                                if (decGapAfter <= 0.06) {
+                                    stoppedEarly = true;
+                                    hasFullIncumbent = false;
+                                } else {
+                                    const bMap = new Map();
+                                    for (let i = 0; i < bestBuilt.prob.variable_keys.length; i++) {
+                                        const k = bestBuilt.prob.variable_keys[i];
+                                        if (k) bMap.set(k, bestVals[i] ?? 0);
+                                    }
+                                    fullVals = (fullJointProb.variable_keys || []).map(k => (k && bMap.has(k) ? bMap.get(k) : 0));
+                                    fullBestObj = bestObj;
+                                    hasFullIncumbent = true;
+                                }
+                            }
+                        }
+                    }
+                    if (ercBgPromise && !stoppedEarly) {
+                        const ercBg = await ercBgPromise;
+                        ercBgPromise = null;
+                        if (ercBg?.size) {
+                            ercCountsMap = new Map(ercBg);
+                            ercSeedsByStage = Array.from({ length: jointStages.length }, () => []);
+                            for (const [name, cnt] of ercBg) {
+                                if (!(cnt > 0)) continue;
+                                const m = /^s(\d+):(.+)$/.exec(name);
+                                if (m && ercSeedsByStage[Number(m[1])]) ercSeedsByStage[Number(m[1])].push(m[2]);
+                            }
+                        }
+                        if (Number.isFinite(ercBg?.upper)) {
+                            const ercUbCoins = ercBg.upper * 86400 - penalty;
+                            rosterLagUb = Math.min(rosterLagUb ?? Infinity, zLpCoins, ercUbCoins);
+                            curUb = Math.min(curUb, rosterLagUb);
+                        }
+                    }
+                } catch (_) { /* fall through to backwardRelax */ }
+            }
+            if (useBackwardRelax && !stoppedEarly && !usedPooledSeed) {
                 let startK = fullM - 1;
                 if (ercCountsMap?.size && fullM >= 2) {
                     const relaxEarlier = new Set();
                     for (let j = 0; j < fullM - 2; j++) relaxEarlier.add(j);
                     const built = buildPrunedFullSubProb(new Set([fullM - 2, fullM - 1]), relaxEarlier);
                     if (built?.subProb?.integer_groups?.length) {
-                        const addBand = (subProb, band) => {
+                        const addBand = (subProb, band, onlyStage = null) => {
                             const parts = subProb.lp.split('\nBounds\n');
                             const lines = [];
                             let bi = 0;
                             for (const [gKey, terms] of subProb.integer_groups) {
                                 const m = /^s(\d+):(.+)$/.exec(gKey);
                                 if (!m || !terms?.length) continue;
-                                if (Number(m[1]) < fullM - 2) continue;
+                                const sk = Number(m[1]);
+                                if (onlyStage != null ? sk !== onlyStage : sk < fullM - 2) continue;
                                 const cnt = ercCountsMap.get(gKey) ?? 0;
                                 const expr = terms.map(([v, c]) => `${c < 0 ? '-' : '+'} ${Math.abs(c)} x${v}`).join(' ');
                                 const loC = Math.max(0, Math.round(cnt) - band);
@@ -3788,23 +4761,19 @@ async function solveJointMilpContinuous({
                             if (res.improved) { anyEarlierImproved = true; if (!earlySolvedSet?.has(k)) anyLateImproved = true; }
                             if (res.done) { stoppedEarly = true; break; }
                         }
-                        let lastStageGain = 0;
                         if (!stoppedEarly && anyEarlierImproved && fullM >= 2) {
-                            const beforeLast = fullBestObj;
                             if (runFullStage(fullM - 1, true, true).done) stoppedEarly = true;
-                            lastStageGain = (fullBestObj - beforeLast) / Math.max(1, fullBestObj);
                         }
                         const postBwdGap = curUb > 1 ? (curUb - (fullBestObj * 86400 - penalty)) / curUb : 0;
-                        if (!stoppedEarly && anyEarlierImproved && lastStageGain > 0.0005 && postBwdGap > 0.003
+                        if (!stoppedEarly && anyEarlierImproved && postBwdGap > 0.003
                             && (fullBestObj - sweepStartObj) / Math.max(1, fullBestObj) > 0.002) {
                             let imp2 = false;
-                            const beforeImp2 = fullBestObj;
                             for (let k = fullM - 2; k >= 0; k--) {
                                 const res = runFullStage(k, true, true);
                                 if (res.improved) imp2 = true;
                                 if (res.done) { stoppedEarly = true; break; }
                             }
-                            if (!stoppedEarly && imp2 && (fullBestObj - beforeImp2) / Math.max(1, fullBestObj) > 0.0002 && fullM >= 2) {
+                            if (!stoppedEarly && imp2 && fullM >= 2) {
                                 runFullStage(fullM - 1, true, true);
                             }
                         }
@@ -3860,15 +4829,16 @@ async function solveJointMilpContinuous({
                     }
                     return false;
                 };
-                const lnsWindows = useBackwardRelax ? [[fullM - 2, fullM - 1], [0, 1]] : [[fullM - 2, fullM - 1], [0, 1], ...(fullM >= 4 ? [[fullM - 3, fullM - 2]] : [])];
+                const lnsWindows = useBackwardRelax
+                    ? [[fullM - 2, fullM - 1], [0, 1]]
+                    : [[fullM - 2, fullM - 1], [0, 1], ...(fullM >= 4 ? [[fullM - 3, fullM - 2]] : [])];
                 const lnsIters = useBackwardRelax ? 40000 : 80000;
                 let lnsImproved = false;
-                const beforeLnsObj = fullBestObj;
                 for (const win of lnsWindows) {
                     if (curGapNow() < 0.0018) break;
                     if (runLnsWin(win, lnsIters)) lnsImproved = true;
                 }
-                if (lnsImproved && (fullBestObj - beforeLnsObj) / Math.max(1, fullBestObj) > 0.0005 && curGapNow() >= 0.0018) {
+                if (lnsImproved && curGapNow() >= 0.0018) {
                     const postOrder = [];
                     for (let s = fullM - 2; s >= 0; s--) postOrder.push(s);
                     postOrder.push(fullM - 1);
@@ -3941,6 +4911,9 @@ async function solveJointMilpContinuous({
             upperBoundCoins,
             gap,
             proven,
+            ercBgPromise,
+            ercBgPenalty: penalty,
+            zLpCoins,
         };
     }
 
@@ -4026,7 +4999,7 @@ export function applyFutureRvProcessing(pkg, highs, baseInput, fp, toRv, fpFloor
             .map(p => [p.target, beforeCoins.has(p.target) ? p.per_second : p.per_second * 0.999]);
     })();
     const paces = isRosterPlan ? [1 / 60, 1 / 120] : [1 / 30, 1 / 60, 1 / 120];
-    const minRate = (fp.rate_per_second || 0) * (isRosterPlan ? 0.95 : 0.99);
+    const minRate = (fp.rate_per_second || 0) * 0.99;
     const itemsByName = typeof pkg.get_all_items === 'function'
         ? new Map(JSON.parse(pkg.get_all_items()).map(it => [it.name, it]))
         : null;
@@ -4055,11 +5028,11 @@ export function applyFutureRvProcessing(pkg, highs, baseInput, fp, toRv, fpFloor
                         mip_heuristic_effort: 0.15,
                         mip_pscost_minreliable: 2,
                         mip_heuristic_run_feasibility_jump: false,
+                        minDual: minRate - 1e-5,
                         ...(isRosterPlan ? { mip_allow_cut_separation_at_nodes: false, mipIterations: tightGap ? 60000 : 45000 } : {}),
                     });
                     if (!futSol) return { plan: null, usedRelax: false };
-                    const usedRelax = Boolean(prob.variable_keys?.some((k, i) => k.startsWith('pair_relax:') && futSol.values[i] > 0.5));
-                    if (usedRelax) return { plan: null, usedRelax: true };
+                    if ((futSol.objective || 0) < minRate - 1e-6) return { plan: null, usedRelax: false };
                     const futPlan = JSON.parse(pkg.exact_plan(inpJson, futStageJson, JSON.stringify({
                         values: futSol.values,
                         proven: futSol.proven,
@@ -4073,9 +5046,12 @@ export function applyFutureRvProcessing(pkg, highs, baseInput, fp, toRv, fpFloor
                 const first = runOnce(candInpJson, candProb);
                 if (first.plan) return first.plan;
                 if (first.usedRelax) {
-                    const exactInpJson = JSON.stringify({ ...JSON.parse(candInpJson), relax_pair_coverage: false, relax_env_coverage: false });
+                    const exactInpJson = JSON.stringify({ ...JSON.parse(candInpJson), relax_pair_coverage: false, ...(!isRosterPlan ? { relax_env_coverage: true } : {}) });
                     const exactProb = JSON.parse(pkg.exact_problem(exactInpJson, futStageJson));
-                    if (exactProb?.lp) return runOnce(exactInpJson, exactProb).plan;
+                    if (exactProb?.lp) {
+                        const second = runOnce(exactInpJson, exactProb);
+                        if (second.plan) return second.plan;
+                    }
                 }
                 return null;
             };
@@ -4089,29 +5065,19 @@ export function applyFutureRvProcessing(pkg, highs, baseInput, fp, toRv, fpFloor
                 if (lpSol?.Status !== 'Optimal') continue;
                 if (Number.isFinite(lpSol.ObjectiveValue) && lpSol.ObjectiveValue < minRate - 1e-6) continue;
                 const keepSet = new Set();
-                const keepVariants = new Set();
                 for (const rt of fp.roster_routes || []) {
-                    if (rt?.item) {
-                        keepSet.add(rt.item);
-                        if (isRosterPlan && rt.member != null) keepVariants.add(`${rt.item}__by${rt.member}`);
-                    }
+                    if (rt?.item) keepSet.add(rt.item);
                 }
                 for (const s of fp.coin_items || []) {
-                    if (s.status === 'producing' && s.item_name) {
-                        keepSet.add(s.item_name);
-                        if (isRosterPlan && s.electric_level != null) keepVariants.add(`${s.item_name}__electric${s.electric_level}`);
-                    }
+                    if (s.status === 'producing' && s.item_name) keepSet.add(s.item_name);
                 }
                 for (const [colName, col] of Object.entries(lpSol.Columns || {})) {
                     if (!((col?.Primal || 0) > 1e-9)) continue;
                     const idx = Number(colName.slice(1));
                     const k = futProb.variable_keys?.[idx];
                     if (!k || (!k.startsWith('rate:') && !k.startsWith('units:'))) continue;
-                    const raw = k.slice(k.indexOf(':') + 1).replace(/#\d+$/, '');
-                    const base = raw.split('__')[0];
-                    const cleanVar = raw.replace(/__byowned:/g, '__by');
+                    const base = k.slice(k.indexOf(':') + 1).replace(/#\d+$/, '').split('__')[0];
                     if (base) keepSet.add(base);
-                    if (isRosterPlan && cleanVar && !cleanVar.includes('__byreserve:')) keepVariants.add(cleanVar);
                 }
                 for (const [n] of LEVEL_UP_COSTS[toRv].items) keepSet.add(n);
                 for (const [n] of floors || []) keepSet.add(n);
@@ -4126,88 +5092,122 @@ export function applyFutureRvProcessing(pkg, highs, baseInput, fp, toRv, fpFloor
                         if (b && !keepSet.has(b)) { keepSet.add(b); q.push(b); }
                     }
                 }
-                if (isRosterPlan) {
-                    for (const k of futProb.variable_keys || []) {
-                        if (!k || !k.startsWith('rate:')) continue;
-                        const raw = k.slice(5).replace(/#\d+$/, '');
-                        const base = raw.split('__')[0];
-                        if (needSet.has(base)) {
-                            const cv = raw.replace(/__byowned:/g, '__by');
-                            if (cv && !cv.includes('__byreserve:')) keepVariants.add(cv);
+                // Zero out suggested reserve members that are completely inactive in both fp and lpSol
+                // (preserving exact member indices) to shrink screening and exact-WorkPost MIPs.
+                let futInputActive = futInput;
+                const origFutMembers = futInput.roster?.members;
+                if (Array.isArray(origFutMembers) && origFutMembers.some(m => m?.suggested)) {
+                    const activeM = new Set();
+                    const markM = (k) => {
+                        let m;
+                        if ((m = /(?:^|:)owned:(\d+)$/.exec(k))) activeM.add(Number(m[1]));
+                        if ((m = /__byowned:(\d+)(?:#|$|__)/.exec(k))) activeM.add(Number(m[1]));
+                        if ((m = /:post:[^:]+:(\d+)$/.exec(k))) activeM.add(Number(m[1]));
+                        if ((m = /:route:.*:(\d+)$/.exec(k))) activeM.add(Number(m[1]));
+                        if ((m = /(?:^|:)active:(\d+)$/.exec(k))) activeM.add(Number(m[1]));
+                    };
+                    for (const [colName, col] of Object.entries(lpSol.Columns || {})) {
+                        if ((col?.Primal || 0) > 1e-8) markM(futProb.variable_keys?.[Number(colName.slice(1))] || '');
+                    }
+                    for (const rt of fp.roster_routes || []) {
+                        if (rt?.member != null) activeM.add(Number(rt.member));
+                    }
+                    if (fp.comparison_seed?.keys?.length && fp.comparison_seed?.values?.length) {
+                        for (let i = 0; i < fp.comparison_seed.keys.length; i++) {
+                            if ((fp.comparison_seed.values[i] ?? 0) > 1e-8) markM(fp.comparison_seed.keys[i] || '');
+                        }
+                    }
+                    if (activeM.size > 0) {
+                        const hasInactive = origFutMembers.some((m, idx) => m?.suggested && !activeM.has(idx));
+                        if (hasInactive) {
+                            futInputActive = {
+                                ...futInput,
+                                roster: {
+                                    ...futInput.roster,
+                                    members: origFutMembers.map((m, idx) => (m?.suggested && !activeM.has(idx) ? { ...m, count: 0 } : m)),
+                                },
+                            };
                         }
                     }
                 }
-                const prunedInpJson = JSON.stringify({
-                    ...futInput,
-                    include_recipes: [...keepSet],
-                    ...(isRosterPlan && keepVariants.size > 0 ? { include_variants: [...keepVariants] } : {}),
-                });
-                const prunedProb = JSON.parse(pkg.exact_problem(prunedInpJson, futStageJson));
-                if (prunedProb?.lp) {
-                    const prunedRes = solveFutCandidate(prunedInpJson, prunedProb, true);
-                    if (prunedRes) return prunedRes;
-                }
-                // Screen infeasibility / upper bound with a strict relaxation (`relax_work_posts` + `relax_crew_units`)
-                // before spending time on the full unpruned exact-WorkPost roster MIP.
+                // Screen infeasibility / upper bound FIRST with a strict relaxation (`relax_work_posts` + `relax_crew_units`)
+                // tightened via LP reduced-cost fixing. Only run exact-WorkPost MIP if the relaxed MIP actually finds >= minRate.
+                const isLargeFutRoster = (futInput.roster?.members?.length ?? 0) >= 30;
                 const relaxScreenInp = JSON.stringify({
-                    ...futInput,
+                    ...futInputActive,
                     relax_work_posts: true,
                     relax_crew_units: true,
+                    ...(isLargeFutRoster ? { relax_env_coverage: true } : {}),
                 });
                 const relaxScreenProb = JSON.parse(pkg.exact_problem(relaxScreenInp, futStageJson));
                 if (relaxScreenProb?.lp) {
-                    const rawRelax = solveWithIncumbent(highs, relaxScreenProb, planSearchOptions({
-                        mip_rel_gap: 0.01,
-                        mip_max_nodes: 1,
-                        mip_heuristic_effort: 0,
+                    const relaxRcf = resourceBoundsFromFloor(highs, relaxScreenProb, minRate);
+                    if (relaxRcf?.provenBelow) continue;
+                    const screenTarget = relaxRcf?.pricedColumns > 0 ? relaxRcf.problem : relaxScreenProb;
+                    const rawRelax = solveWithIncumbent(highs, screenTarget, planSearchOptions({
+                        mip_rel_gap: 0.005,
+                        mip_max_nodes: 12,
+                        mip_heuristic_effort: 0.1,
                         mip_pscost_minreliable: 2,
                         mip_heuristic_run_feasibility_jump: false,
                         mip_allow_cut_separation_at_nodes: false,
                         primal_feasibility_tolerance: 1e-7,
+                        mipIterations: 16000,
+                        minDual: minRate - 1e-5,
                     }));
                     if (rawRelax?.Status === 'Infeasible') continue;
                     const relaxUb = Number.isFinite(rawRelax?.UpperBound)
                         ? rawRelax.UpperBound
                         : (rawRelax?.Status === 'Optimal' && Number.isFinite(rawRelax?.ObjectiveValue) ? rawRelax.ObjectiveValue : Infinity);
                     if (relaxUb < minRate - 1e-6) continue;
-                    // If the relaxed MIP found a feasible rate >= minRate, seed a sharper pruned exact-WorkPost solve.
-                    if (Number.isFinite(rawRelax?.ObjectiveValue) && rawRelax?.Columns && rawRelax.ObjectiveValue >= minRate - 1e-6 && relaxScreenProb.variable_keys?.length) {
-                        const relaxVals = columnValues(relaxScreenProb, rawRelax);
-                        const rKeep = new Set(keepSet);
-                        const rVars = new Set(keepVariants);
-                        for (let vi = 0; vi < relaxScreenProb.variable_keys.length; vi++) {
-                            if ((relaxVals[vi] ?? 0) <= 1e-8) continue;
-                            const k = relaxScreenProb.variable_keys[vi];
-                            if (!k || (!k.startsWith('rate:') && !k.startsWith('units:'))) continue;
-                            const raw = k.slice(k.indexOf(':') + 1).replace(/#\d+$/, '');
-                            const base = raw.split('__')[0];
-                            const cleanVar = raw.replace(/__byowned:/g, '__by');
-                            if (base) rKeep.add(base);
-                            if (cleanVar && !cleanVar.includes('__byreserve:')) rVars.add(cleanVar);
-                        }
-                        const rq = [...rKeep];
-                        while (rq.length) {
-                            const cur = rq.shift();
-                            const mats = itemsByName.get(cur)?.raw_materials;
-                            const matList = Array.isArray(mats) ? mats : (mats ? Object.keys(mats) : []);
-                            for (const m of matList) {
-                                const b = m.split('#')[0];
-                                if (b && !rKeep.has(b)) { rKeep.add(b); rq.push(b); }
-                            }
-                        }
-                        if (rKeep.size > keepSet.size || rVars.size > keepVariants.size) {
-                            const rPrunedInpJson = JSON.stringify({
-                                ...futInput,
-                                include_recipes: [...rKeep],
-                                ...(rVars.size > 0 ? { include_variants: [...rVars] } : {}),
-                            });
-                            const rPrunedProb = JSON.parse(pkg.exact_problem(rPrunedInpJson, futStageJson));
-                            if (rPrunedProb?.lp) {
-                                const rPrunedRes = solveFutCandidate(rPrunedInpJson, rPrunedProb, true);
-                                if (rPrunedRes) return rPrunedRes;
-                            }
+                    if (!Number.isFinite(rawRelax?.ObjectiveValue) || !rawRelax?.Columns || rawRelax.ObjectiveValue < minRate - 1e-6) {
+                        continue;
+                    }
+                    // Relaxed MIP found >= minRate; seed a focused exact-WorkPost MIP from its active recipes + fp baseline.
+                    const relaxVals = columnValues(relaxScreenProb, rawRelax);
+                    const rKeep = new Set(keepSet);
+                    for (let vi = 0; vi < relaxScreenProb.variable_keys.length; vi++) {
+                        if ((relaxVals[vi] ?? 0) <= 1e-8) continue;
+                        const k = relaxScreenProb.variable_keys[vi];
+                        if (!k || (!k.startsWith('rate:') && !k.startsWith('units:'))) continue;
+                        const base = k.slice(k.indexOf(':') + 1).replace(/#\d+$/, '').split('__')[0];
+                        if (base) rKeep.add(base);
+                    }
+                    const rq = [...rKeep];
+                    while (rq.length) {
+                        const cur = rq.shift();
+                        const mats = itemsByName.get(cur)?.raw_materials;
+                        const matList = Array.isArray(mats) ? mats : (mats ? Object.keys(mats) : []);
+                        for (const m of matList) {
+                            const b = m.split('#')[0];
+                            if (b && !rKeep.has(b)) { rKeep.add(b); rq.push(b); }
                         }
                     }
+                    const rPrunedInpJson = JSON.stringify({
+                        ...futInputActive,
+                        include_recipes: [...rKeep],
+                    });
+                    const rPrunedProb = JSON.parse(pkg.exact_problem(rPrunedInpJson, futStageJson));
+                    if (rPrunedProb?.lp) {
+                        const rPrunedRcf = resourceBoundsFromFloor(highs, rPrunedProb, minRate);
+                        if (!rPrunedRcf?.provenBelow) {
+                            const rTarget = rPrunedRcf?.pricedColumns > 0 ? rPrunedRcf.problem : rPrunedProb;
+                            const rPrunedRes = solveFutCandidate(rPrunedInpJson, rTarget, true);
+                            if (rPrunedRes) return rPrunedRes;
+                        }
+                        if (isLargeFutRoster && (futProb.variables || 0) > 4000) continue;
+                    }
+                    fullFallbacks.push({ futInpJson, futProb, solveFutCandidate });
+                    continue;
+                }
+                const prunedInpJson = JSON.stringify({
+                    ...futInput,
+                    include_recipes: [...keepSet],
+                });
+                const prunedProb = JSON.parse(pkg.exact_problem(prunedInpJson, futStageJson));
+                if (prunedProb?.lp) {
+                    const prunedRes = solveFutCandidate(prunedInpJson, prunedProb, true);
+                    if (prunedRes) return prunedRes;
                 }
                 fullFallbacks.push({ futInpJson, futProb, solveFutCandidate });
                 continue;
@@ -4218,7 +5218,11 @@ export function applyFutureRvProcessing(pkg, highs, baseInput, fp, toRv, fpFloor
     }
     for (const { futInpJson, futProb, solveFutCandidate } of fullFallbacks) {
         try {
-            const fullRes = solveFutCandidate(futInpJson, futProb);
+            let candProb = futProb;
+            const rcf = resourceBoundsFromFloor(highs, futProb, minRate);
+            if (rcf?.provenBelow) continue;
+            if (rcf?.intPriced > 0) candProb = rcf.problem;
+            const fullRes = solveFutCandidate(futInpJson, candProb);
             if (fullRes) return fullRes;
         } catch (_) { /* try next fallback */ }
     }
@@ -4623,7 +5627,7 @@ async function refineStageWithMicromanagement({
         : (Array.isArray(lockFacilities) && lockFacilities.length ? new Set(lockFacilities) : null);
 
     const runMip = async (prob, augLp, opts, incumbent = undefined) => {
-        const targetProb = { lp: augLp, variables: prob.variables, tiebreak: prob.tiebreak || [] };
+        const targetProb = { lp: augLp, variables: prob.variables, variable_keys: prob.variable_keys, tiebreak: prob.tiebreak || [] };
         if (solveJointMip) {
             const pRes = await solveJointMip(targetProb, opts, incumbent);
             if (pRes) return pRes;
@@ -4688,7 +5692,8 @@ async function refineStageWithMicromanagement({
                 },
             };
         });
-        const exactPayload = JSON.stringify({ stages: activeStages, initial_stock: initStock, relax_work_posts: false });
+        const isLargeMicroRoster = isRoster && (cleanStageInput.roster?.members?.length ?? 0) >= 30;
+        const exactPayload = JSON.stringify({ stages: activeStages, initial_stock: initStock, relax_work_posts: false, prune_dead_inventory: isLargeMicroRoster });
         const exactProb = JSON.parse(pkg.exact_multi_stage_problem(exactPayload));
         if (!exactProb?.lp || exactProb.variable_keys?.length !== exactProb.variables) return null;
         const baseExactLp = K >= 2
@@ -4718,12 +5723,23 @@ async function refineStageWithMicromanagement({
         };
         let exactSol = await runMip(exactProb, applyUnitBounds(false), {
             mip_rel_gap: 0.001,
-            mip_max_nodes: 256,
-            mip_heuristic_effort: 0.3,
+            mip_max_nodes: isLargeMicroRoster ? 48 : 256,
+            mip_heuristic_effort: isLargeMicroRoster ? 0.2 : 0.3,
             mip_pscost_minreliable: 2,
             mip_heuristic_run_feasibility_jump: false,
-            mipIterations: 60000,
+            ...(isLargeMicroRoster ? { mip_allow_cut_separation_at_nodes: false } : {}),
+            mipIterations: isLargeMicroRoster ? 25000 : 60000,
         });
+        if (!exactSol && isLargeMicroRoster) {
+            exactSol = await runMip(exactProb, applyUnitBounds(false), {
+                mip_rel_gap: 0.001,
+                mip_max_nodes: 48,
+                mip_heuristic_effort: 0.2,
+                mip_pscost_minreliable: 2,
+                mip_heuristic_run_feasibility_jump: false,
+                mipIterations: 30000,
+            });
+        }
         if (!exactSol) {
             const warmVec = exactProb.variable_keys.map(k => relaxByKey.get(k) ?? 0);
             exactSol = await runMip(exactProb, applyUnitBounds(true), {
@@ -4761,6 +5777,7 @@ async function refineStageWithMicromanagement({
         return { dec, sol: exactSol, upperBound, upperIsPenalized, proven: Boolean(exactSol.proven && relaxedSol.proven) };
     };
 
+    const isLargeMicroStage = isRoster && (cleanStageInput.roster?.members?.length ?? 0) >= 30;
     // 1. Single-stage fast LP ceiling probe (continuous LP is split-invariant, so 1 solve suffices!)
     const lpProbePayload = JSON.stringify({
         stages: [{
@@ -4771,6 +5788,7 @@ async function refineStageWithMicromanagement({
         }],
         initial_stock: initStock,
         relax_work_posts: isRoster,
+        prune_dead_inventory: isLargeMicroStage,
     });
     const useCsr = typeof pkg?.exact_multi_stage_problem_csr === 'function';
     const lpProbeProb = useCsr
@@ -4850,6 +5868,7 @@ async function refineStageWithMicromanagement({
                 stages: baseStages,
                 initial_stock: initStock,
                 relax_work_posts: isRoster,
+                prune_dead_inventory: isLargeMicroStage,
             });
             const prob = JSON.parse(pkg.exact_multi_stage_problem(p1));
             if (!prob?.lp) break;
@@ -4917,6 +5936,17 @@ async function refineStageWithMicromanagement({
         }
     }
 
+    if (base1S0Map.size === 0 && basePlan?.comparison_seed?.keys?.length && basePlan?.comparison_seed?.values?.length) {
+        const sKeys = basePlan.comparison_seed.keys;
+        const sVals = basePlan.comparison_seed.values;
+        for (let i = 0; i < sKeys.length; i++) {
+            const k = sKeys[i];
+            if (k && !k.startsWith('extra#') && !k.includes(':extra#')) {
+                base1S0Map.set(k.replace(/^s\d+:/, ''), sVals[i] ?? 0);
+            }
+        }
+    }
+
     if (!(baseNet > 0) || lpCoins <= baseNet + minGainPerMoment(baseNet)) {
         return { improved: false, deltaCoins: 0 };
     }
@@ -4927,13 +5957,15 @@ async function refineStageWithMicromanagement({
     //    Keep switchPenalty as a tiny tie-breaker so swapping multiple buildings at one moment
     //    is not artificially penalized or inflating optimality gaps.
     const switchPenalty = Math.max(0.005, (baseNet / 86400) * 1e-5);
+    const isLargeMicroRosterScreen = isRoster && (cleanStageInput.roster?.members?.length ?? 0) >= 30;
     const screenOpts = (K) => ({
         mip_rel_gap: isRoster ? 0.004 : (K <= 2 ? 0.0025 : 0.003),
-        mip_max_nodes: isRoster ? (K <= 2 ? 96 : 64) : (K <= 2 ? 72 : 56),
-        mip_heuristic_effort: 0.25,
+        mip_max_nodes: isLargeMicroRosterScreen ? (K <= 2 ? 32 : 24) : (isRoster ? (K <= 2 ? 96 : 64) : (K <= 2 ? 72 : 56)),
+        mip_heuristic_effort: isLargeMicroRosterScreen ? 0.15 : 0.25,
         mip_pscost_minreliable: 2,
         mip_heuristic_run_feasibility_jump: false,
-        mipIterations: isRoster ? (K <= 2 ? 70000 : 50000) : (K <= 2 ? 45000 : 35000),
+        ...(isLargeMicroRosterScreen ? { mip_allow_cut_separation_at_nodes: false } : {}),
+        mipIterations: isLargeMicroRosterScreen ? (K <= 2 ? 24000 : 18000) : (isRoster ? (K <= 2 ? 70000 : 50000) : (K <= 2 ? 45000 : 35000)),
     });
     const usesPairRelax = (prob, vals) => Boolean(
         prob?.variable_keys?.some((k, i) => k && k.includes(':pair_relax:') && (vals?.[i] ?? 0) > 0.5)
@@ -5010,7 +6042,7 @@ async function refineStageWithMicromanagement({
                     ...pruneOverride,
                 },
             }));
-            const mipPayload = JSON.stringify({ stages: mipStages, initial_stock: initStock, relax_work_posts: isRoster });
+            const mipPayload = JSON.stringify({ stages: mipStages, initial_stock: initStock, relax_work_posts: isRoster, prune_dead_inventory: isLargeMicroStage });
             const mipProb = JSON.parse(pkg.exact_multi_stage_problem(mipPayload));
             if (!mipProb?.lp) break;
             const augMipLp = augmentLpWithMultiPhaseControl(mipProb, itemsByName, {
@@ -5019,14 +6051,27 @@ async function refineStageWithMicromanagement({
                 switchPenalty,
                 lockFacilities: lockSet,
             });
+            // Exact continuous LP screen (~15ms): skip infeasible splits or splits whose
+            // LP relaxation ceiling cannot beat baseNet + required moment gain.
+            const candLp = solveLpRelax(highs, augMipLp, { mode: 'obj', options: { simplex_strategy: 1 } });
+            if (candLp?.Status === 'Infeasible') break;
+            const minRequiredCoins = Math.max(
+                baseNet + minGainPerMoment(baseNet) * Math.max(1, K - 1),
+                minCoinsNeeded || 0,
+            );
+            if (candLp?.Status === 'Optimal' && Number.isFinite(candLp.ObjectiveValue)
+                && candLp.ObjectiveValue * 86400 <= minRequiredCoins + 1e-3) {
+                break;
+            }
             const opts = enforceP0AlwaysRunning
                 ? {
                     mip_rel_gap: isRoster ? 0.0025 : (K <= 2 ? 0.0025 : 0.0015),
-                    mip_max_nodes: isRoster ? (K <= 2 ? 96 : 64) : 96,
-                    mip_heuristic_effort: 0.25,
+                    mip_max_nodes: isRoster ? (K <= 2 ? 32 : 24) : 96,
+                    mip_heuristic_effort: isRoster ? 0.15 : 0.25,
                     mip_pscost_minreliable: 2,
                     mip_heuristic_run_feasibility_jump: false,
-                    mipIterations: isRoster ? (K <= 2 ? 70000 : 50000) : (K <= 2 ? 60000 : 75000),
+                    ...(isRoster ? { mip_allow_cut_separation_at_nodes: false } : {}),
+                    mipIterations: isRoster ? (K <= 2 ? 24000 : 18000) : (K <= 2 ? 60000 : 75000),
                 }
                 : screenOpts(K);
             const warmVecFrom = (map) => (map && mipProb.variable_keys?.length
@@ -5043,19 +6088,21 @@ async function refineStageWithMicromanagement({
                 const sweepOpts = enforceP0AlwaysRunning
                     ? {
                         mip_rel_gap: K <= 2 ? 0.003 : 0.004,
-                        mip_max_nodes: K <= 2 ? 72 : 48,
-                        mip_heuristic_effort: 0.3,
+                        mip_max_nodes: K <= 2 ? 32 : 24,
+                        mip_heuristic_effort: 0.15,
                         mip_pscost_minreliable: 2,
                         mip_heuristic_run_feasibility_jump: false,
-                        mipIterations: K <= 2 ? 50000 : 30000,
+                        mip_allow_cut_separation_at_nodes: false,
+                        mipIterations: K <= 2 ? 24000 : 16000,
                     }
                     : {
-                        mip_rel_gap: K <= 2 ? 0.0035 : 0.005,
-                        mip_max_nodes: K <= 2 ? 56 : 36,
-                        mip_heuristic_effort: 0.25,
+                        mip_rel_gap: isLargeMicroRosterScreen ? (K <= 2 ? 0.005 : 0.006) : (K <= 2 ? 0.0035 : 0.005),
+                        mip_max_nodes: isLargeMicroRosterScreen ? (K <= 2 ? 16 : 12) : (K <= 2 ? 28 : 20),
+                        mip_heuristic_effort: 0.15,
                         mip_pscost_minreliable: 2,
                         mip_heuristic_run_feasibility_jump: false,
-                        mipIterations: K <= 2 ? 40000 : 24000,
+                        mip_allow_cut_separation_at_nodes: false,
+                        mipIterations: isLargeMicroRosterScreen ? (K <= 2 ? 12000 : 9000) : (K <= 2 ? 20000 : 14000),
                     };
                 let bestSweep = null;
                 let prevP0Obj = -Infinity;
@@ -5064,7 +6111,7 @@ async function refineStageWithMicromanagement({
                     // During always_running verification, warmByKey already holds the winning phases;
                     // re-optimize Phase 0 under always_running first, then optionally polish Phase K-1.
                     const subLp = fixOtherPhaseInts(augMipLp, mipProb, curVals, 0, noReplantOverride);
-                    const subSol = await runMip(mipProb, subLp, sweepOpts, curVals);
+                    const subSol = await runMip(mipProb, subLp, { ...sweepOpts, exactPureLpWarm: true }, curVals);
                     if (subSol) {
                         bestSweep = subSol;
                         curVals = subSol.values;
@@ -5073,7 +6120,7 @@ async function refineStageWithMicromanagement({
                 } else {
                     for (let fp = K - 1; fp >= 0; fp--) {
                         const subLp = fixOtherPhaseInts(augMipLp, mipProb, curVals, fp, noReplantOverride);
-                        const subSol = await runMip(mipProb, subLp, sweepOpts, curVals);
+                        const subSol = await runMip(mipProb, subLp, { ...sweepOpts, exactPureLpWarm: Boolean(bestSweep || warmByKey?.size) }, curVals);
                         if (subSol && (!bestSweep || subSol.objective > bestSweep.objective + 1e-6)) {
                             bestSweep = subSol;
                             curVals = subSol.values;
@@ -5084,12 +6131,12 @@ async function refineStageWithMicromanagement({
                 }
                 const matchedPrevIter = enforceP0AlwaysRunning && it > 0 && bestSweep
                     && Number.isFinite(prevIterObj) && bestSweep.objective >= prevIterObj - Math.max(1e-4, Math.abs(prevIterObj) * 0.0005);
-                const p0MovedEnough = enforceP0AlwaysRunning || firstP1Obj === -Infinity || prevP0Obj > firstP1Obj * 1.001;
+                const p0MovedEnough = enforceP0AlwaysRunning || firstP1Obj === -Infinity || prevP0Obj > firstP1Obj * (isRoster ? 1.01 : 1.003);
                 if (bestSweep && prevP0Obj > -Infinity && (K <= 2 || enforceP0AlwaysRunning) && !matchedPrevIter && p0MovedEnough) {
                     const skipPol = enforceP0AlwaysRunning && it > 0 && bestSweep.proven;
                     if (!skipPol) {
                         const polLp = fixOtherPhaseInts(augMipLp, mipProb, curVals, K - 1, noReplantOverride);
-                        const polSol = await runMip(mipProb, polLp, sweepOpts, curVals);
+                        const polSol = await runMip(mipProb, polLp, { ...sweepOpts, exactPureLpWarm: true }, curVals);
                         if (polSol && polSol.objective > bestSweep.objective + 1e-6) {
                             bestSweep = polSol;
                             curVals = polSol.values;
@@ -5147,20 +6194,20 @@ async function refineStageWithMicromanagement({
                                 ...opts,
                                 exactPureLpWarm: true,
                                 mip_rel_gap: 0.009,
-                                mip_max_nodes: 96,
+                                mip_max_nodes: 64,
                                 mip_heuristic_effort: 0,
                                 mip_pscost_minreliable: 2,
                                 primal_feasibility_tolerance: 1e-7,
                                 mip_feasibility_tolerance: 1e-7,
-                                mipIterations: 120000,
+                                mipIterations: 60000,
                             }
                             : {
                                 ...opts,
                                 exactPureLpWarm: Boolean(bestSweep),
-                                mip_max_nodes: largeRosterMip ? 48 : (K <= 2 ? 96 : 64),
-                                mipIterations: largeRosterMip ? 35000 : (K <= 2 ? 65000 : 50000),
+                                mip_max_nodes: largeRosterMip ? 32 : (K <= 2 ? 64 : 48),
+                                mipIterations: largeRosterMip ? 25000 : (K <= 2 ? 45000 : 35000),
                             })
-                        : { ...opts, exactPureLpWarm: Boolean(bestSweep), mip_max_nodes: 32, mipIterations: 20000 };
+                        : { ...opts, exactPureLpWarm: Boolean(bestSweep), mip_max_nodes: 20, mipIterations: 14000 };
                     const jointSol = await runMip(mipProb, augMipLp, jointOpts, curVals);
                     if (jointSol && (!bestSweep || jointSol.objective >= bestSweep.objective - 1e-6)) {
                         mipSol = { ...jointSol, upperIsPenalized: Number.isFinite(jointSol.upper) };
@@ -5194,14 +6241,53 @@ async function refineStageWithMicromanagement({
                     if (vk) lastWarmByKey.set(vk, mipSol.values[vi] ?? 0);
                 }
             }
+            if (isRoster && alwaysRunning && !enforceP0AlwaysRunning && false) {
+                // During screening when always_running verification will run in Step 3, skip
+                // redundant exact-WorkPost MIP repair on non-winning splits while keeping
+                // exact-units warmByKey, active recipes/variants, and Phase-0 seeds intact.
+                const sCoins = mipSol.objective * 86400;
+                if (!(sCoins > baseNet + 1)) break;
+                const seedP0Set = new Set();
+                const activeRecs = new Set();
+                const activeVars = new Set();
+                for (let ph = 0; ph < K; ph++) {
+                    for (const [rName, vIdx] of mipProb.stage_recipe_vars?.[ph] || []) {
+                        if ((mipSol.values[vIdx] ?? 0) <= 1e-8) continue;
+                        const bn = cleanRecipeName(rName);
+                        if (bn) activeRecs.add(bn);
+                        activeVars.add(rName);
+                        if (ph === 0 && bn) seedP0Set.add(bn);
+                    }
+                }
+                return {
+                    tag,
+                    fracs,
+                    phases: null,
+                    phaseDays: fracs.map(f => D * f),
+                    moments: Math.max(1, K - 1),
+                    coins: sCoins,
+                    relaxedCoins: sCoins,
+                    delta: sCoins - baseNet,
+                    mipGap: 0,
+                    proven: false,
+                    noReplantUsed: noReplantOverride,
+                    warmByKey: lastWarmByKey,
+                    pruneUsed: pruneOverride,
+                    seedP0: [...seedP0Set],
+                    activeRecipes: [...activeRecs],
+                    activeVariants: [...activeVars],
+                };
+            }
             let dec = null;
             let effUpper = Number.isFinite(mipSol.upper) ? mipSol.upper : mipSol.objective;
             let effUpperIsPenalized = Boolean(mipSol.upperIsPenalized ?? Number.isFinite(mipSol.upper));
             let effObj = mipSol.objective;
             let effProven = Boolean(mipSol.proven);
             if (isRoster || usesPairRelax(mipProb, mipSol.values)) {
-                // Skip exact work-post / pair-coverage repair if even the relaxed solution cannot beat baseNet.
-                if (Number.isFinite(mipSol.objective) && mipSol.objective * 86400 <= baseNet * 0.995) {
+                // Skip exact work-post / pair-coverage repair if even the relaxed solution cannot beat
+                // baseNet or the strict minCoinsNeeded floor (repair can only tighten, never raise, objective).
+                const repairFloor = Math.max(baseNet * 0.995, (minCoinsNeeded || 0) * 0.9999);
+                if (Number.isFinite(mipSol.objective) && mipSol.objective * 86400 <= repairFloor) {
                     break;
                 }
                 const rep = await repairRosterExact(mipStages, mipProb, mipSol, {
@@ -5337,8 +6423,19 @@ async function refineStageWithMicromanagement({
     const level1Fracs = hasProcessableStock
         ? [[0.8, 0.2], [0.6, 0.4], [0.2, 0.8]]
         : [[0.8, 0.2], [0.6, 0.4]];
-    const level1Res = await runBatch(level1Fracs);
     let bestLevel1Coins = baseNet;
+    const level1Res = solveJointMip
+        ? await runBatch(level1Fracs)
+        : await (async () => {
+            const out = [];
+            for (const f of level1Fracs) {
+                const floor = bestLevel1Coins > baseNet + minGainPerMoment(baseNet) ? bestLevel1Coins : 0;
+                const r = await solveScheduleCandidate(f, floor > 0 ? { minCoinsNeeded: floor } : {});
+                if (r && r.coins > bestLevel1Coins) bestLevel1Coins = r.coins;
+                out.push(r);
+            }
+            return out;
+        })();
     for (const r of level1Res) {
         if (r && r.coins > bestLevel1Coins) bestLevel1Coins = r.coins;
         recordCandidate(r);
@@ -5389,6 +6486,13 @@ async function refineStageWithMicromanagement({
         }
         for (const r of [...level1Res, ...extraCands]) {
             for (const ph of r?.phases || []) collectPlanVariants(ph);
+            for (const bn of r?.activeRecipes || []) addR(bn);
+            if (isRoster) {
+                for (const vn of r?.activeVariants || []) {
+                    activeVars.add(vn);
+                    if (vn.includes('__electric')) electricRecipes.add(cleanRecipeName(vn));
+                }
+            }
         }
         while (q.length && itemsByName) {
             const cur = q.shift();
@@ -5428,16 +6532,54 @@ async function refineStageWithMicromanagement({
 
     // Level 2: 2 switch moments (K = 3, >= 20% spacing) — only if LP ceiling leaves > 0.3% headroom per added moment
     // above currentBest (on the same relaxed work-post scale for rosters) AND Level 1 showed switching signal.
+    // On custom rosters with always_running, verify the Level-1 winner first (caching the result for step 3)
+    // so stages where always_running kills all 1-switch gain skip hopeless 3/4/5-phase explorations.
+    let preVerifiedL1 = null;
+    if (isRoster && alwaysRunning && currentBest && currentBest.moments === 1 && !solveJointMip) {
+        const cand = currentBest;
+        const seedP0 = cand.seedP0 ?? [...new Set(
+            (cand.phases?.[0]?.coin_items || [])
+                .filter(row => row.status === 'producing' && row.item_name)
+                .map(row => row.item_name)
+        )];
+        const verifyPrune = (keepRecipes.length > 50 || (keepVariants?.length || 0) > 160)
+            ? buildFocusedPrune([cand])
+            : (cand.pruneUsed || pruneOpts);
+        const minNeeded = baseNet + minGainPerMoment(baseNet);
+        const v1 = await solveScheduleCandidate(cand.fracs, {
+            enforceP0AlwaysRunning: true,
+            seedCheckedP0: seedP0,
+            noReplantOverride: cand.noReplantUsed ?? noReplant,
+            pruneOverride: verifyPrune,
+            warmByKey: cand.warmByKey || null,
+            minCoinsNeeded: minNeeded,
+            screenedObj: (cand.relaxedCoins || cand.coins || 0) / 86400,
+        });
+        preVerifiedL1 = { tag: cand.tag, result: v1 };
+    }
+    const l1VerifiedOk = !preVerifiedL1 || (preVerifiedL1.result && preVerifiedL1.result.moments > 0
+        && preVerifiedL1.result.coins > baseNet + minGainPerMoment(baseNet));
     const refCoinsFor2 = currentBest.relaxedCoins ?? currentBest.coins;
     const reqFor2 = refCoinsFor2 + minGainPerMoment(currentBest.coins) * (2 - currentBest.moments);
-    const hasSwitchSignal = currentBest.moments >= 1 || (!isRoster && bestLevel1Coins > baseNet + minGainPerMoment(baseNet) * 0.5);
+    const hasSwitchSignal = (currentBest.moments >= 1 && (l1VerifiedOk || lpCoins > baseNet + minGainPerMoment(baseNet) * 3))
+        || (!isRoster && bestLevel1Coins > baseNet + minGainPerMoment(baseNet) * 0.5);
     let pruneK3 = pruneOpts;
     if (hasSwitchSignal && lpCoins > reqFor2) {
         if (isRoster || keepRecipes.length > 60) pruneK3 = buildFocusedPrune();
         const level2Fracs = hasProcessableStock
             ? (isRoster ? [[0.6, 0.2, 0.2], [0.2, 0.6, 0.2]] : [[0.6, 0.2, 0.2], [0.4, 0.4, 0.2], [0.2, 0.6, 0.2]])
             : [[0.6, 0.2, 0.2], [0.4, 0.4, 0.2]];
-        for (const r of await runBatch(level2Fracs, { pruneOverride: pruneK3 })) recordCandidate(r);
+        const minNeededFor2 = currentBest.coins + minGainPerMoment(currentBest.coins) * (2 - currentBest.moments);
+        if (solveJointMip) {
+            for (const r of await runBatch(level2Fracs, { pruneOverride: pruneK3, minCoinsNeeded: minNeededFor2 })) recordCandidate(r);
+        } else {
+            let bestL2Floor = minNeededFor2;
+            for (const f of level2Fracs) {
+                const r = await solveScheduleCandidate(f, { pruneOverride: pruneK3, minCoinsNeeded: bestL2Floor });
+                if (r && r.coins > bestL2Floor) bestL2Floor = r.coins;
+                recordCandidate(r);
+            }
+        }
         currentBest = pickOptimalWithReduction(bestByMoments);
     }
 
@@ -5447,7 +6589,8 @@ async function refineStageWithMicromanagement({
     const l2MarginalGain = currentBest.coins - (bestByMoments.get(1)?.coins ?? baseNet);
     const rosterStrongL2 = !isRoster || l2MarginalGain > minGainPerMoment(currentBest.coins) * 1.5;
     if (currentBest.moments >= 2 && rosterStrongL2 && lpCoins > refCoinsFor3 + minGainPerMoment(currentBest.coins)) {
-        for (const r of await runBatch([[0.4, 0.2, 0.2, 0.2]], { pruneOverride: pruneK3 })) recordCandidate(r);
+        const minNeededFor3 = currentBest.coins + minGainPerMoment(currentBest.coins) * (3 - currentBest.moments);
+        for (const r of await runBatch([[0.4, 0.2, 0.2, 0.2]], { pruneOverride: pruneK3, minCoinsNeeded: minNeededFor3 })) recordCandidate(r);
         currentBest = pickOptimalWithReduction(bestByMoments);
     }
 
@@ -5457,7 +6600,8 @@ async function refineStageWithMicromanagement({
     const l3MarginalGain = currentBest.coins - (bestByMoments.get(2)?.coins ?? bestByMoments.get(1)?.coins ?? baseNet);
     const rosterStrongL3 = !isRoster || l3MarginalGain > minGainPerMoment(currentBest.coins) * 3;
     if (currentBest.moments >= 3 && rosterStrongL3 && lpCoins > refCoinsFor4 + minGainPerMoment(currentBest.coins)) {
-        for (const r of await runBatch([[0.2, 0.2, 0.2, 0.2, 0.2]], { pruneOverride: pruneK3 })) recordCandidate(r);
+        const minNeededFor4 = currentBest.coins + minGainPerMoment(currentBest.coins) * (4 - currentBest.moments);
+        for (const r of await runBatch([[0.2, 0.2, 0.2, 0.2, 0.2]], { pruneOverride: pruneK3, minCoinsNeeded: minNeededFor4 })) recordCandidate(r);
         currentBest = pickOptimalWithReduction(bestByMoments);
     }
 
@@ -5465,8 +6609,9 @@ async function refineStageWithMicromanagement({
     const verifyCandidateList = async (cands) => {
         const verifyOne = async (cand) => {
             if (!cand || cand.moments === 0) return null;
-            const seedP0 = [...new Set(
-                (cand.phases[0]?.coin_items || [])
+            if (preVerifiedL1 && cand.tag === preVerifiedL1.tag) return preVerifiedL1.result;
+            const seedP0 = cand.seedP0 ?? [...new Set(
+                (cand.phases?.[0]?.coin_items || [])
                     .filter(row => row.status === 'producing' && row.item_name)
                     .map(row => row.item_name)
             )];
@@ -5914,8 +7059,12 @@ export async function planMultiStage({
         && (useJointModel || !hasPrioritiesAfterCoins);
     const specStkOffByK = new Map();
     if (!includeProcessing && !canFastStageSolve && solveParallel && Object.keys(currentStock).length === 0 && toRv - fromRv >= 2) {
-        const stkOffPrios = ['level_up', ...nonLevelPriorities];
-        const stkOffOpts = { skipStaffingRefine: true, skipRecipeSwitches: true };
+        const stkOffPrios = useJointModel
+            ? ['level_up', ...(coinsPosGlobal >= 0 ? nonLevelPriorities.slice(0, coinsPosGlobal + 1) : nonLevelPriorities)]
+            : ['level_up', ...nonLevelPriorities];
+        const stkOffOpts = useJointModel
+            ? { skipStaffingRefine: true, skipCoinProof: isRosterPlan, skipRecipeSwitches: true }
+            : { skipStaffingRefine: true, skipRecipeSwitches: true };
         for (let sk = fromRv + 1; sk < toRv; sk++) {
             const sCost = LEVEL_UP_COSTS[sk + 1];
             if (!sCost) continue;
@@ -6149,14 +7298,15 @@ export async function planMultiStage({
                                 ...(maxElecOneList.length ? { recipe_switching_max_electric_one: maxElecOneList } : {}),
                             };
                             let normalPace = pace * 0.9999;
-                            let normalCoinRes = lpPruneSolve({ ...normalInp, relax_pair_coverage: false }, { floors, pace: normalPace }, null, {
+                            const allowBaseRelaxEnv = !isRosterPlan && !Object.values(normalInp.season_crop_minimums || {}).some(c => c > 0);
+                            let normalCoinRes = lpPruneSolve({ ...normalInp, relax_pair_coverage: false, ...(allowBaseRelaxEnv ? { relax_env_coverage: true } : {}) }, { floors, pace: normalPace }, null, {
                                 mip_rel_gap: isRosterPlan ? 0.01 : 0.002,
                                 mip_max_nodes: 128,
                                 mipIterations: 60000,
                             });
                             if (!normalCoinRes?.sol) {
                                 normalPace = pace * 0.999;
-                                normalCoinRes = lpPruneSolve({ ...normalInp, relax_pair_coverage: false }, { floors, pace: normalPace }, null, {
+                                normalCoinRes = lpPruneSolve({ ...normalInp, relax_pair_coverage: false, ...(allowBaseRelaxEnv ? { relax_env_coverage: true } : {}) }, { floors, pace: normalPace }, null, {
                                     mip_rel_gap: isRosterPlan ? 0.01 : 0.002,
                                     mip_max_nodes: 128,
                                     mipIterations: 60000,
@@ -6230,8 +7380,9 @@ export async function planMultiStage({
                             }
                         }
                         if (!added) break;
+                        const allowArRelaxEnv = !isRosterPlan && !Object.values(chosenInp.season_crop_minimums || {}).some(c => c > 0);
                         const arRes = lpPruneSolve(
-                            { ...chosenInp, relax_pair_coverage: false, always_running_recipes: [...arChecked] },
+                            { ...chosenInp, relax_pair_coverage: false, ...(allowArRelaxEnv ? { relax_env_coverage: true } : {}), always_running_recipes: [...arChecked] },
                             { floors, pace: pace * 0.999 },
                             null,
                             { mip_rel_gap: 0.002, mip_max_nodes: 128, mipIterations: 60000 },
@@ -6298,7 +7449,7 @@ export async function planMultiStage({
             },
         });
         const candParallelOpts = useJointModel ? { skipStaffingRefine: true, skipCoinProof: isRosterPlan, skipRecipeSwitches: true } : { skipStaffingRefine: true, skipRecipeSwitches: true };
-        const specStkOffEntry = (!includeProcessing && stockToPairs(currentStock).length === 0) ? specStkOffByK.get(k) : null;
+        const specStkOffEntry = (stockToPairs(currentStock).length === 0) ? specStkOffByK.get(k) : null;
         const specCand2Promise = (specStkOffEntry && specStkOffEntry.modCoins === modStep.moduleCoins)
             ? specStkOffEntry.promise
             : ((k === toRv - 1 && !sameFacs && solveParallel && isRosterPlan && useJointModel)
@@ -6560,38 +7711,100 @@ export async function planMultiStage({
                         const swDays = 1 / swSol.objective;
                         if (swDays < stageDays - 0.05) {
                             let dec = null;
-                            try {
-                                const swStageJson = JSON.stringify({ floors, pace: swSol.objective });
-                                const parsed = JSON.parse(pkg.exact_plan(
-                                    solveInpJson,
-                                    swStageJson,
-                                    JSON.stringify({
-                                        values: swSol.values,
-                                        proven: swSol.proven,
-                                        bound: Number.isFinite(swSol.upper) ? swSol.upper : swSol.objective,
-                                    }),
-                                ));
-                                if (parsed?.success) dec = parsed;
-                            } catch (_) { /* fall back */ }
+                            let swDaysEff = swDays;
+                            const tryDecodeSw = (inpJson, solObj) => {
+                                try {
+                                    const swStageJson = JSON.stringify({ floors, pace: solObj.objective });
+                                    const parsed = JSON.parse(pkg.exact_plan(
+                                        inpJson,
+                                        swStageJson,
+                                        JSON.stringify({
+                                            values: solObj.values,
+                                            proven: solObj.proven,
+                                            bound: Number.isFinite(solObj.upper) ? solObj.upper : solObj.objective,
+                                        }),
+                                    ));
+                                    if (parsed?.success) return parsed;
+                                } catch (_) { /* fall back */ }
+                                return null;
+                            };
+                            dec = tryDecodeSw(solveInpJson, swSol);
+                            if (!dec && typeof pkg?.exact_problem === 'function') {
+                                // The level_up-only MIP has zero objective weight on coins and can pick
+                                // a zero-net-coin vertex that exact_plan rejects as non-profitable.
+                                // Maximize coins at the proven pace (and retry with exact pair coverage
+                                // if relaxed pair coverage still cannot decode).
+                                for (const forceExactPairs of (swInp.relax_pair_coverage ? [false, true] : [false])) {
+                                    try {
+                                        const coinSwInpJson = forceExactPairs
+                                            ? JSON.stringify({ ...JSON.parse(solveInpJson), relax_pair_coverage: false })
+                                            : solveInpJson;
+                                        let paceObj = swSol.objective;
+                                        if (forceExactPairs) {
+                                            const exactSwProb = JSON.parse(pkg.exact_priority_problem(coinSwInpJson, JSON.stringify({ floors }), 'level_up'));
+                                            if (!exactSwProb?.lp) continue;
+                                            const exactSwSol = solveLp(highs, exactSwProb, {
+                                                mip_rel_gap: isRosterPlan ? 0.005 : 0.0005,
+                                                mip_max_nodes: 256,
+                                                mip_heuristic_effort: isRosterPlan ? 0.15 : 0.4,
+                                                mipIterations: 80000,
+                                            });
+                                            if (!exactSwSol || !(exactSwSol.objective > 1e-9) || (1 / exactSwSol.objective) >= stageDays - 0.05) continue;
+                                            paceObj = exactSwSol.objective;
+                                        }
+                                        const paceStage = JSON.stringify({ floors, pace: paceObj * 0.9999 });
+                                        const coinProb = JSON.parse(pkg.exact_problem(coinSwInpJson, paceStage));
+                                        if (!coinProb?.lp) continue;
+                                        const coinSol = solveLp(highs, coinProb, {
+                                            mip_rel_gap: 0.01,
+                                            mip_max_nodes: 32,
+                                            mip_heuristic_effort: 0.2,
+                                            mipIterations: 25000,
+                                        });
+                                        if (coinSol?.values) {
+                                            const parsed = JSON.parse(pkg.exact_plan(
+                                                coinSwInpJson,
+                                                paceStage,
+                                                JSON.stringify({
+                                                    values: coinSol.values,
+                                                    proven: coinSol.proven,
+                                                    bound: Number.isFinite(coinSol.upper) ? coinSol.upper : coinSol.objective,
+                                                }),
+                                            ));
+                                            if (parsed?.success) {
+                                                solveInpJson = coinSwInpJson;
+                                                swDaysEff = 1 / (paceObj * 0.9999);
+                                                dec = parsed;
+                                                break;
+                                            }
+                                        }
+                                    } catch (_) { /* try next fallback */ }
+                                }
+                            }
                             const curSum = dec
-                                ? summarizeRareSwitches(dec, swDays, swFacs, itemsByName, ownedFacilities)
-                                : { totalSwitches: 0, maxCausalDays: swDays, byFac: new Map() };
+                                ? summarizeRareSwitches(dec, swDaysEff, swFacs, itemsByName, ownedFacilities)
+                                : { totalSwitches: 0, maxCausalDays: swDaysEff, byFac: new Map() };
                             const causalDays = curSum.maxCausalDays;
-                            const effectiveSwDays = Math.max(swDays, causalDays);
-                            if (effectiveSwDays < stageDays - 0.05) {
-                                stageDays = swDays * 1.0001;
-                                stageSwitchFacs = swFacs;
-                                if (dec) swDecodedPlan = dec;
+                            const effectiveSwDays = Math.max(swDaysEff, causalDays);
+                            const origStageDays = stageDays;
+                            let swAccepted = effectiveSwDays < origStageDays - 0.05;
+                            if (swDaysEff < origStageDays - 0.05) {
+                                if (swAccepted) {
+                                    stageDays = swDaysEff * 1.0001;
+                                    stageSwitchFacs = swFacs;
+                                    if (dec) swDecodedPlan = dec;
+                                }
                                 // Only move bottleneck Tier-0 recipe(s) out of E-mode onto fast manual
                                 // workers (e.g. Fire 4 / Artisanship 4) when it genuinely reduces switches
                                 // or speeds up causal completion; keep higher tiers (#2, #3, #4) in E-mode.
                                 const { byFac: bnByFac, recipes: bnRecipes } = dec
-                                    ? findSwitchingBottleneckRecipes(dec, swDays, swFacs, itemsByName, ownedFacilities)
+                                    ? findSwitchingBottleneckRecipes(dec, swDaysEff, swFacs, itemsByName, ownedFacilities)
                                     : { byFac: new Map(), recipes: [] };
-                                if (dec && bnRecipes.length > 0 && (curSum.totalSwitches > 0 || causalDays > swDays + 0.15)) {
+                                if (dec && bnRecipes.length > 0 && (curSum.totalSwitches > 0 || causalDays > swDaysEff + 0.15)) {
                                     const tryNormStage = (recipesList, maxElecOneList = []) => {
                                         const normInp = {
                                             ...swInp,
+                                            ...(swDaysEff !== swDays ? { relax_pair_coverage: false } : {}),
                                             recipe_switching_normal_only: false,
                                             ...(recipesList.length ? { recipe_switching_normal_recipes: recipesList } : {}),
                                             ...(maxElecOneList.length ? { recipe_switching_max_electric_one: maxElecOneList } : {}),
@@ -6600,13 +7813,17 @@ export async function planMultiStage({
                                         const normInpJson = JSON.stringify(normInp);
                                         const normProb = JSON.parse(pkg.exact_priority_problem(normInpJson, JSON.stringify({ floors }), 'level_up'));
                                         if (!normProb?.lp) return null;
+                                        const minNormObj = 1 / (swDaysEff * 1.005);
                                         const normSol = solveLp(highs, normProb, {
                                             mip_rel_gap: isRosterPlan ? 0.005 : 0.0005,
                                             mip_max_nodes: 256,
                                             mip_heuristic_effort: isRosterPlan ? 0.15 : 0.4,
+                                            mip_pscost_minreliable: 2,
+                                            mip_heuristic_run_feasibility_jump: false,
+                                            minDual: minNormObj - 1e-9,
                                             mipIterations: 80000,
                                         });
-                                        if (!normSol || !(normSol.objective > 1e-9) || (1 / normSol.objective) > swDays * 1.005) return null;
+                                        if (!normSol || !(normSol.objective > 1e-9) || (1 / normSol.objective) > swDaysEff * 1.005) return null;
                                         const normDays = 1 / normSol.objective;
                                         const normDec = JSON.parse(pkg.exact_plan(
                                             normInpJson,
@@ -6622,11 +7839,14 @@ export async function planMultiStage({
                                     };
                                     try {
                                         let trial = tryNormStage(bnRecipes);
-                                        if (trial && (trial.summary.totalSwitches < curSum.totalSwitches || trial.summary.maxCausalDays < causalDays - 0.05)) {
+                                        const trialAccepted = trial && (swAccepted
+                                            ? (trial.summary.totalSwitches < curSum.totalSwitches || trial.summary.maxCausalDays < causalDays - 0.05)
+                                            : (Math.max(trial.normDays, trial.summary.maxCausalDays) < origStageDays - 0.05));
+                                        if (trialAccepted) {
                                             if (bnByFac.size > 1) {
                                                 const helpful = [];
                                                 for (const [fac, recs] of bnByFac) {
-                                                    const cFac = curSum.byFac.get(fac) || { switches: 0, doneDays: swDays };
+                                                    const cFac = curSum.byFac.get(fac) || { switches: 0, doneDays: swDaysEff };
                                                     const nFac = trial.summary.byFac.get(fac) || { switches: 0, doneDays: trial.normDays };
                                                     if (nFac.switches < cFac.switches || nFac.doneDays < cFac.doneDays - 0.05) {
                                                         helpful.push(...recs);
@@ -6651,6 +7871,8 @@ export async function planMultiStage({
                                                     finalMaxElecOne = maxElecOne;
                                                 }
                                             }
+                                            swAccepted = true;
+                                            stageSwitchFacs = swFacs;
                                             stageDays = trial.normDays * 1.0001;
                                             stageSwitchNormalRecipes = finalNormal.length ? finalNormal : null;
                                             stageSwitchMaxElecOne = finalMaxElecOne.length ? finalMaxElecOne : null;
@@ -6660,11 +7882,12 @@ export async function planMultiStage({
                                 }
                                 // When Stockpile is OFF (!useJointModel), swDecodedPlan came from the
                                 // level_up-only MIP; optimize post-level_up priorities & coins at stageDays.
-                                if (!useJointModel && swDecodedPlan?.success && typeof pkg?.exact_problem === 'function') {
+                                if (swAccepted && !useJointModel && swDecodedPlan?.success && typeof pkg?.exact_problem === 'function') {
                                     try {
                                         const coinSwBase = {
                                             ...swInp,
                                             relax_pair_coverage: false,
+                                            ...(!isRosterPlan && !Object.values(swInp.season_crop_minimums || {}).some(c => c > 0) ? { relax_env_coverage: true } : {}),
                                             ...(stageSwitchNormalRecipes ? { recipe_switching_normal_recipes: stageSwitchNormalRecipes } : {}),
                                             ...(stageSwitchMaxElecOne ? { recipe_switching_max_electric_one: stageSwitchMaxElecOne } : {}),
                                         };
@@ -7381,6 +8604,29 @@ export async function planMultiStage({
             recommended: avgPrimaryPerDay >= stayDailyRate ? 'rush' : 'stay',
         };
         doneSteps++;
+    }
+    if (jm?.ercBgPromise) {
+        try {
+            const ercBg = await jm.ercBgPromise;
+            if (optimality && Number.isFinite(ercBg?.upper)) {
+                const ercUbCoins = ercBg.upper * 86400 - (jm.ercBgPenalty || 0);
+                const bestUb = Math.min(
+                    Number.isFinite(optimality.upperBound) ? optimality.upperBound : Infinity,
+                    Number.isFinite(jm.zLpCoins) ? jm.zLpCoins : Infinity,
+                    ercUbCoins,
+                );
+                if (Number.isFinite(bestUb)) {
+                    const tightUb = Math.max(optimality.realizedValue, bestUb);
+                    const tightGap = tightUb > 1 ? Math.max(0, (tightUb - optimality.realizedValue) / tightUb) : 0;
+                    optimality = {
+                        ...optimality,
+                        upperBound: tightUb,
+                        gap: tightGap,
+                        proven: Boolean(tightGap < 0.001 && Number.isFinite(tightUb)),
+                    };
+                }
+            }
+        } catch (_) { /* keep existing optimality */ }
     }
     report('done', 'Done');
 

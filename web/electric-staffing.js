@@ -53,16 +53,28 @@ async function solveDraftShift(model, settings, solve, warm, counts, workload, h
     let specCtrl = null, specWorkPromise = null;
     try {
         let usedPresolveOff = false;
-        const draftWorkGap = provisional ? { mip_abs_gap: 0.05 } : {};
+        const draftWorkGap = provisional
+            ? { mip_abs_gap: 0.05, mip_pscost_minreliable: 2, mip_heuristic_run_feasibility_jump: false }
+            : { mip_abs_gap: 0.01, mip_pscost_minreliable: 2, mip_heuristic_run_feasibility_jump: false };
         if (team == null) {
+            const countGeneralInts = new Set(Array.from((countModel.lp.split('\nGeneral\n')[1] || '').matchAll(/\bx(\d+)\b/g), m => Number(m[1])));
+            const countIsInteger = counts.length > 0 && counts.every(([v, c]) => countGeneralInts.has(v) && Number.isInteger(c));
+            const countSettings = countIsInteger
+                ? { ...settings, mip_abs_gap: 0.99, mip_pscost_minreliable: 2, mip_heuristic_run_feasibility_jump: false }
+                : settings;
             if (evaluateSolve && validWarmTeam) {
                 specCtrl = new AbortController();
                 specWorkPromise = evaluateSolve(makeWorkModel(warmTeam), {...settings, ...draftWorkGap, rawOptions:true, warm, signal:specCtrl.signal});
             }
-            let minimum = await solve(countModel, settings, undefined, warm);
-            if (!minimum?.proven || !minimum.values) return null;
-            team = Math.round(-minimum.objective);
-            teamProven = Boolean(minimum.proven);
+            let minimum = await solve(countModel, countSettings, undefined, warm);
+            const minTeamRaw = minimum?.values && Number.isFinite(minimum.objective) ? Math.round(-minimum.objective) : null;
+            const minDualTeam = Number.isFinite(minimum?.upper) ? Math.ceil(-minimum.upper - 1e-6) : null;
+            const minProven = Boolean(minimum?.proven)
+                || (countIsInteger && minTeamRaw != null && minDualTeam != null && minDualTeam >= minTeamRaw
+                    && Math.abs(sum(counts, minimum.values) - minTeamRaw) <= 1e-7);
+            if (!minProven || !minimum?.values) return null;
+            team = minTeamRaw;
+            teamProven = true;
             // HiGHS presolve can falsely prune valid E-mode / extra-generator branches
             // when tight rate equality rows meet 1500.0000000000002 cycle coefficients.
             // Retry with presolve='off' when manual gathering remains, or when presolve='on'
@@ -70,26 +82,43 @@ async function solveDraftShift(model, settings, solve, warm, counts, workload, h
             const aboveLower = lpLower != null ? team > lpLower : (validWarmTeam && team >= warmTeam);
             const shouldRetryPresolveOff = aboveLower && team > 0 && (hasManualGathering || (hasManualSwitch && validWarmTeam && team >= warmTeam));
             if (shouldRetryPresolveOff) {
+                if (specCtrl && team !== warmTeam) {
+                    specCtrl.abort();
+                    specCtrl = null;
+                    specWorkPromise = null;
+                }
+                if (evaluateSolve && !specWorkPromise) {
+                    specCtrl = new AbortController();
+                    specWorkPromise = evaluateSolve(makeWorkModel(team), { ...settings, ...draftWorkGap, rawOptions: true, warm: minimum.values, signal: specCtrl.signal });
+                }
                 // Only search strictly below the presolve='on' team size: if counts <= team - 1
                 // is infeasible under presolve='off', team is certified without re-proving it.
                 const improveModel = {
                     ...countModel,
                     lp: countModel.lp.replace('\nBounds\n', `\n count_improve: ${expression(counts)} <= ${team - 1}\nBounds\n`),
                 };
-                const retry = await solve(improveModel, { ...settings, presolve: 'off', mip_heuristic_effort: 0, mip_pscost_minreliable: 1, mip_heuristic_run_rens: false, mip_heuristic_run_rins: false, mip_heuristic_run_feasibility_jump: false, mip_heuristic_run_shifting: false, mip_heuristic_run_zi_round: false, mip_allow_restart: false, mip_heuristic_run_root_reduced_cost: false, mip_max_start_nodes: 0 });
+                const retry = await solve(improveModel, { ...settings, ...(countIsInteger ? { mip_abs_gap: 0.99 } : {}), presolve: 'off', mip_heuristic_effort: 0, mip_pscost_minreliable: 1, mip_heuristic_run_rens: false, mip_heuristic_run_rins: false, mip_heuristic_run_feasibility_jump: false, mip_heuristic_run_shifting: false, mip_heuristic_run_zi_round: false, mip_allow_restart: false, mip_heuristic_run_root_reduced_cost: false, mip_max_start_nodes: 0 });
                 const retryTeam = retry?.values && Number.isFinite(retry.objective)
                     ? Math.round(-retry.objective) : Infinity;
+                const retryDualTeam = Number.isFinite(retry?.upper) ? Math.ceil(-retry.upper - 1e-6) : null;
+                const retryProven = Boolean(retry?.proven)
+                    || (countIsInteger && Number.isFinite(retryTeam) && retryDualTeam != null && retryDualTeam >= retryTeam);
                 if (retryTeam < team && Math.abs(sum(counts, retry.values) - retryTeam) <= 1e-7) {
                     minimum = retry;
                     team = retryTeam;
-                    teamProven = Boolean(retry.proven) || (lpLower != null && team <= lpLower);
+                    teamProven = retryProven || (lpLower != null && team <= lpLower);
                     usedPresolveOff = true;
+                    if (specCtrl) {
+                        specCtrl.abort();
+                        specCtrl = null;
+                        specWorkPromise = null;
+                    }
                 }
             }
             if (!Number.isSafeInteger(team) || team < 0 || team >= headWeight
                 || Math.abs(team + minimum.objective) > 1e-7) return null;
             countWarm = minimum.values;
-            if (specCtrl && team !== warmTeam) {
+            if (specCtrl && !shouldRetryPresolveOff && team !== warmTeam) {
                 specCtrl.abort();
                 specCtrl = null;
                 specWorkPromise = null;
@@ -332,7 +361,7 @@ async function solveGatheringShift(model, settings, solve, warm, { target = null
     // fixed here, this sub-MIP solves in milliseconds directly with presolve='off'.
     const gathOpts = {
         ...settings, presolve: 'off', mip_max_nodes: 256, incumbentIterations: 16000,
-        mip_abs_gap: gap,
+        mip_abs_gap: gap, mip_pscost_minreliable: 2, mip_heuristic_run_feasibility_jump: false,
         ...(target != null ? { objective_target: target - gap } : {}),
     };
     const best = await solve(gathModel, gathOpts, undefined, warm);
@@ -435,7 +464,7 @@ async function finishDraftShift(model, settings, solve, warm, counts, headWeight
     // Continuous rates are polished to 1e-10 afterwards via polishSolution.
     const replayOpts = {
         ...settings, mip_max_nodes: 64, incumbentIterations: 16000,
-        mip_abs_gap: draftGap,
+        mip_abs_gap: draftGap, mip_pscost_minreliable: 2, mip_heuristic_run_feasibility_jump: false,
         ...(workProven ? { objective_target: target - draftGap } : {}),
     };
     let replay = await solve(replayModel, replayOpts, undefined, bestWarm);
@@ -804,7 +833,7 @@ export async function refineElectricStaffing(problem,incumbent,solve,{pkg,input,
         let bestRisk=initialRisk;
         if(initialRisk>0){
             const riskObj=exposedFlags.map(f=>[f,-1]);
-            const p1=await solve(buildModel(riskObj),settings,undefined,warm);
+            const p1=await solve(buildModel(riskObj),{...settings,mip_abs_gap:0.99,mip_pscost_minreliable:2,mip_heuristic_run_feasibility_jump:false},undefined,warm);
             const p1Risk=p1?.values?.length===warm.length && p1.values.every(Number.isFinite)
                 ? exposedFlags.reduce((n,f)=>n+Math.round(p1.values[f]),0) : Infinity;
             if(p1Risk<initialRisk){

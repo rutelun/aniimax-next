@@ -42,7 +42,12 @@ function powerTeamPayload(plan,input) {
         recipe_switching_relaxation: true, recipe_switching_normal_only: false,
         recipe_switching_facilities: facilities, maximize_material_work: false,
     } : {};
+    const seedKeys = plan.comparison_seed?.keys ?? [];
+    const relaxedEnv = input.relax_env_coverage === undefined && seedKeys.some(k => k.startsWith('environment:') && k.includes(':relaxed#'));
+    const relaxedPair = input.relax_pair_coverage === undefined && seedKeys.some(k => k.startsWith('pair_relax:'));
     return JSON.stringify({...input, ...switching,
+        ...(relaxedEnv ? {relax_env_coverage: true} : {}),
+        ...(relaxedPair ? {relax_pair_coverage: true} : {}),
         always_running_recipes: plan.continuous_checked_recipes,
         restrict_to_checked_recipes: !!plan.continuous_checked_recipes});
 }

@@ -115,7 +115,7 @@ async function solveModel(problem, options = SOLVE_OPTIONS, infeasibleMessage, i
         const {solveWithIncumbent:run,planSearchOptions} = await incumbentSolver;
         if (!timed) options = planSearchOptions(options);
         result = run(highs, problem, options, incumbent);
-        if (result.Status === 'Infeasible' && options.presolve !== 'off') {
+        if (result.Status === 'Infeasible' && (result.Nodes ?? 0) <= 1 && options.presolve !== 'off') {
             // Presolve can call a tightly constrained model infeasible when it isn't.
             // Keep 1-node heuristic retries bounded so genuinely infeasible local models
             // cannot stall in unpresolved root cuts without an incumbent.
@@ -293,11 +293,16 @@ const PAIR_RELAX_RETRY = Symbol('pair_relax_retry');
 
 async function exactPlanJsonOnce(pkg, payload, step = () => {}, first = () => {}, comparison = null, deadline = null, initialSeed = null) {
     const parsed = JSON.parse(payload);
-    if (!parsed.relax_pair_coverage && parsed.relax_env_coverage !== false && !comparison && !parsed.fixed_homeland) {
+    const pruneElec = !parsed.roster && !parsed.fixed_homeland && !comparison && parsed.prune_slower_electric !== false
+        && (parsed.priorities?.length ?? 0) > 1
+        ? { prune_slower_electric: true }
+        : {};
+    const useRelaxEnv = parsed.relax_env_coverage !== false && !parsed.roster && !comparison && !parsed.fixed_homeland;
+    if (!parsed.relax_pair_coverage) {
         try {
             return await exactPlanJsonCore(
                 pkg,
-                JSON.stringify({ ...parsed, relax_pair_coverage: true }),
+                JSON.stringify({ ...parsed, ...pruneElec, relax_pair_coverage: true, ...(useRelaxEnv ? { relax_env_coverage: true } : {}) }),
                 step,
                 first,
                 comparison,
@@ -306,10 +311,35 @@ async function exactPlanJsonOnce(pkg, payload, step = () => {}, first = () => {}
                 true,
             );
         } catch (error) {
-            if (error !== PAIR_RELAX_RETRY) throw error;
+            if (error !== PAIR_RELAX_RETRY) {
+                if (!useRelaxEnv || !/climate|environment|covered|could not/i.test(String(error?.message || error))) throw error;
+                return exactPlanJsonCore(
+                    pkg,
+                    JSON.stringify({ ...parsed, ...pruneElec, relax_pair_coverage: false, relax_env_coverage: false }),
+                    step, first, comparison, deadline, initialSeed, false,
+                );
+            }
+        }
+        // Retry with exact pair coverage while keeping convex-hull single-building env coverage.
+        if (useRelaxEnv) {
+            try {
+                return await exactPlanJsonCore(
+                    pkg,
+                    JSON.stringify({ ...parsed, ...pruneElec, relax_pair_coverage: false, relax_env_coverage: true }),
+                    step,
+                    first,
+                    comparison,
+                    deadline,
+                    initialSeed,
+                    false,
+                );
+            } catch (error) {
+                if (!/climate|environment|covered|could not/i.test(String(error?.message || error))) throw error;
+            }
         }
     }
-    return exactPlanJsonCore(pkg, payload, step, first, comparison, deadline, initialSeed, false);
+    const finalPayload = Object.keys(pruneElec).length ? JSON.stringify({ ...parsed, ...pruneElec }) : payload;
+    return exactPlanJsonCore(pkg, finalPayload, step, first, comparison, deadline, initialSeed, false);
 }
 
 async function exactPlanJsonCore(pkg, payload, step = () => {}, first = () => {}, comparison = null, deadline = null, initialSeed = null, retryOnRelaxFallback = false) {
@@ -362,7 +392,7 @@ async function exactPlanJsonCore(pkg, payload, step = () => {}, first = () => {}
         if (!result && local.continuousRestricted) return searchModel(bounded,...args);
         return neighborhoodResult(result,local.continuousRestricted);
     };
-    const solveOnce = async (problem, goal) => {
+    const solveOnce = async (problem, goal, scopeDiscovery = false) => {
         const certified = goal && await comparison?.bound(problem, goal);
         if (certified && !certified.values) return certified;
         let seed = incumbent?.values;
@@ -461,7 +491,18 @@ async function exactPlanJsonCore(pkg, payload, step = () => {}, first = () => {}
                 && shift.objective <= knownUpper + 1e-8
                 && knownUpper - shift.objective <= CURRENCY_RELATIVE_GAP * shift.objective;
             const priceFull = async infeasibleMessage => {
-                const full = problem.switchIncome ? (await boundTightening).withWorkshopCapacityCuts(protectedProblem) : protectedProblem;
+                let full = problem.switchIncome ? (await boundTightening).withWorkshopCapacityCuts(protectedProblem) : protectedProblem;
+                const rcfFloor = Math.max(bestSeed?.objective ?? 0, initialSeed?.currencyTarget ?? 0);
+                if (!comparison && deadline == null && rcfFloor > 0 && full.variables >= 800) {
+                    try {
+                        const { resourceBoundsFromFloor } = await import('./resource-bounds.js');
+                        const rcf = resourceBoundsFromFloor(await newHighs(), full, rcfFloor);
+                        if (rcf?.provenBelow && bestSeed?.values) {
+                            return { ...bestSeed, proven: true, upper: Math.max(bestSeed.objective, rcf.upper ?? bestSeed.objective) };
+                        }
+                        if (rcf?.intPriced > 0) full = rcf.problem;
+                    } catch (_) { /* continue without RCF */ }
+                }
                 return runModel(full, options, infeasibleMessage, bestSeed?.values ?? seed);
             };
             let priced;
@@ -519,24 +560,46 @@ async function exactPlanJsonCore(pkg, payload, step = () => {}, first = () => {}
                     console.warn('Continuing the ordinary income search.',error);
                 }
             }
-            result??=await runModel(protectedProblem,options,message,seed);
+            const solveOpts = scopeDiscovery
+                ? { ...options, mip_rel_gap: 0.002, mip_max_nodes: 48, mipIterations: 12000 }
+                : options;
+            if (!result && !comparison && deadline == null && goal === (input.currency || 'coins')
+                && initialSeed?.currencyTarget > 0 && protectedProblem.variables >= 800) {
+                try {
+                    const { resourceBoundsFromFloor } = await import('./resource-bounds.js');
+                    const rcf = resourceBoundsFromFloor(await newHighs(), protectedProblem, initialSeed.currencyTarget);
+                    if (rcf?.pricedColumns > 0) {
+                        const priced = await runModel(rcf.problem, solveOpts, undefined, seed);
+                        if (priced?.values) {
+                            result = {
+                                ...priced,
+                                proven: scopeDiscovery ? false : priced.proven,
+                                upper: Number.isFinite(priced.upper) ? Math.max(priced.upper, initialSeed.currencyTarget) : priced.upper,
+                            };
+                        } else if (!scopeDiscovery && rcf.provenBelow && seed) {
+                            const fixed = await runModel(protectedProblem, { ...options, mip_max_nodes: 1 }, undefined, seed);
+                            if (fixed?.values) result = { ...fixed, proven: true, upper: Math.max(fixed.objective, rcf.upper ?? fixed.objective) };
+                        }
+                    }
+                } catch (_) { /* continue with full search */ }
+            }
+            result??=await runModel(protectedProblem,solveOpts,message,seed);
+            if (scopeDiscovery && result) result = { ...result, proven: false };
         }
         // A repair fixes whole buildings. Only the parent solve can supply a
         // bound that later priorities may reuse across different buildings.
         result = keepProductionWitness(result,repaired);
-        if (retryOnRelaxFallback && result?.values
-            && problem.variable_keys?.some((k, i) => k.startsWith('pair_relax:') && result.values[i] > 0.5)) {
-            throw PAIR_RELAX_RETRY;
-        }
         if (result) { incumbent = result; incumbentKeys = problem.variable_keys; }
-        if(result?.proven&&(problem.production_only||goal==='crop_variety')) {
+        if(!scopeDiscovery && result?.proven&&(problem.production_only||goal==='crop_variety')) {
             stageUpperBounds.set(boundKey,result.objective);
-        } else if (problem.production_only && Number.isFinite(result?.upper) && result.upper >= result.objective) {
+        } else if (!scopeDiscovery && problem.production_only && Number.isFinite(result?.upper) && result.upper >= result.objective) {
             stageUpperBounds.set(boundKey,Math.min(stageUpperBounds.get(boundKey) ?? Infinity,result.upper));
         }
-        const certificate = productionCertificate(problem,result);
-        if (certificate) certificates.push({...certificate, continuousStable:true});
-        comparison?.observe(goal, result);
+        if (!scopeDiscovery) {
+            const certificate = productionCertificate(problem,result);
+            if (certificate) certificates.push({...certificate, continuousStable:true});
+            comparison?.observe(goal, result);
+        }
         return result;
     };
     const solveCatalogue = async (problem, goal, rebuild) => {
@@ -565,8 +628,36 @@ async function exactPlanJsonCore(pkg, payload, step = () => {}, first = () => {}
                 console.warn('Continuing the full switching search after a failed warm start.', error);
             }
         }
+        if (!input.roster && input.always_running && !discoveryPass && Array.isArray(input.always_running_recipes)
+            && rebuild && !comparison && deadline == null && problem.variables >= 600 && Array.isArray(problem.recipe_variables)) {
+            try {
+                const highs = await newHighs();
+                const lpOnly = problem.lp.replace(/\nGeneral\n[\s\S]*?\nEnd/, '\nEnd');
+                const lpSol = highs.solve(lpOnly, { primal_feasibility_tolerance: 1e-8, dual_feasibility_tolerance: 1e-8 });
+                if (lpSol?.Status === 'Optimal' && lpSol.Columns) {
+                    const checkedNow = new Set(input.always_running_recipes);
+                    const lpMissing = [...new Set(problem.recipe_variables
+                        .filter(([v, name]) => problem.variable_keys[v].startsWith('rate:') && (lpSol.Columns['x' + v]?.Primal ?? 0) > 1e-6 && !checkedNow.has(name))
+                        .map(([, name]) => name))];
+                    if (lpMissing.length > 0 && lpMissing.length <= 8) {
+                        for (const name of lpMissing) checkedNow.add(name);
+                        input.always_running_recipes = [...checkedNow];
+                        payload = JSON.stringify(input);
+                        incumbentKeys = incumbentKeys?.map((key, i) => key.startsWith('extra') ? `discarded:${i}` : key);
+                        const stable = certificates.filter(c => c.continuousStable && c.terms.every(([key]) => !key.startsWith('extra')));
+                        certificates.splice(0, certificates.length, ...stable);
+                        Object.assign(problem, rebuild());
+                    }
+                }
+            } catch (_) { /* continue with standard pass loop */ }
+        }
+        let discoveringScope = Boolean(!input.roster && input.always_running && !discoveryPass
+            && Array.isArray(input.always_running_recipes) && rebuild && !comparison && deadline == null
+            && goal === (input.currency || 'coins') && initialSeed?.currencyTarget > 0 && problem.variables >= 800);
+        let scopeProbes = 0;
         for(let pass=0;;pass++) {
-            let result=await solveOnce(problem,goal);
+            const useDiscovery = discoveringScope && scopeProbes < 3;
+            let result=await solveOnce(problem,goal,useDiscovery);
             if (!result && pass > 0 && previous && !comparison && deadline == null) {
                 const {restoreCatalogue} = await loadPriorityPlanner();
                 const recovered = await restoreCatalogue(await newHighs(), runModel, problem, previous);
@@ -576,11 +667,14 @@ async function exactPlanJsonCore(pkg, payload, step = () => {}, first = () => {}
                     incumbentKeys = problem.variable_keys;
                 }
             }
-            if(!result?.values || !input.always_running || discoveryPass || !Array.isArray(input.always_running_recipes) || !rebuild)return result;
+            if(!result?.values || !input.always_running || discoveryPass || !Array.isArray(input.always_running_recipes) || !rebuild) {
+                if (useDiscovery) { discoveringScope = false; continue; }
+                return result;
+            }
             if(!Array.isArray(problem.recipe_variables))throw new Error('Missing recipe variables for continuous production');
             const checked=new Set(input.always_running_recipes);
             const producing=new Set(problem.recipe_variables.filter(([v])=>problem.variable_keys[v].startsWith('rate:')&&result.values[v]>1e-9).map(([,name])=>name));
-            if(problem.recipe_variables.some(([v,name])=>result.values[v]>1e-9&&!checked.has(name)&&!producing.has(name))) {
+            if(!useDiscovery && problem.recipe_variables.some(([v,name])=>result.values[v]>1e-9&&!checked.has(name)&&!producing.has(name))) {
                 // Pure priority objectives leave arbitrary unused sites selected.
                 // Remove those only if a smaller model reproduces the achieved
                 // objective; this preserves the original upper-bound certificate.
@@ -593,7 +687,15 @@ async function exactPlanJsonCore(pkg, payload, step = () => {}, first = () => {}
                 }
             }
             const missing=problem.recipe_variables.filter(([v,name])=>result.values[v]>1e-9&&!checked.has(name));
-            if(!missing.length)return result;
+            if(!missing.length) {
+                if (useDiscovery) {
+                    // Scope converged via fast discovery — now run the single exact proof.
+                    discoveringScope = false;
+                    continue;
+                }
+                return result;
+            }
+            if (useDiscovery) scopeProbes++;
             for(const [,name] of missing)checked.add(name);
             input.always_running_recipes=pass<7?[...checked]:undefined;
             payload=JSON.stringify(input);
@@ -866,6 +968,12 @@ async function exactPlanJsonCore(pkg, payload, step = () => {}, first = () => {}
     }
     let json = exact_plan(payload, stageJson, JSON.stringify({ values: solved.values, proven, bound, summary_only:!!comparison }));
     let plan = JSON.parse(json);
+    if (!plan.success && retryOnRelaxFallback
+        && problem.variable_keys?.some((k, i) => (k.startsWith('pair_relax:') || (k.startsWith('environment:') && k.includes(':relaxed#'))) && solved.values[i] > 0.5)) {
+        // An unpackable convex-hull gap in relaxed climate coverage cannot be fixed by STRICT_OPTIONS;
+        // retry immediately with exact pair coverage instead of burning a full strict MIP solve.
+        throw PAIR_RELAX_RETRY;
+    }
     if (!plan.success) {
         // The answer didn't survive being rebuilt exactly; solve again, this time refusing the
         // rounding noise it may have leaned on.
@@ -1357,7 +1465,7 @@ self.onmessage = async (event) => {
             const highs = await newHighs();
             const hc = globalThis.navigator?.hardwareConcurrency ?? 1;
             const stagePoolMax = (typeof Worker === 'function' && hc >= 4)
-                ? Math.min(4, Math.max(1, Math.floor((hc - 1) / 2)))
+                ? Math.min(6, Math.max(1, hc >= 8 ? Math.floor(hc * 0.6) : Math.floor((hc - 1) / 2)))
                 : 0;
             const sharedWasm = stagePoolMax > 0 ? await loadHighsModule() : null;
             const stageSlots = [];

@@ -12,6 +12,7 @@ import {refineClimate} from './staffing-search.js';
 
 const DAY=86400;
 const options={mip_rel_gap:0,mip_abs_gap:0,mip_feasibility_tolerance:1e-7,primal_feasibility_tolerance:1e-10};
+const finishOptions={...options,mip_rel_gap:1e-4,mip_pscost_minreliable:2,mip_heuristic_run_feasibility_jump:false};
 const asMap=seed=>new Map(seed.keys.map((key,i)=>[key,seed.values[i]]));
 const expression=terms=>terms.map(([v,c])=>(c<0?'- ':'+ ')+Math.abs(c)+' x'+v).join(' ');
 const addRows=(lp,rows)=>lp.replace('\nBounds\n','\n'+rows.join('\n')+'\nBounds\n');
@@ -96,12 +97,15 @@ function prepareFitCapacity(pkg,trial,baseline,background,demand,moving,mode,sta
     const rows=[],pace=problem.variable_keys.indexOf('pace#0');
     if(pace<0)return null;
     const rateColumns=new Map(),movingRecipes=new Set(moving.flatMap(f=>materialChains[f]));
+    const activeFacilities=new Set(moving),activeRecipeKeys=new Set();
     const retained=(key,recipe)=>materialChains[catalog.get(recipe)?.facility]?original.get(key):source.get(key);
     for(const [v,name,facility,,electric,seconds] of problem.recipe_options){
         const key=problem.variable_keys[v];
         if(!moving.includes(facility)){
             const rate=retained(key,name)??0;
             if(rate>0){
+                activeFacilities.add(facility);
+                if(key.startsWith('rate:'))activeRecipeKeys.add(key.slice(5).replace(/#\d+$/,''));
                 // The reported incumbent can contain rounded background rates.
                 rows.push(' source_lo_'+v+': x'+v+' >= '+Math.max(0,rate-1e-9),
                     ' source_hi_'+v+': x'+v+' <= '+(rate+1e-9));
@@ -158,10 +162,11 @@ function prepareFitCapacity(pkg,trial,baseline,background,demand,moving,mode,sta
 function finishFitCapacity(pkg,highs,prep,speedValues,trial,background,demand,mode,stage,catalog) {
     if(!prep || !speedValues)return null;
     const {payload,stageJson,problem,pace,rateColumns,lp,currency,priorities}=prep;
+    const solvedOk=r=>['Optimal','Objective target reached','Gap target reached'].includes(r.Status);
     const run=(lpStr,seed)=>{
-        let result=solveWithIncumbent(highs,{...problem,lp:lpStr},options,seed,false);
-        if(result.Status==='Infeasible')
-            result=solveWithIncumbent(highs,{...problem,lp:lpStr},{...options,presolve:'off'},seed,false);
+        let result=solveWithIncumbent(highs,{...problem,lp:lpStr},finishOptions,seed,false);
+        if(result.Status==='Infeasible' && !(result.Nodes>0))
+            result=solveWithIncumbent(highs,{...problem,lp:lpStr},{...finishOptions,presolve:'off'},seed,false);
         return result;
     };
     const read=solution=>problem.variable_keys.map((_,v)=>solution.Columns['x'+v]?.Primal??0);
@@ -182,7 +187,7 @@ function finishFitCapacity(pkg,highs,prep,speedValues,trial,background,demand,mo
     const finalLp=addRows(lp,finishing);
     const second=run(finalLp,seed);
     const candidates=[];
-    if(second.Status==='Optimal')candidates.push(read(second));
+    if(solvedOk(second) && second.Columns)candidates.push(read(second));
     candidates.push(seed);
     for(const rawValues of candidates){
         const values=polishSolution(highs,{...problem,lp:finalLp},{values:rawValues}).values;
@@ -205,13 +210,17 @@ function finishFitCapacity(pkg,highs,prep,speedValues,trial,background,demand,mo
     return null;
 }
 
-function fitCapacity(pkg,highs,trial,baseline,background,demand,moving,mode,stage,catalog,problem) {
+function fitCapacity(pkg,highs,trial,baseline,background,demand,moving,mode,stage,catalog,problem,minPace=null) {
     const prep=prepareFitCapacity(pkg,trial,baseline,background,demand,moving,mode,stage,catalog,problem);
     if(!prep)return null;
-    let speed=solveWithIncumbent(highs,{...prep.problem,lp:prep.fastest},options,undefined,false);
-    if(speed.Status==='Infeasible')
-        speed=solveWithIncumbent(highs,{...prep.problem,lp:prep.fastest},{...options,presolve:'off'},undefined,false);
-    if(speed.Status!=='Optimal'||!(speed.ObjectiveValue>0))return null;
+    const hasFloor=Number.isFinite(minPace) && minPace>1e-9;
+    const speedModel={...prep.problem,lp:prep.fastest};
+    const speedOpts={...options,...(hasFloor ? {minDual:minPace-1e-9} : {})};
+    let speed=solveWithIncumbent(highs,speedModel,speedOpts,undefined,false);
+    if(speed.Status==='Infeasible' && !(speed.Nodes>0))
+        speed=solveWithIncumbent(highs,speedModel,{...speedOpts,presolve:'off'},undefined,false);
+    if(!['Optimal','Objective target reached','Gap target reached'].includes(speed.Status)||!speed.Columns||!(speed.ObjectiveValue>0))return null;
+    if(hasFloor && speed.ObjectiveValue<minPace-1e-9)return null;
     const seed=prep.problem.variable_keys.map((_,v)=>speed.Columns['x'+v]?.Primal??0);
     return finishFitCapacity(pkg,highs,prep,seed,trial,background,demand,mode,stage,catalog);
 }
@@ -299,7 +308,7 @@ async function minimizeClimate(pkg,solve,problem,payload,stageJson,plan,values,{
         const hasOwnedHF=pools.some(pool=>!pool.reserve && pool.anchors.some(v=>
             curProblem.variable_keys[v]?.startsWith('staff:Heat Furnace:')));
         if(tempModes.size>=3 || (reserveHF && hasOwnedCU) || (reserveCU && hasOwnedHF)){
-            const exactPayload=JSON.stringify({...JSON.parse(curPayload),relax_pair_coverage:false,relax_env_coverage:true});
+            const exactPayload=JSON.stringify({...JSON.parse(curPayload),relax_pair_coverage:false,...(!input.roster && !Object.values(input.season_crop_minimums||{}).some(c=>c>0) ? {relax_env_coverage:true} : {})});
             const exactP=JSON.parse(pkg.exact_problem(exactPayload,stageJson));
             if(exactP?.lp && exactP.variable_keys?.some(k=>k.startsWith('pair:'))){
                 const byKey=new Map(curProblem.variable_keys.map((k,i)=>[k,curValues[i]]));
@@ -345,7 +354,7 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
     const solve=async(model,settings,_,warm)=>{
         const opts=planSearchOptions(settings??{});
         let r=solveWithIncumbent(highs,model,opts,warm,false);
-        if(r.Status==='Infeasible' && opts.presolve!=='off'){
+        if(r.Status==='Infeasible' && opts.presolve!=='off' && (r.Nodes??0)<=1){
             const retryOpts=opts.mip_max_nodes<=1 && opts.mipIterations==null
                 ? {...opts,presolve:'off',mipIterations:opts.incumbentIterations??6000}
                 : {...opts,presolve:'off'};
@@ -432,8 +441,21 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
             }
             return verified;
         };
+        const currency=input.currency??'coins',curIdx=priorities.indexOf(currency);
+        const currentMinPace=()=>{
+            const bestSec=best?.level_up_preview?.seconds;
+            if(!Number.isFinite(bestSec)||!(bestSec>0)||rv<0)return null;
+            if(curIdx>=0 && curIdx<rv && (background.rate_per_second??0)>(best.rate_per_second??0)+1e-5)return null;
+            const bgFloors=new Map(background.comparison_goals?.floors??[]);
+            const bestFloors=new Map(best.comparison_goals?.floors??[]);
+            for(const p of earlier){
+                if(p===currency)continue;
+                if((bgFloors.get(p)??0)>(bestFloors.get(p)??0)+1e-5)return null;
+            }
+            return DAY/bestSec;
+        };
         const consider=async(trial,facs,mode,problem)=>{
-            const draft=fitCapacity(pkg,highs,trial,baseline,background,demand,facs,mode,stage,catalog,problem);
+            const draft=fitCapacity(pkg,highs,trial,baseline,background,demand,facs,mode,stage,catalog,problem,currentMinPace());
             return accept(draft,trial,facs,problem);
         };
         await consider(fixed,moving,'fixed',fixedProblem);
@@ -536,7 +558,7 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
                     active_continuous_recipes:active,continuous_checked_recipes:trial.always_running_recipes,continuous_site_counts:counts,
                     comparison_seed:{keys:problem.variable_keys,values},comparison_scores:{crop_variety:stage.crop_variety},
                     comparison_goals:{currency,currency_value:rebuilt.rate_per_second,crop_variety:stage.crop_variety,
-                        pace:priorities.includes('level_up')&&pace>=0?values[pace]:null,
+                        pace:priorities.includes('level_up')?(pace>=0 && values[pace]>1e-9 ? values[pace] : (best.comparison_goals?.pace ?? null)):null,
                         floors:(rebuilt.priorities??[]).filter(p=>p.target!=='level_up').map(p=>[p.target,p.per_second])}};
                 if(plannedGens>(candidate.power_generators??0)){
                     candidate=sizeAutomaticGenerators(candidate,trial,plannedGens,candidate.power_used??0);
@@ -611,7 +633,7 @@ export async function searchWorkshopCapacity(pkg,highs,input,baseline,{validate,
                         : rawReport;
                     const restricted=refinedLp!==problem.lp ? {...problem,lp:refinedLp} : problem;
                     const refined=await refineElectricStaffing(restricted,{values:best.comparison_seed.values},solve,
-                        {pkg,input:trial,report,fixedRecipes,highs});
+                        {pkg,input:trial,report,fixedRecipes,highs,evaluateSolve});
                     if(refined?.values && refined.values!==best.comparison_seed.values){
                         let nextValues=refined.values;
                         try{
