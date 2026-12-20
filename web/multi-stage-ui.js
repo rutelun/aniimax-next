@@ -2139,14 +2139,23 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                 tone: 'neutral',
                 tip: `RV level-up: ${formatCompact(s.totalRvCoins)} · ${translate('Upgrades')}: ${formatCompact(s.totalUpgradeCoins)}`,
             },
-            {
-                lbl: translate('Avg income'),
-                val: formatCompact((s.avgIncomePerDay || 0) / unitDiv),
-                unit: `/ ${unitLbl}`,
-                sub: `${formatCompact((s.avgIncomePerDay || 0) / altDiv)} / ${altLbl}`,
-                tone: 'accent',
-                tip: `${translate('Avg income')}: ${formatCompact((s.avgIncomePerDay || 0) / 24)} / ${translate('hour')} · ${formatCompact(s.avgIncomePerDay || 0)} / ${translate('day')}`,
-            },
+            (() => {
+                const grossPerDay = s.avgIncomePerDay || 0;
+                const hasCosts = totalDaysValid && (s.totalCostsCoins || 0) > 0;
+                const netPerDay = hasCosts ? (grossPerDay * s.totalDays - s.totalCostsCoins) / s.totalDays : grossPerDay;
+                const subAlt = `${formatCompact(grossPerDay / altDiv)} / ${altLbl}`;
+                const subNet = hasCosts ? ` · ${translate('net')} ${formatCompact(netPerDay / unitDiv)} / ${unitLbl}` : '';
+                return {
+                    lbl: translate('Avg income'),
+                    val: formatCompact(grossPerDay / unitDiv),
+                    unit: `/ ${unitLbl}`,
+                    sub: `${subAlt}${subNet}`,
+                    tone: 'accent',
+                    tip: hasCosts
+                        ? `${translate('Avg income')}: ${formatCompact(grossPerDay / 24)} / ${translate('hour')} · ${formatCompact(grossPerDay)} / ${translate('day')} | ${translate('net')}: ${formatCompact(netPerDay / 24)} / ${translate('hour')} · ${formatCompact(netPerDay)} / ${translate('day')}`
+                        : `${translate('Avg income')}: ${formatCompact(grossPerDay / 24)} / ${translate('hour')} · ${formatCompact(grossPerDay)} / ${translate('day')}`,
+                };
+            })(),
             {
                 lbl: translate('Stockpile bonus'),
                 val: bonusMain,
@@ -2159,14 +2168,24 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
                     : translate('Stockpile bonus'),
             },
             ...(s.micromanagement || microNetGain > 0 ? [microKpi] : []),
-            {
-                lbl: translate('RV {rv} income').replace('{rv}', String(toRv)),
-                val: formatCompact((s.finalDailyRate || 0) / unitDiv),
-                unit: `/ ${unitLbl}`,
-                sub: `${formatCompact((s.finalDailyRate || 0) / altDiv)} / ${altLbl}`,
-                tone: 'accent',
-                tip: `${translate('RV {rv} income').replace('{rv}', String(toRv))}: ${formatCompact((s.finalDailyRate || 0) / 24)} / ${translate('hour')} · ${formatCompact(s.finalDailyRate || 0)} / ${translate('day')}`,
-            },
+            (() => {
+                const finRate = s.finalDailyRate || 0;
+                const finBase = s.finalBaseDailyRate || 0;
+                const finMicroGain = finBase > 1e-6 && finRate > finBase + 1 ? (finRate - finBase) : 0;
+                const finPct = finMicroGain > 0 ? (finMicroGain / finBase) * 100 : 0;
+                const finBadge = finPct >= 0.05 ? `+${finPct.toFixed(1).replace(/\.0$/, '')}%` : '';
+                return {
+                    lbl: translate('RV {rv} income').replace('{rv}', String(toRv)),
+                    val: formatCompact(finRate / unitDiv),
+                    unit: `/ ${unitLbl}`,
+                    badge: finBadge,
+                    sub: `${formatCompact(finRate / altDiv)} / ${altLbl}`,
+                    tone: 'accent',
+                    tip: finMicroGain > 0
+                        ? `${translate('RV {rv} income').replace('{rv}', String(toRv))}: ${formatCompact(finRate / 24)} / ${translate('hour')} · ${formatCompact(finRate)} / ${translate('day')} (${translate('Base RV {rv} income').replace('{rv}', String(toRv))}: ${formatCompact(finBase)} / ${translate('day')}, ${finBadge})`
+                        : `${translate('RV {rv} income').replace('{rv}', String(toRv))}: ${formatCompact(finRate / 24)} / ${translate('hour')} · ${formatCompact(finRate)} / ${translate('day')}`,
+                };
+            })(),
         ];
         kpisEl.innerHTML = kpis.map((k) => {
             const cls = k.tone === 'neutral' ? ' is-neutral' : '';
@@ -2202,7 +2221,13 @@ export function initMultiStageUi({ getHomeLevel, onChange }) {
             if (st.kind === 'level_up') return [`RV ${st.fromRv} → ${st.toRv}${sub}`, formatDurationDays(st.days)];
             if (st.kind === 'processing') return [`RV ${st.rv} · ${translate('Spend stock')}${sub}`, `${formatDurationDays(st.days)} · +${formatCompact(st.netGain)}`];
             if (st.kind === 'horizon') return [`RV ${st.rv} · ${translate('30-day plan')}`, `${formatDurationDays(st.days)}${st.microGain > 0 ? ` · +${formatCompact(st.microGain)}` : ''}`];
-            return [`RV ${st.rv} · ${translate('Ongoing')}`, `∞ · ${translate('by priorities')}`];
+            const cycleDays = Array.isArray(st.phaseDays) && st.phaseDays.length >= 2
+                ? st.phaseDays.reduce((a, b) => a + (b || 0), 0)
+                : 0;
+            return [
+                `RV ${st.rv} · ${translate('Ongoing')}`,
+                cycleDays > 0 ? `∞ · ${formatDurationDays(cycleDays)} (${st.phases.length}×)` : `∞ · ${translate('by priorities')}`,
+            ];
         };
 
         const renderStageBody = () => {

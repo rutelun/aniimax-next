@@ -8335,7 +8335,9 @@ export async function planMultiStage({
             prevPlan = st.plan;
         }
     }
+    const finalPlanCollapsed = finalPlan;
     finalPlan = expandPlan(finalPlan);
+    const baselineFinalCoinsPerDay = finalCoinsPerDay;
     const finalDiff = computeStageDiff(prevPlan, finalPlan, processingStages.length ? [] : finalUpgradeCost.upgrades, recipeLevelByName, baseInput.roster?.members || null);
     const finalSwitches = computeStageSwitches(finalPlan, null, null, itemsByName);
     finalDiff.switches = finalSwitches;
@@ -8423,13 +8425,66 @@ export async function planMultiStage({
             });
             return { k, refined };
         };
-        const refinedList = solveJointMip
-            ? await Promise.all(finiteStages.map((_, k) => refineOneStage(k)))
-            : await (async () => {
-                const out = [];
-                for (let k = 0; k < finiteStages.length; k++) out.push(await refineOneStage(k));
-                return out;
-            })();
+        const refineFinalStage = async () => {
+            if (!finalPlanCollapsed?.success) return null;
+            const FINAL_CYCLE_DAYS = 30;
+            try {
+                return await refineStageWithMicromanagement({
+                    pkg,
+                    highs,
+                    stageSpec: {
+                        input: { ...finalInput, priorities: ['coins'] },
+                        floors: finalFloors || [],
+                        duration_days: FINAL_CYCLE_DAYS,
+                        rv_cost: [],
+                        rv_and_upgrade_coins: 0,
+                    },
+                    carryIn: [],
+                    carryOut: [],
+                    basePlan: finalPlanCollapsed,
+                    itemsByName,
+                    allBaseNames,
+                    noReplant: !micromanagementIncludeFields,
+                    alwaysRunning: !!cleanBase.always_running,
+                    isRoster: isRosterPlan,
+                    ownedCount: ownedRosterCount,
+                    canTrustBasePlan: true,
+                    solveJointMip,
+                });
+            } catch (_) {
+                return null;
+            }
+        };
+        let refinedList;
+        let finalRefined = null;
+        if (solveJointMip) {
+            const [finList, finRes] = await Promise.all([
+                Promise.all(finiteStages.map((_, k) => refineOneStage(k))),
+                refineFinalStage(),
+            ]);
+            refinedList = finList;
+            finalRefined = finRes;
+        } else {
+            refinedList = [];
+            for (let k = 0; k < finiteStages.length; k++) refinedList.push(await refineOneStage(k));
+            finalRefined = await refineFinalStage();
+        }
+        if (finalRefined?.improved) {
+            anyMicroImproved = true;
+            const expFinalPhases = finalRefined.phases.map(expandPlan);
+            finalStage.microGain = finalRefined.deltaCoins;
+            finalStage.microSplit = finalRefined.split;
+            finalStage.microMoments = finalRefined.moments;
+            finalStage.microGap = finalRefined.microGap || 0;
+            finalStage.microProven = Boolean(finalRefined.microProven);
+            finalStage.microAfterDays = finalRefined.phaseDays[0];
+            finalStage.phaseDays = finalRefined.phaseDays;
+            finalStage.phases = expFinalPhases;
+            finalStage.plan = { ...expFinalPhases[0], rate_per_second: finalRefined.avgRatePerSec };
+            finalStage.dailyRate = finalRefined.avgRatePerSec * 86400;
+            finalCoinsPerDay = finalStage.dailyRate;
+            if (primaryNonLevel === 'coins') finalPrimaryRate = finalStage.dailyRate;
+        }
         let totalMicroGapCoins = 0;
         for (const { k, refined } of refinedList) {
             const st = finiteStages[k];
@@ -8546,7 +8601,7 @@ export async function planMultiStage({
     const totalHorizon = horizonDays ?? Math.max(finiteDays * 2, finiteDays + 7);
     const avgIncomePerDay = finiteDays > 0 ? totalCoinsOutput / finiteDays : 0;
     if (processingStages.length > 0 || jointSolved) {
-        const baselineTotalCoins = baselineRushCoins + finalCoinsPerDay * (Number.isFinite(procDays) ? procDays : 0);
+        const baselineTotalCoins = baselineRushCoins + baselineFinalCoinsPerDay * (Number.isFinite(procDays) ? procDays : 0);
         c6NetGain = Math.max(0, microBaseCoins - baselineTotalCoins);
     }
 
@@ -8649,6 +8704,7 @@ export async function planMultiStage({
             micromanagement: !!micromanagement,
             micromanagementIncludeFields: !!micromanagementIncludeFields,
             finalDailyRate: finalCoinsPerDay,
+            finalBaseDailyRate: baselineFinalCoinsPerDay,
             optimality,
             workshopSwitches,
         },
